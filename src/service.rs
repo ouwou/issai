@@ -1,0 +1,511 @@
+//! The Windows service, and installing it.
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Services::*;
+use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+
+use crate::cli::{mb, usage};
+use crate::engine::{self, Engine};
+use crate::gui;
+use crate::pipe::{Catalog, Client, PIPE, Server};
+use crate::shortcut;
+use crate::state::Shared;
+use crate::volume::{self, Kind};
+use crate::{admin, appdata};
+
+const NAME: &str = "issai";
+const DISPLAY: &str = "issai file search";
+const DESCRIPTION: &str = "Keeps an index of file names so that searches are instant.";
+const LOG_LIMIT: u64 = 256 << 10;
+/// Memory used for searching is handed back after this long without any.
+const IDLE: Duration = Duration::from_secs(60);
+const STATE_TIMEOUT: Duration = Duration::from_secs(60);
+const DELETE: u32 = 0x0001_0000;
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+// ---- running
+
+/// Weak, so that connected clients do not keep a stopping engine alive.
+struct EngineCatalog(Weak<Engine>);
+
+impl Catalog for EngineCatalog {
+    fn volumes(&self) -> Vec<Arc<Shared>> {
+        self.0.upgrade().map_or(Vec::new(), |e| e.volumes().iter().map(|v| v.shared.clone()).collect())
+    }
+
+    fn status(&self) -> String {
+        let Some(engine) = self.0.upgrade() else { return "stopping\n".into() };
+        let u = usage();
+        engine.status()
+            + &format!(
+                "service: {:.2} s of CPU so far; private memory {:.1} MB, working set {:.1} MB\n",
+                u.cpu,
+                mb(u.private),
+                mb(u.working_set),
+            )
+    }
+}
+
+impl Engine {
+    pub fn catalog(self: &Arc<Self>) -> impl Catalog + use<> {
+        EngineCatalog(Arc::downgrade(self))
+    }
+}
+
+static STATUS: AtomicIsize = AtomicIsize::new(0);
+static STOP: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+/// Entry point when started by Windows.
+pub fn run() -> ExitCode {
+    let mut name = wide(NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: null_mut(), lpServiceProc: None },
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        eprintln!("this command is for Windows to start; use \"issai install\"");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn report(state: SERVICE_STATUS_CURRENT_STATE, error: u32) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwWin32ExitCode: error,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: if state == SERVICE_STOP_PENDING { STATE_TIMEOUT.as_millis() as u32 } else { 0 },
+    };
+    unsafe { SetServiceStatus(STATUS.load(Relaxed) as SERVICE_STATUS_HANDLE, &status) };
+}
+
+unsafe extern "system" fn control(code: u32, _: u32, _: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> u32 {
+    match code {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            report(SERVICE_STOP_PENDING, 0);
+            if let Some(stop) = &*STOP.lock().unwrap() {
+                let _ = stop.send(());
+            }
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => 0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
+    let (tx, rx) = mpsc::channel();
+    *STOP.lock().unwrap() = Some(tx);
+    let handle = unsafe { RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), Some(control), null()) };
+    if handle.is_null() {
+        return;
+    }
+    STATUS.store(handle as isize, Relaxed);
+    report(SERVICE_START_PENDING, 0);
+    let error = match serve(&rx) {
+        Ok(()) => 0,
+        Err(e) => {
+            log(&format!("stopped: {e}"));
+            e.raw_os_error().map_or(ERROR_GEN_FAILURE, |c| c as u32)
+        }
+    };
+    report(SERVICE_STOPPED, error);
+}
+
+/// Runs until told to stop.
+fn serve(stop: &mpsc::Receiver<()>) -> io::Result<()> {
+    let dir = appdata::secure_dir("")?;
+    log(&format!("started, version {}", env!("CARGO_PKG_VERSION")));
+    let running = Engine::start(Some(&dir), None, log)?;
+    let server = Server::start(PIPE, running.engine.catalog())?;
+    report(SERVICE_RUNNING, 0);
+
+    let mut seen = 0;
+    let mut last_request = Instant::now();
+    let mut trimmed = true;
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(IDLE / 4) {
+        let requests = server.requests();
+        if requests != seen {
+            (seen, last_request, trimmed) = (requests, Instant::now(), false);
+        } else if !trimmed && last_request.elapsed() >= IDLE {
+            engine::trim_working_set();
+            trimmed = true;
+        }
+    }
+    drop(server);
+    running.stop(true);
+    log("stopped");
+    Ok(())
+}
+
+/// Drive letters and errors only, never file names.
+fn log(line: &str) {
+    let Ok(dir) = appdata::secure_dir("") else { return };
+    let path = dir.join("log.txt");
+    let too_big = fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT);
+    let file = OpenOptions::new().create(true).write(true).append(!too_big).truncate(too_big).open(path);
+    if let Ok(mut f) = file {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{secs} {line}");
+    }
+}
+
+// ---- installing
+
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn opened(handle: SC_HANDLE) -> io::Result<ScHandle> {
+    if handle.is_null() { Err(explain(io::Error::last_os_error())) } else { Ok(ScHandle(handle)) }
+}
+
+fn checked(ok: i32) -> io::Result<()> {
+    if ok == 0 { Err(explain(io::Error::last_os_error())) } else { Ok(()) }
+}
+
+fn explain(e: io::Error) -> io::Error {
+    if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+        return io::Error::new(e.kind(), "this needs an administrator terminal");
+    }
+    e
+}
+
+fn manager() -> io::Result<ScHandle> {
+    let access = SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE;
+    opened(unsafe { OpenSCManagerW(null(), null(), access) })
+}
+
+fn existing(manager: &ScHandle) -> io::Result<Option<ScHandle>> {
+    find(manager, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE)
+}
+
+fn find(manager: &ScHandle, access: u32) -> io::Result<Option<ScHandle>> {
+    match opened(unsafe { OpenServiceW(manager.0, wide(NAME).as_ptr(), access) }) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn state(service: &ScHandle) -> io::Result<SERVICE_STATUS> {
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    checked(unsafe { QueryServiceStatus(service.0, &mut status) })?;
+    Ok(status)
+}
+
+fn stop(service: &ScHandle) -> io::Result<()> {
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    while state(service)?.dwCurrentState != SERVICE_STOPPED {
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // Fails harmlessly while it is already stopping.
+        unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+        if Instant::now() > deadline {
+            return Err(io::Error::other("the service did not stop"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn start(service: &ScHandle) -> io::Result<()> {
+    checked(unsafe { StartServiceW(service.0, 0, null()) })?;
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    loop {
+        let status = state(service)?;
+        match status.dwCurrentState {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_STOPPED => {
+                let code = io::Error::from_raw_os_error(status.dwWin32ExitCode as i32);
+                return Err(io::Error::other(format!(
+                    "the service stopped right away: {code}; see log.txt in ProgramData\\issai"
+                )));
+            }
+            _ if Instant::now() > deadline => return Err(io::Error::other("the service did not start")),
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Program Files, because the service runs as System: its program must sit where only
+/// administrators can replace it.
+pub fn program_dir() -> io::Result<PathBuf> {
+    Ok(admin::known_folder(&FOLDERID_ProgramFiles)?.join(NAME))
+}
+
+/// Needs no special rights.
+pub fn is_installed() -> io::Result<bool> {
+    let manager = opened(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
+    find(&manager, SERVICE_QUERY_STATUS).map(|s| s.is_some())
+}
+
+pub fn install() -> io::Result<()> {
+    let manager = manager()?;
+    let service = existing(&manager)?;
+    if let Some(s) = &service {
+        stop(s)?;
+    }
+    let dir = program_dir()?;
+    let target = dir.join("issai.exe");
+    let source = std::env::current_exe()?;
+    if source != target {
+        fs::create_dir_all(&dir).map_err(explain)?;
+        copy_program(&source, &target)?;
+    }
+
+    let window = source.with_file_name("issai-gui.exe");
+    let installed = dir.join("issai-gui.exe");
+    if window.exists() && source != target {
+        if close_window() {
+            println!("closed the issai window to update it; start it again when you like");
+        }
+        if let Err(e) = copy_program(&window, &installed) {
+            println!("the window was not updated; close it and install again: {e}");
+        }
+    }
+    if installed.exists() {
+        let made = shortcut::start_menu_path().and_then(|l| shortcut::create(&l, &installed, DISPLAY));
+        match made {
+            Ok(()) => println!("added issai to the Start menu"),
+            Err(e) => println!("could not add issai to the Start menu: {e}"),
+        }
+    }
+
+    let command = wide(format!("\"{}\" service", target.display()));
+    let service = match service {
+        Some(s) => {
+            checked(unsafe {
+                ChangeServiceConfigW(
+                    s.0,
+                    SERVICE_NO_CHANGE,
+                    SERVICE_AUTO_START,
+                    SERVICE_NO_CHANGE,
+                    command.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                )
+            })?;
+            s
+        }
+        None => opened(unsafe {
+            CreateServiceW(
+                manager.0,
+                wide(NAME).as_ptr(),
+                wide(DISPLAY).as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                command.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            )
+        })?,
+    };
+    configure(&service)?;
+    if let Err(e) = list_in_settings(&dir) {
+        println!("could not add issai to the list of installed apps: {e}");
+    }
+    start(&service)?;
+    println!("installed and running from {}", dir.display());
+    wait_until_indexed()
+}
+
+const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\issai";
+
+/// Lets the user uninstall from Settings, under Apps.
+fn list_in_settings(dir: &Path) -> io::Result<()> {
+    let set = |name: &str, kind, data: &[u8]| {
+        let (key, name) = (wide(APPS), wide(name));
+        let status = unsafe {
+            let (data, len) = (data.as_ptr().cast(), data.len() as u32);
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), kind, data, len)
+        };
+        if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status as i32)) }
+    };
+    let text = |name, value: &str| {
+        let bytes: Vec<u8> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
+        set(name, REG_SZ, &bytes)
+    };
+    let program = dir.join("issai.exe");
+    text("DisplayName", NAME)?;
+    text("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+    text("Publisher", "issai contributors")?;
+    text("URLInfoAbout", env!("CARGO_PKG_REPOSITORY"))?;
+    text("InstallLocation", &dir.display().to_string())?;
+    text("DisplayIcon", &program.display().to_string())?;
+    text("UninstallString", &format!("\"{}\" uninstall", program.display()))?;
+    set("NoModify", REG_DWORD, &1u32.to_le_bytes())?;
+    set("NoRepair", REG_DWORD, &1u32.to_le_bytes())
+}
+
+/// Asks a running window to exit. Returns whether there was one.
+fn close_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    let find = || unsafe { FindWindowW(wide(gui::TITLE).as_ptr(), null()) };
+    let found = !find().is_null();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !find().is_null() && Instant::now() < deadline {
+        unsafe {
+            PostMessageW(find(), gui::WM_EXIT, 0, 0);
+            // For versions that do not know the other message.
+            PostMessageW(find(), WM_CLOSE, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    found
+}
+
+/// The old program can stay locked for a moment after the service has stopped.
+fn copy_program(source: &Path, target: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::copy(source, target) {
+            Ok(_) => return Ok(()),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => return Err(explain(e)),
+        }
+    }
+}
+
+fn configure(service: &ScHandle) -> io::Result<()> {
+    let set = |kind, info: *const core::ffi::c_void| checked(unsafe { ChangeServiceConfig2W(service.0, kind, info) });
+    let mut description = wide(DESCRIPTION);
+    let info = SERVICE_DESCRIPTIONW { lpDescription: description.as_mut_ptr() };
+    set(SERVICE_CONFIG_DESCRIPTION, (&raw const info).cast())?;
+
+    // Restart after a crash, but give up if it keeps happening.
+    let restart = |delay| SC_ACTION { Type: SC_ACTION_RESTART, Delay: delay };
+    let give_up = SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 };
+    let mut actions = [restart(5_000), restart(60_000), give_up];
+    let info = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 24 * 3600,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    set(SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const info).cast())?;
+
+    // Everything else that System could do is dropped.
+    let privileges = "SeChangeNotifyPrivilege\0SeImpersonatePrivilege\0SeManageVolumePrivilege\0\0";
+    let mut privileges: Vec<u16> = privileges.encode_utf16().collect();
+    let info = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: privileges.as_mut_ptr() };
+    set(SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (&raw const info).cast())
+}
+
+fn wait_until_indexed() -> io::Result<()> {
+    let mut client = Client::connect(PIPE)?;
+    let start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let status = client.status()?;
+        // Listing the drives can itself take a while when disks have to spin up.
+        let busy = status.contains("being indexed") || !status.contains(" entries, ");
+        if !busy || start.elapsed() > STATE_TIMEOUT {
+            print!("{status}");
+            return Ok(());
+        }
+    }
+}
+
+pub fn uninstall() -> io::Result<()> {
+    let manager = manager()?;
+    // Even without the service, there may be leftovers to clean up.
+    match existing(&manager)? {
+        Some(service) => {
+            stop(&service)?;
+            checked(unsafe { DeleteService(service.0) })?;
+            println!("service removed");
+        }
+        None => println!("the service is not installed"),
+    }
+
+    // Refuses to touch a folder that an administrator did not create.
+    let data = appdata::secure_dir("")?;
+    remove(&data);
+    for d in volume::drives().iter().filter(|d| d.kind == Kind::Ntfs) {
+        match appdata::remove_drive_dir(d.letter) {
+            Ok(true) => println!("deleted the index on {}:", d.letter),
+            Ok(false) => {}
+            Err(e) => println!("could not delete the index on {}: {e}", d.letter),
+        }
+    }
+    close_window();
+    gui::tray::start_with_windows(false);
+    if let Some(dir) = gui::config::folder().filter(|d| d.exists()) {
+        remove(&dir);
+    }
+    if let Ok(link) = shortcut::start_menu_path() {
+        let _ = fs::remove_file(link);
+    }
+    unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide(APPS).as_ptr()) };
+    remove(&program_dir()?);
+    Ok(())
+}
+
+fn remove(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => println!("deleted {}", dir.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            // Most likely this very program, which Windows can delete on the next start. Under
+            // another name, so that this does not hit a copy installed in the meantime.
+            let left: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            for (i, path) in left.iter().enumerate() {
+                let renamed = dir.join(format!("removed-{}-{i}", std::process::id()));
+                let path = if fs::rename(path, &renamed).is_ok() { &renamed } else { path };
+                delete_on_restart(path);
+            }
+            delete_on_restart(dir);
+            println!("{} will be deleted on the next restart", dir.display());
+        }
+    }
+}
+
+/// Folders only go if they are empty by then.
+fn delete_on_restart(path: &Path) {
+    unsafe { MoveFileExW(wide(path).as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_tell_whether_it_is_installed() {
+        assert!(is_installed().is_ok());
+        let manager = opened(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) }).unwrap();
+        assert!(find(&manager, SERVICE_QUERY_STATUS).is_ok());
+    }
+}

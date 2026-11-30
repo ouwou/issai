@@ -1,0 +1,1672 @@
+//! The search window.
+//!
+//! Win32 calls can re-enter the window procedure, so state lives in cells and no borrow is ever
+//! held across a call that sends messages.
+
+mod bookmarks;
+pub mod config;
+mod explorer;
+mod highlight;
+mod modal;
+mod options;
+mod setup;
+mod text;
+pub mod tray;
+mod worker;
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::Xps::PrintWindow;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Ole::{CF_UNICODETEXT, OleFlushClipboard, OleInitialize, OleUninitialize};
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::pipe::PIPE;
+use crate::query::{HELP, Query};
+use crate::results::{Row, Sort};
+use bookmarks::{Bookmark, FILTERS};
+use config::Config;
+use highlight::{Fonts, Line};
+use options::Choices;
+use text::{Formats, date, extension, full_path, to_wide};
+use worker::{Event, PAGE, Request, Worker};
+
+/// Also the window class.
+pub const TITLE: &str = "issai";
+const WM_EVENT: u32 = WM_APP + 1;
+/// A column was fitted to its contents by the list, which does not know about bold text.
+const WM_FITTED: u32 = WM_APP + 5;
+/// Sent by a second instance.
+const WM_SHOW: u32 = WM_APP + 3;
+/// Sent by the installer: really exit.
+pub const WM_EXIT: u32 = WM_APP + 4;
+const HOTKEY: i32 = 1;
+const TIMER: usize = 1;
+const TICK_MS: u32 = 500;
+const SHOT_TIMER: usize = 2;
+const SHOT_DELAY_MS: u32 = 1500;
+/// How often to look for changes while the window is visible.
+const REFRESH: Duration = Duration::from_secs(2);
+/// Keeps refreshing below this fraction of the time.
+const REFRESH_COST: u32 = 50;
+const MAX_PAGES: usize = 64;
+
+const NAME: i32 = 0;
+const PATH: i32 = 1;
+const SIZE: i32 = 2;
+const MODIFIED: i32 = 3;
+/// Title, alignment.
+const COLUMNS: [(&str, i32); 4] =
+    [("Name", LVCFMT_LEFT), ("Path", LVCFMT_LEFT), ("Size", LVCFMT_RIGHT), ("Date Modified", LVCFMT_LEFT)];
+
+const ID_OPEN: u16 = 100;
+const ID_OPEN_FOLDER: u16 = 101;
+const ID_COPY_NAME: u16 = 102;
+const ID_COPY_PATH: u16 = 103;
+const ID_PROPERTIES: u16 = 104;
+const ID_EXIT: u16 = 105;
+const ID_FOCUS: u16 = 106;
+const ID_REFRESH: u16 = 107;
+const ID_SYNTAX: u16 = 108;
+const ID_OPTIONS: u16 = 109;
+const ID_SORT_NAME: u16 = 110;
+const ID_SORT_SIZE: u16 = 111;
+const ID_SORT_MODIFIED: u16 = 112;
+const ID_SHOW: u16 = 113;
+const ID_SORT_PATH: u16 = 114;
+const ID_ADD_BOOKMARK: u16 = 115;
+const ID_ORGANIZE: u16 = 116;
+const ID_SELECT_ALL: u16 = 117;
+const ID_COPY_FILES: u16 = 118;
+const ID_DELETE: u16 = 119;
+const ID_FILTER: u16 = 300;
+const ID_BOOKMARK: u16 = 400;
+/// Most files that actions apply to at once.
+const MAX_SELECTED: usize = 10_000;
+const MAX_IN_MENU: usize = 1000;
+/// Opening more than this many asks first.
+const MANY: usize = 10;
+const ID_EDIT: u16 = 200;
+const ID_LIST: u16 = 201;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+struct App {
+    window: Cell<HWND>,
+    edit: Cell<HWND>,
+    list: Cell<HWND>,
+    status: Cell<HWND>,
+    font: Cell<HFONT>,
+    bold: Cell<HFONT>,
+    dpi: Cell<u32>,
+    worker: Worker,
+    formats: Formats,
+    request: RefCell<Request>,
+    /// Id of the latest search asked for, and of the one on screen.
+    asked: Cell<u64>,
+    shown: Cell<u64>,
+    /// The latest search repeats the one before it, so the view should stay where it is.
+    is_refresh: Cell<bool>,
+    count: Cell<usize>,
+    /// What the rows on screen were found with, to show what matched.
+    query: RefCell<Query>,
+    pages: RefCell<HashMap<usize, Vec<Row>>>,
+    pending: RefCell<HashSet<usize>>,
+    icons: RefCell<HashMap<String, i32>>,
+    next_check: Cell<Instant>,
+    failed: Cell<bool>,
+    config: RefCell<Config>,
+    /// Index into `FILTERS`.
+    filter: Cell<usize>,
+    bookmarks: RefCell<Vec<Bookmark>>,
+    search_menu: Cell<HMENU>,
+    bookmarks_menu: Cell<HMENU>,
+    /// Started for development: leaves no traces and does not take over keys.
+    dev: bool,
+    shot: Option<String>,
+}
+
+thread_local! {
+    static APP: OnceCell<App> = const { OnceCell::new() };
+}
+
+fn with_app<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
+    APP.with(|a| a.get().map(f))
+}
+
+pub fn run() {
+    let mut pipe = PIPE.to_string();
+    let mut query = String::new();
+    let mut shot = None;
+    let (mut dev, mut offscreen, mut background) = (false, false, false);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            // For development: another server, and a picture of the window without showing it.
+            "--pipe" => {
+                pipe = args.next().unwrap_or(pipe);
+                dev = true;
+            }
+            "--offscreen" => offscreen = true,
+            "--background" => background = true,
+            "--shot" => shot = args.next(),
+            text => query = text.to_string(),
+        }
+    }
+    offscreen |= shot.is_some();
+    dev |= offscreen;
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if !dev && !background && setup::offer() {
+            return;
+        }
+        if !dev && already_running(!background) {
+            return;
+        }
+        // Copying files to the clipboard needs more than plain COM.
+        OleInitialize(null());
+        let classes = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_HOTKEY_CLASS,
+        };
+        InitCommonControlsEx(&classes);
+
+        let instance = GetModuleHandleW(null());
+        let class_name = wide(TITLE);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: tray::icon(SM_CXICON),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: tray::icon(SM_CXSMICON),
+        };
+        RegisterClassExW(&class);
+
+        let (style, x) = if offscreen { (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20_000) } else { (0, CW_USEDEFAULT) };
+        let dpi = GetDpiForSystem() as i32;
+        let (menu, search_menu, bookmarks_menu) = menu_bar();
+        let window = CreateWindowExW(
+            style,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x,
+            if offscreen { 0 } else { CW_USEDEFAULT },
+            1000 * dpi / 96,
+            640 * dpi / 96,
+            null_mut(),
+            menu,
+            instance,
+            null(),
+        );
+        if window.is_null() {
+            return;
+        }
+
+        let target = window as isize;
+        let worker = Worker::start(pipe, move |event| {
+            let boxed = Box::into_raw(Box::new(event));
+            if PostMessageW(target as HWND, WM_EVENT, 0, boxed as LPARAM) == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        });
+        let config = if dev { Config::default() } else { Config::load() };
+        let request = Request { sort: config.sort, descending: config.descending, ..Request::default() };
+        let app = App {
+            window: Cell::new(window),
+            edit: Cell::new(null_mut()),
+            list: Cell::new(null_mut()),
+            status: Cell::new(null_mut()),
+            font: Cell::new(null_mut()),
+            bold: Cell::new(null_mut()),
+            dpi: Cell::new(GetDpiForWindow(window)),
+            worker,
+            formats: Formats::new(),
+            request: RefCell::new(request),
+            asked: Cell::new(0),
+            shown: Cell::new(0),
+            is_refresh: Cell::new(false),
+            count: Cell::new(0),
+            query: RefCell::new(Query::new("")),
+            pages: RefCell::default(),
+            pending: RefCell::default(),
+            icons: RefCell::default(),
+            next_check: Cell::new(Instant::now()),
+            failed: Cell::new(false),
+            config: RefCell::new(config),
+            filter: Cell::new(0),
+            bookmarks: RefCell::new(if dev { Vec::new() } else { bookmarks::load() }),
+            search_menu: Cell::new(search_menu),
+            bookmarks_menu: Cell::new(bookmarks_menu),
+            dev,
+            shot,
+        };
+        APP.with(|a| a.set(app).ok().expect("set once"));
+        with_app(|a| {
+            a.create_controls(&query);
+            a.show_bookmarks();
+            if offscreen {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                a.search(false);
+                if a.shot.is_some() {
+                    SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS, None);
+                }
+                return;
+            }
+            if !dev {
+                a.restore_place();
+                tray::add(window);
+                if !a.register_hotkey() && !background {
+                    a.set_status("the hotkey is used by another program; see Tools, Options");
+                }
+            }
+            if !background {
+                a.show();
+            }
+        });
+
+        let keys = accelerators();
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if TranslateAcceleratorW(window, keys, &message) == 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        // Keeps copied files available after this program is gone.
+        OleFlushClipboard();
+        OleUninitialize();
+    }
+}
+
+fn taskbar_created() -> u32 {
+    use std::sync::OnceLock;
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
+/// Whether another instance runs for this user, which is then shown if wanted.
+unsafe fn already_running(show: bool) -> bool {
+    unsafe {
+        // Kept until the process ends.
+        CreateMutexW(null(), 0, wide("Local\\issai-gui").as_ptr());
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        let other = FindWindowW(wide(TITLE).as_ptr(), null());
+        if show && !other.is_null() {
+            let mut process = 0;
+            GetWindowThreadProcessId(other, &mut process);
+            AllowSetForegroundWindow(process);
+            PostMessageW(other, WM_SHOW, 0, 0);
+        }
+        true
+    }
+}
+
+/// The menu bar, and its Search and Bookmarks menus.
+unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
+    unsafe {
+        let bar = CreateMenu();
+        let add = |title: &str, items: &[(u16, &str)]| {
+            let menu = popup(items);
+            AppendMenuW(bar, MF_POPUP, menu as usize, wide(title).as_ptr());
+            menu
+        };
+        add(
+            "&File",
+            &[
+                (ID_OPEN, "&Open\tEnter"),
+                (ID_OPEN_FOLDER, "Open &Folder\tCtrl+Enter"),
+                (ID_PROPERTIES, "P&roperties\tAlt+Enter"),
+                (0, ""),
+                (ID_EXIT, "E&xit"),
+            ],
+        );
+        add(
+            "&Edit",
+            &[
+                (ID_COPY_NAME, "Copy &Name"),
+                (ID_COPY_PATH, "Copy &Full Path\tCtrl+Shift+C"),
+                (ID_COPY_FILES, "&Copy Files"),
+                (ID_DELETE, "&Delete Files"),
+                (0, ""),
+                (ID_SELECT_ALL, "Select &All"),
+            ],
+        );
+        add(
+            "&View",
+            &[
+                (ID_SORT_NAME, "Sort by &Name"),
+                (ID_SORT_PATH, "Sort by &Path"),
+                (ID_SORT_SIZE, "Sort by &Size"),
+                (ID_SORT_MODIFIED, "Sort by &Date Modified"),
+                (0, ""),
+                (ID_REFRESH, "&Refresh\tF5"),
+            ],
+        );
+        let search =
+            add("&Search", &[(ID_FOCUS, "&Focus Search Box\tCtrl+F"), (ID_SYNTAX, "Search &Syntax\tF1"), (0, "")]);
+        for (id, (name, _)) in (ID_FILTER..).zip(FILTERS) {
+            AppendMenuW(search, MF_STRING, id as usize, wide(name).as_ptr());
+        }
+        CheckMenuRadioItem(
+            search,
+            ID_FILTER as u32,
+            (ID_FILTER as usize + FILTERS.len() - 1) as u32,
+            ID_FILTER as u32,
+            MF_BYCOMMAND,
+        );
+        let bookmarks = add(
+            "&Bookmarks",
+            &[(ID_ADD_BOOKMARK, "&Add to Bookmarks...\tCtrl+D"), (ID_ORGANIZE, "&Organize Bookmarks...")],
+        );
+        add("&Tools", &[(ID_OPTIONS, "&Options...")]);
+        (bar, search, bookmarks)
+    }
+}
+
+unsafe fn popup(items: &[(u16, &str)]) -> HMENU {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for &(id, title) in items {
+            let kind = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+            AppendMenuW(menu, kind, id as usize, wide(title).as_ptr());
+        }
+        menu
+    }
+}
+
+unsafe fn accelerators() -> HACCEL {
+    let key = |flags: u8, key: u16, cmd: u16| ACCEL { fVirt: FVIRTKEY | flags, key, cmd };
+    let table = [
+        key(FCONTROL, VK_RETURN, ID_OPEN_FOLDER),
+        key(FALT, VK_RETURN, ID_PROPERTIES),
+        key(FCONTROL | FSHIFT, b'C' as u16, ID_COPY_PATH),
+        key(FCONTROL, b'F' as u16, ID_FOCUS),
+        key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
+        key(0, VK_F3, ID_FOCUS),
+        key(0, VK_F5, ID_REFRESH),
+        key(0, VK_F1, ID_SYNTAX),
+    ];
+    unsafe { CreateAcceleratorTableW(table.as_ptr(), table.len() as i32) }
+}
+
+impl App {
+    unsafe fn create_controls(&self, query: &str) {
+        unsafe {
+            let window = self.window.get();
+            let instance = GetModuleHandleW(null());
+            let child = |class: *const u16, text: &str, ex: u32, style: u32, id: u16| {
+                CreateWindowExW(
+                    ex,
+                    class,
+                    wide(text).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | style,
+                    0,
+                    0,
+                    0,
+                    0,
+                    window,
+                    id as usize as HMENU,
+                    instance,
+                    null(),
+                )
+            };
+            let edit_class = wide("EDIT");
+            let edit = child(edit_class.as_ptr(), query, WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_EDIT);
+            SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+            let list = child(
+                WC_LISTVIEWW,
+                "",
+                0,
+                WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+                ID_LIST,
+            );
+            let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
+            SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, extended as LPARAM);
+            SetWindowTheme(list, wide("Explorer").as_ptr(), null());
+            let status = child(STATUSCLASSNAMEW, "", 0, SBARS_SIZEGRIP, 0);
+            self.edit.set(edit);
+            self.list.set(list);
+            self.status.set(status);
+
+            let mut info: SHFILEINFOW = std::mem::zeroed();
+            let images = SHGetFileInfoW(
+                wide("x.txt").as_ptr(),
+                0x80,
+                &mut info,
+                size_of_val(&info) as u32,
+                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+            );
+            SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as LPARAM);
+
+            for (i, (title, format)) in COLUMNS.iter().enumerate() {
+                let mut title = wide(title);
+                let mut column: LVCOLUMNW = std::mem::zeroed();
+                column.mask = LVCF_TEXT | LVCF_FMT;
+                column.fmt = *format;
+                column.pszText = title.as_mut_ptr();
+                SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as LPARAM);
+            }
+            let order = self.config.borrow().order;
+            SendMessageW(list, LVM_SETCOLUMNORDERARRAY, order.len(), order.as_ptr() as LPARAM);
+            self.apply_dpi();
+            self.show_sort();
+            // Puts the caret after an initial query.
+            SendMessageW(edit, EM_SETSEL, query.len(), query.len() as LPARAM);
+        }
+    }
+
+    fn scaled(&self, n: i32) -> i32 {
+        n * self.dpi.get() as i32 / 96
+    }
+
+    unsafe fn apply_dpi(&self) {
+        unsafe {
+            let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+            metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                (&raw mut metrics).cast(),
+                0,
+                self.dpi.get(),
+            );
+            let font = CreateFontIndirectW(&metrics.lfMessageFont);
+            metrics.lfMessageFont.lfWeight = FW_BOLD as i32;
+            let old_bold = self.bold.replace(CreateFontIndirectW(&metrics.lfMessageFont));
+            let old = self.font.replace(font);
+            for control in [self.edit.get(), self.list.get(), self.status.get()] {
+                SendMessageW(control, WM_SETFONT, font as usize, 1);
+            }
+            for old in [old, old_bold] {
+                if !old.is_null() {
+                    DeleteObject(old);
+                }
+            }
+            let widths = self.config.borrow().widths;
+            for (i, width) in widths.into_iter().enumerate() {
+                SendMessageW(self.list.get(), LVM_SETCOLUMNWIDTH, i, self.scaled(width) as LPARAM);
+            }
+            self.layout();
+        }
+    }
+
+    unsafe fn layout(&self) {
+        unsafe {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(self.window.get(), &mut client);
+            SendMessageW(self.status.get(), WM_SIZE, 0, 0);
+            let mut status: RECT = std::mem::zeroed();
+            GetWindowRect(self.status.get(), &mut status);
+            let bottom = client.bottom - (status.bottom - status.top);
+
+            let dc = GetDC(self.edit.get());
+            let old = SelectObject(dc, self.font.get());
+            let mut metrics: TEXTMETRICW = std::mem::zeroed();
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+            ReleaseDC(self.edit.get(), dc);
+            let edit_height = metrics.tmHeight + self.scaled(8);
+            MoveWindow(self.edit.get(), 0, 0, client.right, edit_height, 1);
+            MoveWindow(self.list.get(), 0, edit_height, client.right, (bottom - edit_height).max(0), 1);
+        }
+    }
+
+    // ---- showing, hiding and remembering
+
+    unsafe fn show(&self) {
+        unsafe {
+            let window = self.window.get();
+            let was_hidden = IsWindowVisible(window) == 0;
+            let maximized = self.config.borrow().maximized && was_hidden;
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            } else if maximized {
+                ShowWindow(window, SW_SHOWMAXIMIZED);
+            } else {
+                ShowWindow(window, SW_SHOW);
+            }
+            SetForegroundWindow(window);
+            self.command(ID_FOCUS);
+            if was_hidden {
+                SetTimer(window, TIMER, TICK_MS, None);
+                self.search(false);
+            }
+        }
+    }
+
+    /// Keeps as little as possible while out of sight.
+    unsafe fn hide(&self) {
+        unsafe {
+            self.remember();
+            ShowWindow(self.window.get(), SW_HIDE);
+            KillTimer(self.window.get(), TIMER);
+            // Results still on their way are no longer wanted.
+            self.asked.set(self.asked.get() + 1);
+            self.worker.disconnect();
+            self.count.set(0);
+            SendMessageW(self.list.get(), LVM_SETITEMCOUNT, 0, 0);
+            *self.pages.borrow_mut() = HashMap::new();
+            *self.pending.borrow_mut() = HashSet::new();
+            K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
+    unsafe fn toggle(&self) {
+        unsafe {
+            let window = self.window.get();
+            let in_front = IsWindowVisible(window) != 0 && GetForegroundWindow() == window;
+            if in_front && IsIconic(window) == 0 { self.close() } else { self.show() }
+        }
+    }
+
+    unsafe fn close(&self) {
+        unsafe {
+            if self.dev || !self.config.borrow().background {
+                DestroyWindow(self.window.get());
+                return;
+            }
+            self.hide();
+            let told = std::mem::replace(&mut self.config.borrow_mut().told, true);
+            if !told {
+                tray::notify(self.window.get(), "Still running here. Right-click this icon to exit.");
+                self.save();
+            }
+        }
+    }
+
+    unsafe fn register_hotkey(&self) -> bool {
+        let hotkey = self.config.borrow().hotkey;
+        unsafe {
+            UnregisterHotKey(self.window.get(), HOTKEY);
+            if hotkey == 0 {
+                return true;
+            }
+            let flag = |from: u32, to: u32| if (hotkey >> 8) as u32 & from != 0 { to } else { 0 };
+            let modifiers = flag(HOTKEYF_SHIFT, MOD_SHIFT)
+                | flag(HOTKEYF_CONTROL, MOD_CONTROL)
+                | flag(HOTKEYF_ALT, MOD_ALT)
+                | MOD_NOREPEAT;
+            RegisterHotKey(self.window.get(), HOTKEY, modifiers, (hotkey & 0xFF) as u32) != 0
+        }
+    }
+
+    unsafe fn options(&self) {
+        unsafe {
+            let now = {
+                let c = self.config.borrow();
+                Choices { hotkey: c.hotkey, background: c.background, startup: tray::starts_with_windows() }
+            };
+            // Otherwise pressing the current hotkey would hide the window instead.
+            UnregisterHotKey(self.window.get(), HOTKEY);
+            let dpi = self.dpi.get() as i32;
+            let chosen = options::ask(self.window.get(), self.font.get(), dpi, now);
+            if self.dev || IsWindow(self.window.get()) == 0 {
+                return;
+            }
+            if let Some(c) = chosen {
+                {
+                    let mut config = self.config.borrow_mut();
+                    config.hotkey = c.hotkey;
+                    config.background = c.background;
+                }
+                if c.startup != now.startup {
+                    tray::start_with_windows(c.startup);
+                }
+                self.save();
+            }
+            if !self.register_hotkey() {
+                let text = wide("That hotkey is already used by another program. Choose a different one.");
+                MessageBoxW(self.window.get(), text.as_ptr(), wide(TITLE).as_ptr(), MB_ICONWARNING);
+            }
+        }
+    }
+
+    unsafe fn restore_place(&self) {
+        let Some([left, top, right, bottom]) = self.config.borrow().place else { return };
+        unsafe {
+            let place = RECT { left, top, right, bottom };
+            // The monitor may be gone.
+            if MonitorFromRect(&place, MONITOR_DEFAULTTONULL).is_null() {
+                return;
+            }
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = size_of::<WINDOWPLACEMENT>() as u32;
+            p.showCmd = SW_HIDE as u32;
+            p.rcNormalPosition = place;
+            SetWindowPlacement(self.window.get(), &p);
+        }
+    }
+
+    /// Takes note of the layout, while the window is still in a state worth keeping.
+    unsafe fn remember(&self) {
+        unsafe {
+            if self.dev || IsWindowVisible(self.window.get()) == 0 {
+                return;
+            }
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(self.window.get(), &mut p);
+            let r = p.rcNormalPosition;
+            self.remember_columns();
+            {
+                let request = self.request.borrow();
+                let mut c = self.config.borrow_mut();
+                c.place = Some([r.left, r.top, r.right, r.bottom]);
+                c.maximized = p.showCmd == SW_SHOWMAXIMIZED as u32
+                    || (p.showCmd == SW_SHOWMINIMIZED as u32 && p.flags & WPF_RESTORETOMAXIMIZED != 0);
+                c.sort = request.sort;
+                c.descending = request.descending;
+            }
+            self.save();
+        }
+    }
+
+    unsafe fn remember_columns(&self) {
+        unsafe {
+            let list = self.list.get();
+            let dpi = self.dpi.get() as i32;
+            let widths = [0, 1, 2, 3].map(|i| {
+                let px = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+                (px * 96 + dpi / 2) / dpi
+            });
+            let mut order = [0i32; 4];
+            let ok = SendMessageW(list, LVM_GETCOLUMNORDERARRAY, 4, order.as_mut_ptr() as LPARAM);
+            let mut c = self.config.borrow_mut();
+            c.widths = widths;
+            if ok != 0 {
+                c.order = order;
+            }
+        }
+    }
+
+    fn save(&self) {
+        if !self.dev {
+            // Losing the layout is not worth bothering anyone about.
+            let _ = self.config.borrow().save();
+        }
+    }
+
+    unsafe fn tray_menu(&self) {
+        unsafe {
+            let window = self.window.get();
+            let mut p: POINT = std::mem::zeroed();
+            GetCursorPos(&mut p);
+            let menu = popup(&[(ID_SHOW, "&Show issai"), (ID_OPTIONS, "&Options..."), (0, ""), (ID_EXIT, "E&xit")]);
+            SetMenuDefaultItem(menu, ID_SHOW as u32, 0);
+            // Required for the menu to close when clicking elsewhere.
+            SetForegroundWindow(window);
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, window, null());
+            PostMessageW(window, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
+    }
+
+    // ---- searching
+
+    fn search(&self, refresh: bool) {
+        let text = unsafe { window_text(self.edit.get()) };
+        let filter = FILTERS[self.filter.get()].1;
+        let title = if text.is_empty() { TITLE.to_string() } else { format!("{text} - {TITLE}") };
+        unsafe { SetWindowTextW(self.window.get(), wide(&title).as_ptr()) };
+        self.request.borrow_mut().text = format!("{filter} {text}").trim_start().to_string();
+        let id = self.asked.get() + 1;
+        self.asked.set(id);
+        self.is_refresh.set(refresh);
+        let page = if refresh { self.top_index() / PAGE } else { 0 };
+        let request = self.request.borrow().clone();
+        self.worker.search(id, request, page);
+    }
+
+    fn top_index(&self) -> usize {
+        unsafe { SendMessageW(self.list.get(), LVM_GETTOPINDEX, 0, 0).max(0) as usize }
+    }
+
+    fn handle(&self, event: Event) {
+        match event {
+            Event::Found { id, count, problem, elapsed, page, rows } if id == self.asked.get() => {
+                self.shown.set(id);
+                self.count.set(count);
+                *self.query.borrow_mut() = Query::new(&self.request.borrow().text);
+                self.failed.set(false);
+                self.pending.borrow_mut().clear();
+                *self.pages.borrow_mut() = HashMap::from([(page, rows)]);
+                self.next_check.set(Instant::now() + REFRESH.max(elapsed * REFRESH_COST));
+                let flags = if self.is_refresh.get() { LVSICF_NOSCROLL } else { 0 };
+                let shown = count.min(i32::MAX as usize);
+                unsafe {
+                    let list = self.list.get();
+                    if !self.is_refresh.get() {
+                        self.deselect();
+                    }
+                    SendMessageW(list, LVM_SETITEMCOUNT, shown, flags as LPARAM);
+                    if !self.is_refresh.get() && count > 0 {
+                        SendMessageW(list, LVM_ENSUREVISIBLE, 0, 0);
+                    }
+                    InvalidateRect(list, null(), 0);
+                }
+                let noun = if count == 1 { "object" } else { "objects" };
+                let filter = match self.filter.get() {
+                    0 => String::new(),
+                    i => format!("{}: ", FILTERS[i].0),
+                };
+                let status = format!("{filter}{} {noun}", self.formats.number(count as u64));
+                self.set_status(&problem.unwrap_or(status));
+            }
+            Event::Rows { id, page, rows } if id == self.shown.get() => {
+                let (first, last) = (page * PAGE, page * PAGE + rows.len());
+                {
+                    let mut pages = self.pages.borrow_mut();
+                    if pages.len() >= MAX_PAGES {
+                        pages.clear();
+                    }
+                    pages.insert(page, rows);
+                }
+                self.pending.borrow_mut().remove(&page);
+                unsafe { SendMessageW(self.list.get(), LVM_REDRAWITEMS, first, last as LPARAM) };
+            }
+            Event::Changed => {
+                if unsafe { IsWindowVisible(self.window.get()) } != 0 {
+                    self.search(true);
+                }
+            }
+            Event::Failed(why) => {
+                self.failed.set(true);
+                self.next_check.set(Instant::now() + REFRESH);
+                self.set_status(&why);
+            }
+            // Overtaken by a newer search.
+            Event::Found { .. } | Event::Rows { .. } => {}
+        }
+    }
+
+    fn tick(&self) {
+        if Instant::now() < self.next_check.get() {
+            return;
+        }
+        self.next_check.set(Instant::now() + REFRESH);
+        if self.failed.get() {
+            return self.search(true);
+        }
+        let hidden = unsafe { IsIconic(self.window.get()) != 0 || IsWindowVisible(self.window.get()) == 0 };
+        // A refresh moves rows, so the selection would end up on a different file.
+        if !hidden && self.selected().is_none() {
+            self.worker.check_changes();
+        }
+    }
+
+    fn set_status(&self, text: &str) {
+        unsafe { SendMessageW(self.status.get(), SB_SETTEXTW, 0, wide(text).as_ptr() as LPARAM) };
+    }
+
+    // ---- rows
+
+    /// Reads a row if it is loaded, and asks for it otherwise.
+    fn row<T>(&self, index: usize, read: impl FnOnce(&Row) -> T) -> Option<T> {
+        if index >= self.count.get() {
+            return None;
+        }
+        let page = index / PAGE;
+        if let Some(rows) = self.pages.borrow().get(&page) {
+            return rows.get(index % PAGE).map(read);
+        }
+        if self.pending.borrow_mut().insert(page) {
+            self.worker.page(self.shown.get(), page);
+        }
+        None
+    }
+
+    fn cell(&self, index: usize, column: i32) -> Vec<u16> {
+        let text = self.row(index, |r| match column {
+            NAME => to_wide(&r.name),
+            PATH => to_wide(&r.folder),
+            SIZE if r.meta.is_dir => Vec::new(),
+            SIZE => self.formats.size(r.meta.size).encode_utf16().collect(),
+            MODIFIED => date(r.meta.modified).encode_utf16().collect(),
+            _ => Vec::new(),
+        });
+        text.unwrap_or_default()
+    }
+
+    /// Icons go by type alone: looking inside files would mean waiting for the disk.
+    fn icon(&self, index: usize) -> i32 {
+        let Some(kind) = self.row(index, |r| if r.meta.is_dir { "\\".to_string() } else { extension(&r.name) }) else {
+            return 0;
+        };
+        if let Some(&icon) = self.icons.borrow().get(&kind) {
+            return icon;
+        }
+        let is_dir = kind == "\\";
+        let sample = if is_dir { "folder".to_string() } else { format!("x.{kind}") };
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        unsafe {
+            SHGetFileInfoW(
+                wide(&sample).as_ptr(),
+                if is_dir { 0x10 } else { 0x80 },
+                &mut info,
+                size_of_val(&info) as u32,
+                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+            )
+        };
+        self.icons.borrow_mut().insert(kind, info.iIcon);
+        info.iIcon
+    }
+
+    /// The text of a cell in which something matched.
+    fn line(&self, index: usize, column: i32) -> Option<Line> {
+        self.row(index, |r| {
+            let found = self.query.borrow().highlights(&r.folder, &r.name);
+            match column {
+                NAME => Line::new(&r.name, &found.name),
+                PATH => Line::new(&r.folder, &found.folder),
+                _ => None,
+            }
+        })?
+    }
+
+    fn fonts(&self) -> Fonts {
+        Fonts { plain: self.font.get(), bold: self.bold.get() }
+    }
+
+    /// The list draws everything but the cells in which something matched.
+    unsafe fn custom_draw(&self, draw: &NMLVCUSTOMDRAW) -> u32 {
+        const BEFORE_SUBITEM: u32 = CDDS_SUBITEM | CDDS_ITEMPREPAINT;
+        match draw.nmcd.dwDrawStage {
+            CDDS_PREPAINT if highlight::is_high_contrast() => CDRF_DODEFAULT,
+            CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
+            CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
+            BEFORE_SUBITEM => {
+                let (index, column) = (draw.nmcd.dwItemSpec, draw.iSubItem);
+                if unsafe { self.draw_cell(draw.nmcd.hdc, index, column) } { CDRF_SKIPDEFAULT } else { CDRF_DODEFAULT }
+            }
+            _ => CDRF_DODEFAULT,
+        }
+    }
+
+    /// Returns whether there was anything to draw. The row's background is already there.
+    unsafe fn draw_cell(&self, dc: HDC, index: usize, column: i32) -> bool {
+        let Some(line) = self.line(index, column) else { return false };
+        unsafe {
+            if column == NAME {
+                let list = self.list.get();
+                let images = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) as HIMAGELIST;
+                let (mut width, mut height) = (0, 0);
+                ImageList_GetIconSize(images, &mut width, &mut height);
+                let r = self.cell_part(index, column, LVIR_ICON);
+                let y = r.top + (r.bottom - r.top - height) / 2;
+                ImageList_Draw(images, self.icon(index), dc, r.left, y, ILD_TRANSPARENT);
+            }
+            let area = self.text_area(index, column);
+            let old = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            line.draw(dc, self.fonts(), &area);
+            SetTextColor(dc, old);
+        }
+        true
+    }
+
+    unsafe fn cell_part(&self, index: usize, column: i32, part: u32) -> RECT {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (r.left, r.top) = (part as i32, column);
+            SendMessageW(self.list.get(), LVM_GETSUBITEMRECT, index, &mut r as *mut _ as LPARAM);
+            r
+        }
+    }
+
+    /// Where the list puts a cell's text.
+    unsafe fn text_area(&self, index: usize, column: i32) -> RECT {
+        unsafe {
+            let part = if column == NAME { LVIR_LABEL } else { LVIR_BOUNDS };
+            let mut r = self.cell_part(index, column, part);
+            let edge = GetSystemMetricsForDpi(SM_CXEDGE, self.dpi.get());
+            let margin = if column == NAME { edge } else { edge * 3 };
+            r.left += margin;
+            r.right -= margin;
+            r
+        }
+    }
+
+    /// Widens a column as far as the rows on screen need.
+    unsafe fn fit_bold(&self, column: i32) {
+        unsafe {
+            let list = self.list.get();
+            let top = self.top_index();
+            let rows = SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize + 1;
+            let width = SendMessageW(list, LVM_GETCOLUMNWIDTH, column as usize, 0) as i32;
+            let dc = GetDC(list);
+            let mut missing = 0;
+            for index in top..top + rows {
+                if let Some(line) = self.line(index, column) {
+                    let area = self.text_area(index, column);
+                    missing = missing.max(line.width(dc, self.fonts()) - (area.right - area.left));
+                }
+            }
+            ReleaseDC(list, dc);
+            if missing > 0 {
+                let width = (width + missing) as LPARAM;
+                SendMessageW(list, LVM_SETCOLUMNWIDTH, column as usize, width);
+            }
+        }
+    }
+
+    fn selected(&self) -> Option<usize> {
+        let i = unsafe { SendMessageW(self.list.get(), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) };
+        usize::try_from(i).ok()
+    }
+
+    unsafe fn select(&self, index: usize) {
+        unsafe {
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            SendMessageW(self.list.get(), LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
+            SendMessageW(self.list.get(), LVM_ENSUREVISIBLE, index, 0);
+        }
+    }
+
+    /// Selects or deselects a row, or all with `usize::MAX`.
+    unsafe fn set_selected(&self, index: usize, on: bool) {
+        unsafe {
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_SELECTED;
+            item.state = if on { LVIS_SELECTED } else { 0 };
+            SendMessageW(self.list.get(), LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
+        }
+    }
+
+    unsafe fn deselect(&self) {
+        unsafe {
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            SendMessageW(self.list.get(), LVM_SETITEMSTATE, usize::MAX, &item as *const _ as LPARAM);
+        }
+    }
+
+    // ---- sorting
+
+    fn sort_by(&self, sort: Sort) {
+        {
+            let mut r = self.request.borrow_mut();
+            // Largest and newest are what people usually look for.
+            r.descending = match sort {
+                _ if r.sort == sort => !r.descending,
+                Sort::Name | Sort::Path => false,
+                Sort::Size | Sort::Modified => true,
+            };
+            r.sort = sort;
+        }
+        unsafe { self.show_sort() };
+        self.search(false);
+    }
+
+    unsafe fn show_sort(&self) {
+        let (sort, descending) = {
+            let r = self.request.borrow();
+            (r.sort, r.descending)
+        };
+        let sorted = match sort {
+            Sort::Name => NAME,
+            Sort::Size => SIZE,
+            Sort::Modified => MODIFIED,
+            Sort::Path => PATH,
+        };
+        unsafe {
+            let header = SendMessageW(self.list.get(), LVM_GETHEADER, 0, 0) as HWND;
+            for i in 0..COLUMNS.len() {
+                let mut item: HDITEMW = std::mem::zeroed();
+                item.mask = HDI_FORMAT;
+                SendMessageW(header, HDM_GETITEMW, i, &mut item as *mut _ as LPARAM);
+                item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+                if i as i32 == sorted {
+                    item.fmt |= if descending { HDF_SORTDOWN } else { HDF_SORTUP };
+                }
+                SendMessageW(header, HDM_SETITEMW, i, &item as *const _ as LPARAM);
+            }
+        }
+    }
+
+    // ---- actions on the selected row, always by the path that is on screen
+
+    /// Full path and name of every selected row, or `None` with the reason in the status bar.
+    fn selected_rows(&self, limit: usize) -> Option<Vec<(Vec<u16>, Vec<u16>)>> {
+        let mut indices = Vec::new();
+        let mut at = usize::MAX;
+        loop {
+            let next = unsafe { SendMessageW(self.list.get(), LVM_GETNEXTITEM, at, LVNI_SELECTED as LPARAM) };
+            let Ok(next) = usize::try_from(next) else { break };
+            if indices.len() == limit {
+                self.set_status(&format!("select at most {} files for this", self.formats.number(limit as u64)));
+                return None;
+            }
+            indices.push(next);
+            at = next;
+        }
+        let mut rows: HashMap<usize, (Vec<u16>, Vec<u16>)> = HashMap::new();
+        let mut take = |page: usize, list: &[Row]| {
+            for (index, r) in (page * PAGE..).zip(list) {
+                if indices.binary_search(&index).is_ok() {
+                    rows.insert(index, (full_path(&r.folder, &r.name), to_wide(&r.name)));
+                }
+            }
+        };
+        let mut missing = Vec::new();
+        {
+            let pages = self.pages.borrow();
+            let mut wanted: Vec<usize> = indices.iter().map(|i| i / PAGE).collect();
+            wanted.dedup();
+            for page in wanted {
+                match pages.get(&page) {
+                    Some(list) => take(page, list),
+                    None => missing.push(page),
+                }
+            }
+        }
+        if !missing.is_empty() {
+            match self.worker.fetch(self.shown.get(), missing) {
+                Some(fetched) => fetched.iter().for_each(|(page, list)| take(*page, list)),
+                None => {
+                    self.set_status("the results have changed; select again");
+                    return None;
+                }
+            }
+        }
+        // All or nothing: acting on only part of a selection would be a surprise.
+        let all: Option<Vec<_>> = indices.iter().map(|i| rows.remove(i)).collect();
+        all.filter(|a| !a.is_empty())
+    }
+
+    // ---- filters and bookmarks
+
+    fn set_filter(&self, index: usize) {
+        self.filter.set(index);
+        let last = ID_FILTER as usize + FILTERS.len() - 1;
+        unsafe {
+            CheckMenuRadioItem(
+                self.search_menu.get(),
+                ID_FILTER as u32,
+                last as u32,
+                (ID_FILTER as usize + index) as u32,
+                MF_BYCOMMAND,
+            );
+        }
+    }
+
+    unsafe fn show_bookmarks(&self) {
+        unsafe {
+            let menu = self.bookmarks_menu.get();
+            const FIXED: i32 = 2;
+            while GetMenuItemCount(menu) > FIXED {
+                DeleteMenu(menu, FIXED as u32, MF_BYPOSITION);
+            }
+            let bookmarks = self.bookmarks.borrow();
+            if !bookmarks.is_empty() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            for (id, b) in (ID_BOOKMARK..).zip(bookmarks.iter()) {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(&b.name.replace('&', "&&")).as_ptr());
+            }
+        }
+    }
+
+    unsafe fn keep_bookmarks(&self, all: Vec<Bookmark>) {
+        unsafe {
+            *self.bookmarks.borrow_mut() = all;
+            self.show_bookmarks();
+            let saved = if self.dev { Ok(()) } else { bookmarks::save(&self.bookmarks.borrow()) };
+            if let Err(e) = saved {
+                self.set_status(&format!("could not save the bookmarks: {e}"));
+            }
+        }
+    }
+
+    unsafe fn add_bookmark(&self) {
+        unsafe {
+            if self.bookmarks.borrow().len() >= bookmarks::MAX {
+                self.set_status("there are too many bookmarks; delete some first");
+                return;
+            }
+            let text = window_text(self.edit.get());
+            let (filter, filter_name) = (self.filter.get(), FILTERS[self.filter.get()].0);
+            let suggestion = match (filter, text.is_empty()) {
+                (0, false) => text.clone(),
+                (_, true) => filter_name.to_string(),
+                (_, false) => format!("{filter_name}: {text}"),
+            };
+            let dpi = self.dpi.get() as i32;
+            let Some(name) = bookmarks::ask_name(self.window.get(), self.font.get(), dpi, &suggestion) else {
+                return;
+            };
+            let (sort, descending) = {
+                let r = self.request.borrow();
+                (r.sort, r.descending)
+            };
+            let mut all = self.bookmarks.borrow().clone();
+            all.push(Bookmark { name, text, filter, sort, descending });
+            self.keep_bookmarks(all);
+        }
+    }
+
+    unsafe fn organize(&self) {
+        unsafe {
+            let now = self.bookmarks.borrow().clone();
+            let dpi = self.dpi.get() as i32;
+            if let Some(all) = bookmarks::organize(self.window.get(), self.font.get(), dpi, now) {
+                self.keep_bookmarks(all);
+            }
+        }
+    }
+
+    unsafe fn open_bookmark(&self, index: usize) {
+        let Some(b) = self.bookmarks.borrow().get(index).cloned() else { return };
+        self.set_filter(b.filter);
+        {
+            let mut r = self.request.borrow_mut();
+            r.sort = b.sort;
+            r.descending = b.descending;
+        }
+        unsafe {
+            self.show_sort();
+            // Setting the text starts a search.
+            SetWindowTextW(self.edit.get(), wide(&b.text).as_ptr());
+            self.command(ID_FOCUS);
+        }
+    }
+
+    fn command(&self, id: u16) {
+        match id {
+            ID_EXIT => unsafe {
+                DestroyWindow(self.window.get());
+            },
+            ID_FOCUS => unsafe {
+                SetFocus(self.edit.get());
+                SendMessageW(self.edit.get(), EM_SETSEL, 0, -1);
+            },
+            ID_REFRESH => self.search(true),
+            ID_SHOW => unsafe { self.show() },
+            ID_OPTIONS => unsafe { self.options() },
+            ID_SYNTAX => unsafe {
+                let help = wide(&HELP.replace('\t', "\t    "));
+                MessageBoxW(self.window.get(), help.as_ptr(), wide("Search syntax").as_ptr(), MB_OK);
+            },
+            ID_SORT_NAME => self.sort_by(Sort::Name),
+            ID_SORT_PATH => self.sort_by(Sort::Path),
+            ID_SORT_SIZE => self.sort_by(Sort::Size),
+            ID_SORT_MODIFIED => self.sort_by(Sort::Modified),
+            ID_ADD_BOOKMARK => unsafe { self.add_bookmark() },
+            ID_ORGANIZE => unsafe { self.organize() },
+            ID_SELECT_ALL => unsafe { self.set_selected(usize::MAX, true) },
+            id if (ID_FILTER..ID_FILTER + FILTERS.len() as u16).contains(&id) => {
+                self.set_filter((id - ID_FILTER) as usize);
+                self.search(false);
+            }
+            id if (ID_BOOKMARK..ID_BOOKMARK + bookmarks::MAX as u16).contains(&id) => unsafe {
+                self.open_bookmark((id - ID_BOOKMARK) as usize)
+            },
+            _ => unsafe { self.file_command(id) },
+        }
+    }
+
+    unsafe fn file_command(&self, id: u16) {
+        let limit = if id == ID_COPY_NAME || id == ID_COPY_PATH { MAX_SELECTED } else { MAX_IN_MENU };
+        let Some(rows) = self.selected_rows(limit) else { return };
+        let window = self.window.get();
+        let lines = |list: Vec<Vec<u16>>| list.join(&[b'\r' as u16, b'\n' as u16][..]);
+        unsafe {
+            match id {
+                ID_COPY_NAME => copy(window, lines(rows.into_iter().map(|r| r.1).collect())),
+                ID_COPY_PATH => copy(window, lines(rows.into_iter().map(|r| r.0).collect())),
+                ID_OPEN | ID_OPEN_FOLDER => {
+                    if rows.len() > MANY {
+                        let question = wide(&format!("Open {} items?", rows.len()));
+                        let style = MB_YESNO | MB_ICONQUESTION;
+                        if MessageBoxW(window, question.as_ptr(), wide(TITLE).as_ptr(), style) != IDYES {
+                            return;
+                        }
+                    }
+                    for (mut path, _) in rows {
+                        path.push(0);
+                        if id == ID_OPEN {
+                            shell(window, &path, null());
+                        } else {
+                            show_in_folder(&path);
+                        }
+                    }
+                }
+                ID_PROPERTIES | ID_COPY_FILES | ID_DELETE => {
+                    let outcome = explorer::Files::new(&terminated(rows)).and_then(|f| match id {
+                        ID_PROPERTIES => f.properties(),
+                        ID_COPY_FILES => f.copy(),
+                        _ => f.delete(window),
+                    });
+                    if let Err(e) = outcome {
+                        self.set_status(&e.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn context_menu(&self, mut x: i32, mut y: i32) {
+        let Some(index) = self.selected() else { return };
+        unsafe {
+            // The menu key gives no position, so use the row's.
+            if (x, y) == (-1, -1) {
+                let mut r = RECT { left: LVIR_LABEL as i32, top: 0, right: 0, bottom: 0 };
+                SendMessageW(self.list.get(), LVM_GETITEMRECT, index, &mut r as *mut _ as LPARAM);
+                let mut p = POINT { x: r.left, y: r.bottom };
+                ClientToScreen(self.list.get(), &mut p);
+                (x, y) = (p.x, p.y);
+            }
+            let Some(rows) = self.selected_rows(MAX_IN_MENU) else { return };
+            let window = self.window.get();
+            let files = match explorer::Files::new(&terminated(rows)) {
+                Ok(f) => f,
+                Err(e) => return self.set_status(&e.to_string()),
+            };
+            let common = [
+                (ID_OPEN_FOLDER, "Open Folder\tCtrl+Enter"),
+                (ID_COPY_NAME, "Copy Name"),
+                (ID_COPY_PATH, "Copy Full Path\tCtrl+Shift+C"),
+                (0, ""),
+            ];
+            let menu;
+            let id;
+            match files.menu() {
+                Ok(e) => {
+                    menu = popup(&common);
+                    if let Err(why) = e.fill(menu, GetMenuItemCount(menu) as u32) {
+                        self.set_status(&why.to_string());
+                    }
+                    id = e.track(menu, x, y, window);
+                    if id >= explorer::FIRST
+                        && let Err(why) = e.run(window, id)
+                    {
+                        self.set_status(&why.to_string());
+                    }
+                }
+                Err(_) => {
+                    let own = [
+                        (ID_OPEN, "&Open\tEnter"),
+                        (ID_COPY_FILES, "&Copy\tCtrl+C"),
+                        (ID_DELETE, "&Delete\tDel"),
+                        (0, ""),
+                        (ID_PROPERTIES, "P&roperties\tAlt+Enter"),
+                    ];
+                    menu = popup(&[&common[..], &own].concat());
+                    let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+                    id = TrackPopupMenu(menu, flags, x, y, 0, window, null()) as u32;
+                }
+            }
+            if (1..explorer::FIRST).contains(&id) {
+                self.command(id as u16);
+            }
+            DestroyMenu(menu);
+        }
+    }
+
+    unsafe fn notify(&self, header: *const NMHDR) -> LRESULT {
+        unsafe {
+            let code = (*header).code;
+            let from_list = (*header).hwndFrom == self.list.get();
+            match code {
+                LVN_GETDISPINFOW if from_list => {
+                    let item = &mut (*(header as *mut NMLVDISPINFOW)).item;
+                    let index = item.iItem as usize;
+                    if item.mask & LVIF_TEXT != 0 && item.cchTextMax > 0 {
+                        let text = self.cell(index, item.iSubItem);
+                        let n = text.len().min(item.cchTextMax as usize - 1);
+                        std::ptr::copy_nonoverlapping(text.as_ptr(), item.pszText, n);
+                        *item.pszText.add(n) = 0;
+                    }
+                    if item.mask & LVIF_IMAGE != 0 {
+                        item.iImage = self.icon(index);
+                    }
+                }
+                NM_CUSTOMDRAW if from_list => {
+                    return self.custom_draw(&*(header as *const NMLVCUSTOMDRAW)) as LRESULT;
+                }
+                HDN_DIVIDERDBLCLICKW | HDN_DIVIDERDBLCLICKA => {
+                    // The list acts on this only afterwards.
+                    let column = (*(header as *const NMHEADERW)).iItem;
+                    PostMessageW(self.window.get(), WM_FITTED, column as usize, 0);
+                }
+                LVN_COLUMNCLICK if from_list => match (*(header as *const NMLISTVIEW)).iSubItem {
+                    NAME => self.sort_by(Sort::Name),
+                    PATH => self.sort_by(Sort::Path),
+                    SIZE => self.sort_by(Sort::Size),
+                    MODIFIED => self.sort_by(Sort::Modified),
+                    _ => {}
+                },
+                // Ctrl+Enter and Alt+Enter are handled as menu shortcuts.
+                NM_DBLCLK | NM_RETURN if from_list => self.command(ID_OPEN),
+                LVN_KEYDOWN if from_list => {
+                    let control = GetKeyState(VK_CONTROL as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                    // The structure is packed, so its field must be copied out.
+                    let key = (*(header as *const NMLVKEYDOWN)).wVKey;
+                    match key {
+                        VK_DELETE if !shift && !control => self.command(ID_DELETE),
+                        k if k == b'C' as u16 && control && !shift => self.command(ID_COPY_FILES),
+                        k if k == b'A' as u16 && control => self.command(ID_SELECT_ALL),
+                        VK_ESCAPE => {
+                            self.deselect();
+                            self.command(ID_FOCUS);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+    }
+
+    /// Keys typed in the search box that act on the list. Returns whether the key was used.
+    unsafe fn edit_key(&self, key: u16) -> bool {
+        unsafe {
+            match key {
+                VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR => {
+                    if self.count.get() > 0 {
+                        SetFocus(self.list.get());
+                        if self.selected().is_none() {
+                            self.select(0);
+                        } else {
+                            SendMessageW(self.list.get(), WM_KEYDOWN, key as usize, 0);
+                        }
+                    }
+                    true
+                }
+                VK_RETURN => {
+                    if self.selected().is_none() && self.count.get() > 0 {
+                        SetFocus(self.list.get());
+                        self.select(0);
+                    } else {
+                        self.command(ID_OPEN);
+                    }
+                    true
+                }
+                VK_ESCAPE => {
+                    if GetWindowTextLengthW(self.edit.get()) > 0 {
+                        SetWindowTextW(self.edit.get(), wide("").as_ptr());
+                    } else {
+                        self.close();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    unsafe fn take_shot(&self, file: &str) {
+        unsafe {
+            let window = self.window.get();
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bitmap);
+            RedrawWindow(window, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            PrintWindow(window, dc, 0);
+            SelectObject(dc, old);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(dc, bitmap, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+            let mut out = b"BM".to_vec();
+            out.extend((54 + pixels.len() as u32).to_le_bytes());
+            out.extend([0; 4]);
+            out.extend(54u32.to_le_bytes());
+            let header = &info.bmiHeader as *const _ as *const u8;
+            out.extend_from_slice(std::slice::from_raw_parts(header, 40));
+            out.extend(pixels);
+            let _ = std::fs::write(file, out);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+}
+
+fn terminated(rows: Vec<(Vec<u16>, Vec<u16>)>) -> Vec<Vec<u16>> {
+    let end = |(mut path, _): (Vec<u16>, Vec<u16>)| {
+        path.push(0);
+        path
+    };
+    rows.into_iter().map(end).collect()
+}
+
+unsafe fn window_text(window: HWND) -> String {
+    unsafe {
+        let mut buf = vec![0u16; GetWindowTextLengthW(window) as usize + 1];
+        let n = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+unsafe fn copy(owner: HWND, mut text: Vec<u16>) {
+    text.push(0);
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        if memory.is_null() {
+            return;
+        }
+        let to = GlobalLock(memory) as *mut u16;
+        std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+        GlobalUnlock(memory);
+        let mut given = false;
+        if OpenClipboard(owner) != 0 {
+            EmptyClipboard();
+            // On success the clipboard owns the memory.
+            given = !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null();
+            CloseClipboard();
+        }
+        if !given {
+            GlobalFree(memory);
+        }
+    }
+}
+
+/// `path` must be NUL-terminated. A null verb means the default action.
+unsafe fn shell(owner: HWND, path: &[u16], verb: *const u16) {
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_INVOKEIDLIST;
+        info.hwnd = owner;
+        info.lpVerb = verb;
+        info.lpFile = path.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&mut info);
+    }
+}
+
+unsafe fn show_in_folder(path: &[u16]) {
+    unsafe {
+        let mut item = null_mut();
+        if SHParseDisplayName(path.as_ptr(), null_mut(), &mut item, 0, null_mut()) >= 0 {
+            SHOpenFolderAndSelectItems(item, 0, null(), 0);
+            CoTaskMemFree(item as *const _);
+        }
+    }
+}
+
+unsafe extern "system" fn edit_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_KEYDOWN if with_app(|a| a.edit_key(wparam as u16)) == Some(true) => return 0,
+            // These would only beep.
+            WM_CHAR if wparam == VK_RETURN as usize || wparam == VK_ESCAPE as usize => return 0,
+            _ => {}
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match message {
+            WM_EVENT => {
+                let event = Box::from_raw(lparam as *mut Event);
+                with_app(|a| a.handle(*event));
+                return 0;
+            }
+            WM_FITTED => {
+                with_app(|a| a.fit_bold(wparam as i32));
+                return 0;
+            }
+            WM_SIZE => {
+                with_app(|a| a.layout());
+                return 0;
+            }
+            WM_DPICHANGED => {
+                with_app(|a| {
+                    a.remember_columns();
+                    a.dpi.set((wparam & 0xFFFF) as u32);
+                    let r = &*(lparam as *const RECT);
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
+                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    SetWindowPos(window, null_mut(), r.left, r.top, w, h, flags);
+                    a.apply_dpi();
+                });
+                return 0;
+            }
+            WM_TIMER if wparam == TIMER => {
+                with_app(|a| a.tick());
+                return 0;
+            }
+            WM_TIMER if wparam == SHOT_TIMER => {
+                with_app(|a| {
+                    if let Some(file) = &a.shot {
+                        a.take_shot(file);
+                    }
+                });
+                DestroyWindow(window);
+                return 0;
+            }
+            WM_COMMAND => {
+                let (id, code) = (wparam as u16, (wparam >> 16) as u32);
+                if id == ID_EDIT {
+                    if code == EN_CHANGE {
+                        with_app(|a| a.search(false));
+                    }
+                } else if lparam == 0 {
+                    with_app(|a| a.command(id));
+                }
+                return 0;
+            }
+            WM_NOTIFY => {
+                if let Some(result) = with_app(|a| a.notify(lparam as *const NMHDR)) {
+                    return result;
+                }
+            }
+            WM_CONTEXTMENU => {
+                let list = with_app(|a| a.list.get()).unwrap_or(null_mut());
+                if wparam as HWND == list {
+                    let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                    with_app(|a| a.context_menu(x, y));
+                    return 0;
+                }
+            }
+            WM_ACTIVATE if wparam & 0xFFFF != WA_INACTIVE as usize => {
+                with_app(|a| a.next_check.set(Instant::now()));
+            }
+            WM_SETFOCUS => {
+                with_app(|a| SetFocus(a.edit.get()));
+                return 0;
+            }
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+                if let Some(result) = explorer::forward(message, wparam, lparam) {
+                    return result;
+                }
+            }
+            WM_SHOW => {
+                with_app(|a| a.show());
+                return 0;
+            }
+            WM_HOTKEY => {
+                with_app(|a| a.toggle());
+                return 0;
+            }
+            tray::WM_TRAY => {
+                match lparam as u32 {
+                    WM_LBUTTONUP => with_app(|a| a.show()),
+                    WM_RBUTTONUP => with_app(|a| a.tray_menu()),
+                    _ => None,
+                };
+                return 0;
+            }
+            WM_CLOSE => {
+                with_app(|a| a.close());
+                return 0;
+            }
+            WM_EXIT => {
+                DestroyWindow(window);
+                return 0;
+            }
+            WM_ENDSESSION if wparam != 0 => {
+                with_app(|a| a.remember());
+                return 0;
+            }
+            WM_DESTROY => {
+                with_app(|a| {
+                    if !a.dev {
+                        a.remember();
+                        tray::remove(window);
+                    }
+                });
+                PostQuitMessage(0);
+                return 0;
+            }
+            // Explorer restarted, and the icon went with it.
+            m if m == taskbar_created() => {
+                with_app(|a| {
+                    if !a.dev {
+                        tray::add(window);
+                    }
+                });
+            }
+            _ => {}
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}

@@ -1,0 +1,122 @@
+<p align="center"><img src="assets/icon.svg" width="112" alt=""></p>
+<h1 align="center">issai</h1>
+<p align="center">Instant file name search for Windows, with a small footprint.</p>
+
+![The issai window: a search box above a list of files, with matching text in bold](assets/screenshot.png)
+
+issai lists every file on your NTFS drives as you type. It reads the file table of each drive
+directly instead of walking folders, then follows Windows' change journal to stay up to date.
+
+- **Fast.** Most searches of 15.5 million files take under 10 ms.
+- **Small.** One dependency, two programs, about 1.6 MB together. Saved indexes are mapped from
+  disk, so they only take up memory while you search.
+- **Familiar.** The window and the search syntax follow those of
+  [Everything](https://www.voidtools.com/), which inspired it.
+- **Private.** No network access and no telemetry. A drive's file names are never written to
+  another drive.
+
+## Install
+
+You need 64-bit Windows 10 (1607 or later) or Windows 11, and an administrator account.
+
+1. Download the zip from [Releases](https://github.com/ouwou/issai/releases) and extract it.
+2. Run `issai-gui.exe` and agree to install. Windows asks for permission.
+
+The programs are not signed, so SmartScreen may warn about an unknown publisher. Releases are
+built by GitHub Actions; `gh attestation verify issai-*.zip --repo ouwou/issai` checks that yours
+was.
+
+**Update:** extract the new version, run `issai.exe`, and answer `y`.
+**Uninstall:** Settings > Apps, or `issai uninstall`. This also deletes the saved indexes.
+
+## Use
+
+Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to show or hide the window; the hotkey can be
+changed in Tools > Options. Closing the window keeps it in the notification area.
+
+| Search | Finds |
+|---|---|
+| `abc def` | both |
+| `abc\|def` | either |
+| `!abc` | not |
+| `"a b"` | an exact phrase |
+| `<a\|b> c` | grouping |
+| `*.txt`, `a?c` | wildcards, for the whole name |
+| `C:\Users\` | text with `\` searches the full path |
+| `path:abc` | anywhere in the full path |
+| `ext:jpg;png` | extensions |
+| `audio:` `video:` `pic:` `doc:` `exe:` `zip:` | kinds of files |
+| `file:` `folder:` | only files, only folders |
+| `size:>1mb`, `size:10kb..2mb` | sizes, also `empty`, `tiny` … `gigantic` |
+| `dm:today`, `dm:last7days`, `dm:2024-05` | date modified |
+| `case:Abc` | match case |
+| `exact:` `startwith:` `endwith:` `noext:` | whole or part of the name |
+
+<kbd>F1</kbd> shows this in the window. On the command line, use `issai find TEXT`,
+`issai status`, and `issai help` for everything else.
+
+## Which drives are indexed, and where the index is kept
+
+All mounted NTFS drives with a drive letter. Network drives, FAT, exFAT and ReFS are not.
+
+Encryption cannot be detected reliably, so issai never saves a drive's names on another drive:
+
+| Drive | Index |
+|---|---|
+| The Windows drive | saved on itself, in `%ProgramData%\issai` |
+| Internal and not encrypted | saved on itself, in `X:\$issai` |
+| Anything else: USB, BitLocker, VeraCrypt, virtual | in RAM only, rebuilt when mounted |
+
+Saved indexes can only be read by administrators. `issai volumes` shows what would happen on your
+computer, and `issai drive X: auto|save|ram|skip` changes it for one drive.
+
+## Who can search
+
+File names can be sensitive, and the index contains those of all users. The service only answers
+accounts that belong to the Administrators group. Programs running under such an account can
+search too, whether elevated or not.
+
+## Measurements
+
+From one computer with three NVMe drives and two encrypted hard disks, 15.5 million entries:
+
+| | |
+|---|---|
+| First scan | 3 to 7 s per NVMe drive, 3 to 9 s per hard disk |
+| Start with a saved index | 0.05 to 0.2 s |
+| Index | 30 bytes per entry |
+| Service memory | 58 MB private, with the NVMe drives' indexes saved and the hard disks' in RAM |
+| Typical search | 6 to 13 ms; 54 ms for a single letter with 10.8 million results |
+
+`issai bench` in an administrator terminal measures yours.
+
+## Known limits
+
+- Not yet tested on BitLocker and USB drives, or with a VeraCrypt volume dismounted while issai
+  runs. They should work; please report it if they do not.
+- Case is only ignored between letters of the same length in UTF-8. This covers nearly all Latin,
+  Cyrillic and Greek.
+- The modified date shown for a folder can be out of date after files in it were deleted.
+- File contents are not searched.
+
+## Build
+
+With [Rust](https://rustup.rs/) and the Visual Studio C++ build tools:
+
+```
+cargo build --release
+cargo test
+target\release\issai.exe install
+```
+
+`issai selftest` checks live updates, crashes and restarts against the real file system, in a
+folder of its own. It needs an administrator terminal. To work on the window without the service:
+
+```
+issai serve \\.\pipe\issai-dev C:\some\folder
+issai-gui --pipe \\.\pipe\issai-dev
+```
+
+## License
+
+[MIT](LICENSE). issai is not affiliated with voidtools.

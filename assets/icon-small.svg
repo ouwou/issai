@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs>
+<linearGradient id="p" gradientUnits="userSpaceOnUse" x1="16" y1="16" x2="240" y2="240"><stop offset="0" stop-color="#8466F2"/><stop offset="1" stop-color="#5234C4"/></linearGradient>
+<linearGradient id="c" gradientUnits="userSpaceOnUse" x1="60" y1="44" x2="196" y2="212"><stop offset="0" stop-color="#FFFDF7"/><stop offset="1" stop-color="#F5E2C8"/></linearGradient>
+</defs>
+<rect width="256" height="256" rx="60" fill="url(#p)"/>
+<circle cx="148" cy="108" r="61.0" fill="none" stroke="url(#c)" stroke-width="50"/>
+
+<path d="M35.6,192.9C33.6,178.9 41.1,173.1 40.6,161.2Q36.5,140.3 41.4,124.2Q58.6,127.7 71.4,142.6Q82.6,137.4 94.8,139.3Q103,121.5 118.5,113.3Q127.7,127.5 129.4,148.7C132.3,160.2 141.1,163.8 143.1,177.8C146,198.8 126.6,213.5 93.9,218.1C61.2,222.7 38.5,213.9 35.6,192.9Z" fill="url(#p)" stroke="url(#p)" stroke-width="32" stroke-linejoin="round"/>
+<path d="M35.6,192.9C33.6,178.9 41.1,173.1 40.6,161.2Q36.5,140.3 41.4,124.2Q58.6,127.7 71.4,142.6Q82.6,137.4 94.8,139.3Q103,121.5 118.5,113.3Q127.7,127.5 129.4,148.7C132.3,160.2 141.1,163.8 143.1,177.8C146,198.8 126.6,213.5 93.9,218.1C61.2,222.7 38.5,213.9 35.6,192.9Z" fill="url(#c)" stroke="url(#c)" stroke-width="6" stroke-linejoin="round"/>
+</svg>

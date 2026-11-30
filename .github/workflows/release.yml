@@ -1,0 +1,45 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds it and drafts a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --release --locked
+      # Leaves the build machine's folders out of the programs. Replaces the flags in
+      # .cargo/config.toml, so crt-static is repeated.
+      - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: >-
+            -C target-feature=+crt-static
+            --remap-path-prefix=${{ github.workspace }}=issai
+            --remap-path-prefix=C:\Users\runneradmin\.cargo=cargo
+      - name: Package
+        run: |
+          $version = (target\release\issai.exe version).Split(' ')[1]
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match version $version" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\release\issai.exe, target\release\issai-gui.exe, LICENSE, README.md dist
+          $zip = "issai-$version-x64.zip"
+          Compress-Archive dist\* $zip
+          "$((Get-FileHash $zip).Hash.ToLower())  $zip" | Out-File SHA256SUMS.txt -Encoding ascii
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: issai-*.zip
+      - run: gh release create $env:GITHUB_REF_NAME (Get-Item issai-*.zip) SHA256SUMS.txt --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

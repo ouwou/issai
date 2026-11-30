@@ -1,0 +1,554 @@
+//! Runs queries: finds matching names, then the entries that use them.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use crate::index::{FIRST_OF_NAME, Meta};
+use crate::names::BLOCK;
+use crate::paths::Memo;
+use crate::query::{Anchor, Candidate, PathTerm, Query, Term, Verdict};
+use crate::state::State;
+
+const THREADS: usize = 8;
+/// Blocks of names per task.
+const BLOCKS_PER_TASK: usize = (1 << 16) / BLOCK;
+
+/// A volume to search.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    /// What paths start with, e.g. `C:`.
+    pub prefix: &'a str,
+    pub state: &'a State,
+}
+
+/// A volume during one search.
+struct Scope<'a> {
+    view: View<'a>,
+    query: &'a Query,
+    /// One per path term of the query.
+    memos: Vec<Memo>,
+}
+
+struct FileAt<'a> {
+    scope: &'a Scope<'a>,
+    entry: u32,
+    name: &'a [u8],
+}
+
+impl Candidate for FileAt<'_> {
+    fn name(&self) -> &[u8] {
+        self.name
+    }
+    fn meta(&self) -> Meta {
+        self.scope.view.state.meta(self.entry)
+    }
+    fn folder(&self, term: &PathTerm) -> (bool, bool) {
+        let View { prefix, state } = self.scope.view;
+        self.scope.memos[term.id].folder(state, prefix, term, state.parent(self.entry))
+    }
+    fn full_path(&self) -> Vec<u8> {
+        let mut path = self.scope.view.prefix.as_bytes().to_vec();
+        path.extend(self.scope.view.state.path(self.entry));
+        path
+    }
+}
+
+impl Scope<'_> {
+    fn accepts(&self, entry: u32, name: &[u8], verdict: Verdict) -> bool {
+        match (verdict, &self.query.expr) {
+            (Verdict::Depends, Some(e)) => e.on_file(&FileAt { scope: self, entry, name }),
+            (v, _) => v == Verdict::Yes,
+        }
+    }
+}
+
+/// Calls `found(ordinal, position)` for every place the term occurs, possibly repeating names.
+fn scan_scalar(hay: &[u8], from: usize, mut ordinal: u32, term: &Term, found: &mut impl FnMut(u32, usize)) {
+    for at in from..hay.len() {
+        if hay[at] == 0 {
+            ordinal += 1;
+        } else if term.matches_at(hay, at) {
+            found(ordinal, at);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+fn scan_avx2(hay: &[u8], mut ordinal: u32, term: &Term, anchors: &[Anchor; 2], found: &mut impl FnMut(u32, usize)) {
+    use std::arch::x86_64::*;
+    let reach = anchors[0].offset.max(anchors[1].offset) + 32;
+    let [a0, b0, a1, b1] = [anchors[0].a, anchors[0].b, anchors[1].a, anchors[1].b].map(|b| _mm256_set1_epi8(b as i8));
+    let zero = _mm256_setzero_si256();
+    let mut at = 0;
+    while at + reach <= hay.len() {
+        // SAFETY: `reach` covers the furthest of the three loads.
+        let (here, x0, x1) = unsafe {
+            let p = hay.as_ptr().add(at);
+            (
+                _mm256_loadu_si256(p as *const __m256i),
+                _mm256_loadu_si256(p.add(anchors[0].offset) as *const __m256i),
+                _mm256_loadu_si256(p.add(anchors[1].offset) as *const __m256i),
+            )
+        };
+        let nuls = _mm256_movemask_epi8(_mm256_cmpeq_epi8(here, zero)) as u32;
+        let m0 = _mm256_or_si256(_mm256_cmpeq_epi8(x0, a0), _mm256_cmpeq_epi8(x0, b0));
+        let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(x1, a1), _mm256_cmpeq_epi8(x1, b1));
+        let mut hits = _mm256_movemask_epi8(_mm256_and_si256(m0, m1)) as u32;
+        while hits != 0 {
+            let bit = hits.trailing_zeros();
+            hits &= hits - 1;
+            let pos = at + bit as usize;
+            if term.matches_at(hay, pos) {
+                found(ordinal + (nuls & ((1 << bit) - 1)).count_ones(), pos);
+            }
+        }
+        ordinal += nuls.count_ones();
+        at += 32;
+    }
+    scan_scalar(hay, at, ordinal, term, found);
+}
+
+fn has_avx2() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") && is_x86_feature_detected!("bmi1")
+}
+
+/// Calls `matched` once, in order, for every name in `hay` that may match.
+fn match_names(
+    hay: &[u8],
+    first: u32,
+    query: &Query,
+    frequency: &[u32; 256],
+    mut matched: impl FnMut(u32, &[u8], Verdict),
+) {
+    let Some(expr) = &query.expr else { return };
+    let mut check = |ordinal: u32, name: &[u8], known: Option<usize>| {
+        let verdict = expr.on_name(name, known);
+        if verdict != Verdict::No {
+            matched(ordinal, name, verdict);
+        }
+    };
+    let name_at = |pos: usize| {
+        let start = hay[..pos].iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
+        let end = hay[pos..].iter().position(|&b| b == 0).map_or(hay.len(), |i| pos + i);
+        &hay[start..end]
+    };
+    match &query.anchors[..] {
+        [] => {
+            let names = hay.strip_suffix(&[0]).unwrap_or(hay);
+            if !hay.is_empty() {
+                (first..).zip(names.split(|&b| b == 0)).for_each(|(n, name)| check(n, name, None));
+            }
+        }
+        [(term, id)] => {
+            let mut last = None;
+            scan(hay, first, term, frequency, &mut |ordinal, pos| {
+                if last.replace(ordinal) == Some(ordinal) {
+                } else if query.is_plain {
+                    matched(ordinal, b"", Verdict::Yes);
+                } else {
+                    let name = name_at(pos);
+                    let verdict = expr.on_name(name, Some(*id));
+                    if verdict != Verdict::No {
+                        matched(ordinal, name, verdict);
+                    }
+                }
+            });
+        }
+        several => {
+            let mut places: Vec<(u32, usize)> = Vec::new();
+            for (term, _) in several {
+                scan(hay, first, term, frequency, &mut |ordinal, pos| {
+                    if places.last().is_none_or(|p| p.0 != ordinal) {
+                        places.push((ordinal, pos));
+                    }
+                });
+            }
+            places.sort_unstable();
+            places.dedup_by_key(|p| p.0);
+            places.into_iter().for_each(|(n, pos)| check(n, name_at(pos), None));
+        }
+    }
+}
+
+fn scan(hay: &[u8], first: u32, term: &Term, frequency: &[u32; 256], found: &mut impl FnMut(u32, usize)) {
+    match term.anchors(frequency) {
+        Some(anchors) if has_avx2() => {
+            // SAFETY: the required CPU features were just checked.
+            unsafe { scan_avx2(hay, first, term, &anchors, found) }
+        }
+        _ => scan_scalar(hay, 0, first, term, found),
+    }
+}
+
+/// Matching entries of one volume, as two sequences in name order.
+#[derive(Default)]
+pub struct Hits {
+    chunks: Vec<Vec<u32>>,
+    /// Position of each chunk's first entry.
+    starts: Vec<usize>,
+    base: usize,
+    /// Entries added since the base index was built.
+    pub added: Vec<u32>,
+}
+
+impl Hits {
+    fn push(&mut self, chunk: Vec<u32>) {
+        if !chunk.is_empty() {
+            self.starts.push(self.base);
+            self.base += chunk.len();
+            self.chunks.push(chunk);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.base + self.added.len()
+    }
+
+    pub fn base_len(&self) -> usize {
+        self.base
+    }
+
+    pub fn base_entry(&self, i: usize) -> u32 {
+        let chunk = self.starts.partition_point(|&s| s <= i) - 1;
+        self.chunks[chunk][i - self.starts[chunk]]
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.chunks.iter().flatten().chain(&self.added).copied()
+    }
+}
+
+/// Live base entries with names in `blocks` that match.
+fn search_base(scope: &Scope, blocks: Range<usize>) -> Vec<u32> {
+    let state = scope.view.state;
+    let index = &state.base;
+    let first = (blocks.start * BLOCK) as u32;
+    let any_dead = state.overlay.dead_count > 0;
+    let mut out = Vec::new();
+    let mut emit = |start: usize, end: usize, name: &[u8], verdict: Verdict| {
+        let entries = index.order[start..end].iter().map(|e| e & !FIRST_OF_NAME);
+        let live = entries.filter(|&e| !any_dead || !state.overlay.dead.get(e));
+        match verdict {
+            Verdict::Yes => out.extend(live),
+            v => out.extend(live.filter(|&e| scope.accepts(e, name, v))),
+        }
+    };
+    if scope.query.expr.is_none() {
+        let end = (blocks.end * BLOCK).min(index.names.len());
+        let end = if end < index.names.len() { index.order_start(end as u32) } else { index.order.len() };
+        emit(index.order_start(first), end, b"", Verdict::Yes);
+        return out;
+    }
+    // Matches arrive in name order, so nearby names continue from the previous one.
+    let (mut at, mut at_name) = (0, u32::MAX);
+    let hay = index.names.block_bytes(blocks);
+    match_names(hay, first, scope.query, &index.names.frequency, |n, name, verdict| {
+        if at_name == u32::MAX || n - at_name > 32 {
+            at = index.order_start(n);
+            at_name = n;
+        }
+        let next = |from: usize| {
+            let rest = &index.order[from + 1..];
+            from + 1 + rest.iter().position(|e| e & FIRST_OF_NAME != 0).unwrap_or(rest.len())
+        };
+        while at_name < n {
+            at = next(at);
+            at_name += 1;
+        }
+        let end = next(at);
+        emit(at, end, name, verdict);
+        (at, at_name) = (end, n + 1);
+    });
+    out
+}
+
+/// Entries added since the base index was built, in name order.
+fn search_added(scope: &Scope) -> Vec<u32> {
+    let state = scope.view.state;
+    let first = state.base.len() as u32;
+    let mut out = Vec::new();
+    if scope.query.expr.is_none() {
+        out.extend((first..state.entry_bound()).filter(|&e| state.is_live(e)));
+    } else {
+        match_names(&state.overlay.names, 0, scope.query, &state.base.names.frequency, |i, name, verdict| {
+            if state.is_live(first + i) && scope.accepts(first + i, name, verdict) {
+                out.push(first + i);
+            }
+        });
+    }
+    out.sort_by(|&a, &b| state.compare_names(a, b));
+    out
+}
+
+/// Matching entries of each volume. An empty query matches everything.
+pub fn search(volumes: &[View], query: &Query) -> Vec<Hits> {
+    if query.problem.is_some() {
+        return volumes.iter().map(|_| Hits::default()).collect();
+    }
+    let volumes: Vec<Scope> = volumes
+        .iter()
+        .map(|&view| {
+            let memos = (0..query.path_terms).map(|_| Memo::new(view.state)).collect();
+            Scope { view, query, memos }
+        })
+        .collect();
+    let mut tasks: Vec<(usize, Range<usize>)> = Vec::new();
+    for (v, scope) in volumes.iter().enumerate() {
+        let n = scope.view.state.base.names.block_count();
+        tasks.extend((0..n).step_by(BLOCKS_PER_TASK).map(|b| (v, b..(b + BLOCKS_PER_TASK).min(n))));
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some((v, blocks)) = tasks.get(i) else { return out };
+            out.push((i, search_base(&volumes[*v], blocks.clone())));
+        }
+    };
+    let mut parts: Vec<(usize, Vec<u32>)> = std::thread::scope(|s| {
+        let helpers: Vec<_> = (1..threads.min(tasks.len())).map(|_| s.spawn(work)).collect();
+        let mut all = work();
+        for h in helpers {
+            all.extend(h.join().expect("search thread panicked"));
+        }
+        all
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+
+    let mut out: Vec<Hits> = volumes.iter().map(|_| Hits::default()).collect();
+    for (task, entries) in parts {
+        out[tasks[task].0].push(entries);
+    }
+    for (hits, scope) in out.iter_mut().zip(&volumes) {
+        hits.added = search_added(scope);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold;
+    use crate::index::{Batch, Builder, Link};
+    use crate::state::FileState;
+
+    fn index(names: &[String]) -> State {
+        let mut batch = Batch::default();
+        for (i, n) in names.iter().enumerate() {
+            let record = 100 + 2 * i as u32;
+            batch.files.push((record, Meta::default()));
+            batch.names.extend_from_slice(n.as_bytes());
+            batch.links.push(Link { record, parent: 5, name_end: batch.names.len() as u32 });
+        }
+        let mut b = Builder::default();
+        b.add(batch);
+        State::new(b.finish())
+    }
+
+    fn search(volumes: &[&State], query: &Query) -> Vec<Hits> {
+        let views: Vec<View> = volumes.iter().map(|state| View { prefix: "C:", state }).collect();
+        super::search(&views, query)
+    }
+
+    fn lower(s: &str) -> String {
+        s.chars().map(fold::fold).collect()
+    }
+
+    /// Names over a small alphabet, so every query has many near misses and duplicates.
+    fn corpus(count: usize) -> Vec<String> {
+        let alphabet: Vec<char> = "abABcC.-_ 1дДрРжé日😀".chars().collect();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize
+        };
+        (0..count).map(|_| (0..1 + next() % 24).map(|_| alphabet[next() % alphabet.len()]).collect()).collect()
+    }
+
+    #[test]
+    fn agrees_with_naive_search() {
+        let names = corpus(200_000);
+        let (left, right) = names.split_at(70_001);
+        let (a, b) = (index(left), index(right));
+        let queries = [
+            "a",
+            "AB",
+            "abc",
+            "Др",
+            "РЖ",
+            "дрд",
+            "é",
+            "日",
+            "😀a",
+            "a-b",
+            "ab др",
+            "c.1 b a",
+            "zzz",
+            "q",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for q in queries {
+            let got: Vec<Vec<u32>> = search(&[&a, &b], &Query::new(q))
+                .iter()
+                .zip([&a, &b])
+                .map(|(hits, state)| {
+                    let mut entries: Vec<u32> = hits.iter().collect();
+                    assert!(entries.is_sorted_by(|&x, &y| state.compare_names(x, y).is_le()));
+                    assert_eq!(entries.len(), hits.len());
+                    assert!((0..hits.base_len()).all(|i| hits.base_entry(i) == entries[i]));
+                    entries.sort_unstable();
+                    entries
+                })
+                .collect();
+            let q = lower(q);
+            let want = |part: &[String]| -> Vec<u32> {
+                (0u32..)
+                    .zip(part)
+                    .filter(|(_, n)| q.split_whitespace().all(|t| lower(n).contains(t)))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            assert!(got == [want(left), want(right)], "query {q:?}");
+        }
+    }
+
+    #[test]
+    fn scalar_and_avx2_agree() {
+        let ix = index(&corpus(20_000));
+        let names = &ix.base.names;
+        let hay = names.block_bytes(0..names.block_count());
+        for q in ["a", "bA", "Р", "ж1", "c-", ".a."] {
+            let term = Term::new(q, false);
+            let (mut scalar, mut simd) = (Vec::new(), Vec::new());
+            scan_scalar(hay, 0, 0, &term, &mut |o, p| scalar.push((o, p)));
+            let anchors = term.anchors(&names.frequency).unwrap();
+            if has_avx2() {
+                unsafe { scan_avx2(hay, 0, &term, &anchors, &mut |o, p| simd.push((o, p))) };
+                assert!(!scalar.is_empty() && scalar == simd, "{q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_query_matches_everything_and_empty_index_matches_nothing() {
+        let ix = index(&["a".into(), "b".into(), "a".into()]);
+        let all: Vec<u32> = search(&[&ix], &Query::new("  "))[0].iter().collect();
+        assert_eq!(all, [0, 2, 1]);
+        let none = State::new(Builder::default().finish());
+        assert_eq!(search(&[&none], &Query::new("a"))[0].len(), 0);
+        assert_eq!(search(&[&none], &Query::new(""))[0].len(), 0);
+    }
+
+    /// Random folders and files, then every query against a check of each full path.
+    #[test]
+    fn paths_and_combinations_agree_with_naive_evaluation() {
+        struct Plain<'a>(&'a State, u32, Vec<u8>);
+        impl Candidate for Plain<'_> {
+            fn name(&self) -> &[u8] {
+                self.0.name(self.1)
+            }
+            fn meta(&self) -> Meta {
+                self.0.meta(self.1)
+            }
+            fn folder(&self, t: &PathTerm) -> (bool, bool) {
+                let folder = &self.2[..self.2.len() - self.name().len()];
+                (t.whole.is_in(folder), t.split.as_ref().is_some_and(|s| s.0.ends(folder)))
+            }
+            fn full_path(&self) -> Vec<u8> {
+                self.2.clone()
+            }
+        }
+        let mut rng = crate::state::tests::Rng(99);
+        let words = ["a", "ab", "Док", "x.txt", "b.TXT", "ba", "c.rs", "aба"];
+        let mut batch = Batch::default();
+        batch.files.push((5, Meta { is_dir: true, ..Default::default() }));
+        let mut names = Vec::new();
+        for record in 100..1500u32 {
+            let is_dir = record < 500;
+            let parent = if record < 105 { 5 } else { 100 + rng.below((record - 100).min(400)) };
+            batch.files.push((record, Meta { is_dir, size: rng.below(3000) as u64, modified: record }));
+            let name = format!("{}{}", words[rng.below(8) as usize], words[rng.below(8) as usize]);
+            batch.names.extend_from_slice(name.as_bytes());
+            batch.links.push(Link { record, parent, name_end: batch.names.len() as u32 });
+            names.push(name);
+        }
+        let mut b = Builder::default();
+        b.add(batch);
+        let mut state = State::new(b.finish());
+        // Renames, moves and deletions of folders as well as files.
+        for _ in 0..200 {
+            let record = 100 + rng.below(1600);
+            let meta = Meta { is_dir: record < 500, size: rng.below(3000) as u64, modified: record };
+            let parent = if record < 106 { 5 } else { 100 + rng.below((record - 100).min(400)) };
+            let name = words[rng.below(8) as usize].as_bytes().to_vec();
+            let now = (rng.below(5) > 0 || record < 500).then(|| FileState { meta, links: vec![(parent, name)] });
+            state.apply(record, now);
+        }
+        let queries = [
+            r"a\b",
+            r"док\",
+            r"ab\a",
+            r"c:\a",
+            "path:ba",
+            "path:док !x",
+            r"b\ba",
+            "ab|док x",
+            "*.txt",
+            "a*b?.txt",
+            "ext:txt",
+            "ext:txt;rs",
+            "!a",
+            "size:>1kb a",
+            "folder: path:aб",
+            "<a b>|<c x>",
+            r"c:\*док*.rs",
+            r"a\ size:<500",
+            "file: !ext:txt",
+            r"!b\ ab",
+            "audio:",
+            "dm:<1980 x|c",
+            "ab ba|rs|док",
+            r"path:a\a|path:b",
+            "x.txt|c.rs|док|ba|b.txt|aба",
+        ];
+        for text in queries {
+            let query = Query::new(text);
+            assert_eq!(query.problem, None, "{text}");
+            let mut got: Vec<u32> = search(&[&state], &query)[0].iter().collect();
+            got.sort_unstable();
+            let want: Vec<u32> = (0..state.entry_bound())
+                .filter(|&e| state.is_live(e))
+                .filter(|&e| {
+                    let mut path = b"C:".to_vec();
+                    path.extend(state.path(e));
+                    query.expr.as_ref().unwrap().on_file(&Plain(&state, e, path))
+                })
+                .collect();
+            assert_eq!(got, want, "{text}");
+            assert!(!want.is_empty() || text == "audio:", "{text} is not a useful test");
+        }
+    }
+
+    #[test]
+    fn sees_overlay_changes() {
+        let mut ix = index(&["keep.txt".into(), "gone.txt".into(), "old.txt".into()]);
+        let file = |n: &str| Some(FileState { meta: Meta::default(), links: vec![(5, n.into())] });
+        ix.apply(102, None);
+        ix.apply(104, file("Новый.txt"));
+        ix.apply(200, file("temp.txt"));
+        ix.apply(200, file("added.txt"));
+        let names = |q: &str| -> Vec<String> {
+            let found = search(&[&ix], &Query::new(q));
+            found[0].iter().map(|e| String::from_utf8(ix.name(e).to_vec()).unwrap()).collect()
+        };
+        assert_eq!(names("txt"), ["keep.txt", "added.txt", "Новый.txt"]);
+        assert_eq!(names("НОВЫЙ"), ["Новый.txt"]);
+        assert_eq!(names(""), ["keep.txt", "added.txt", "Новый.txt"]);
+        assert!(names("gone").is_empty() && names("old").is_empty() && names("temp").is_empty());
+    }
+}

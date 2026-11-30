@@ -1,0 +1,146 @@
+//! What the window remembers between runs. Never any search text or file names.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use crate::results::Sort;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Left, top, right, bottom.
+    pub place: Option<[i32; 4]>,
+    pub maximized: bool,
+    /// Column widths at 96 DPI, and the order they are shown in.
+    pub widths: [i32; 4],
+    pub order: [i32; 4],
+    pub sort: Sort,
+    pub descending: bool,
+    /// Closing the window keeps it ready in the notification area.
+    pub background: bool,
+    /// Key in the low byte, HOTKEYF_ flags in the high one. 0 means none.
+    pub hotkey: u16,
+    /// Whether the user was told that closing only hides the window.
+    pub told: bool,
+}
+
+const CONTROL_ALT: u16 = 6 << 8;
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            place: None,
+            maximized: false,
+            widths: [320, 380, 100, 140],
+            order: [0, 1, 2, 3],
+            sort: Sort::Name,
+            descending: false,
+            background: true,
+            hotkey: CONTROL_ALT | b'F' as u16,
+            told: false,
+        }
+    }
+}
+
+pub fn folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("issai"))
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let text = folder().and_then(|d| fs::read_to_string(d.join("gui.ini")).ok());
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let dir = folder().ok_or_else(|| io::Error::other("no local application data folder"))?;
+        fs::create_dir_all(&dir)?;
+        let temp = dir.join("gui.tmp");
+        fs::write(&temp, self.format())?;
+        fs::rename(temp, dir.join("gui.ini"))
+    }
+
+    /// Anything missing or nonsensical keeps its default.
+    fn parse(text: &str) -> Self {
+        let mut c = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let numbers: Vec<i32> = value.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            let four = <[i32; 4]>::try_from(numbers.as_slice()).ok();
+            let yes = value.trim() == "1";
+            match key.trim() {
+                "place" => c.place = four.filter(|p| p[2] - p[0] >= 100 && p[3] - p[1] >= 100),
+                "maximized" => c.maximized = yes,
+                "widths" => c.widths = four.filter(|w| w.iter().all(|w| (0..5000).contains(w))).unwrap_or(c.widths),
+                "order" => {
+                    let valid = four.filter(|o| (0..4).all(|i| o.contains(&i)));
+                    c.order = valid.unwrap_or(c.order);
+                }
+                "sort" => {
+                    c.sort = match value.trim() {
+                        "size" => Sort::Size,
+                        "modified" => Sort::Modified,
+                        "path" => Sort::Path,
+                        _ => Sort::Name,
+                    }
+                }
+                "descending" => c.descending = yes,
+                "background" => c.background = yes,
+                "hotkey" => c.hotkey = value.trim().parse().unwrap_or(c.hotkey),
+                "told" => c.told = yes,
+                _ => {}
+            }
+        }
+        c
+    }
+
+    fn format(&self) -> String {
+        let list = |n: [i32; 4]| n.map(|n| n.to_string()).join(",");
+        let sort = match self.sort {
+            Sort::Name => "name",
+            Sort::Size => "size",
+            Sort::Modified => "modified",
+            Sort::Path => "path",
+        };
+        let mut out = self.place.map(|p| format!("place={}\n", list(p))).unwrap_or_default();
+        out +=
+            &format!("widths={}\norder={}\nsort={sort}\nhotkey={}\n", list(self.widths), list(self.order), self.hotkey);
+        for (key, value) in [
+            ("maximized", self.maximized),
+            ("descending", self.descending),
+            ("background", self.background),
+            ("told", self.told),
+        ] {
+            out += &format!("{key}={}\n", value as u8);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips() {
+        let c = Config {
+            place: Some([-1200, 5, 100, 900]),
+            maximized: true,
+            widths: [1, 2, 3, 4],
+            order: [3, 1, 0, 2],
+            sort: Sort::Modified,
+            descending: true,
+            background: false,
+            hotkey: 0,
+            told: true,
+        };
+        assert_eq!(Config::parse(&c.format()), c);
+        assert_eq!(Config::parse(&Config::default().format()), Config::default());
+    }
+
+    #[test]
+    fn ignores_nonsense() {
+        let text = "place=0,0,5,5\nwidths=1,2,3\norder=0,0,1,2\nhotkey=x\nwidths=-5,1,1,1\n???\nsort=foo\n";
+        assert_eq!(Config::parse(text), Config::default());
+    }
+}
