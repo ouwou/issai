@@ -12,8 +12,9 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+      # A fixed version of Rust, because new ones add warnings.
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.1 --profile minimal -c clippy -c rustfmt && rustup default 1.97.1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

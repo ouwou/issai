@@ -17,8 +17,8 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable && rustup default stable
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
       - run: cargo test --release --locked
       # Leaves the build machine's folders out of the programs. Replaces the flags in
       # .cargo/config.toml, so crt-static is repeated.
