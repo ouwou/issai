@@ -213,7 +213,7 @@ impl Hits {
         self.chunks[chunk][i - self.starts[chunk]]
     }
 
-    #[cfg(test)]
+    /// The base entries, then the added ones.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.chunks.iter().flatten().chain(&self.added).copied()
     }

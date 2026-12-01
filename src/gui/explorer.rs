@@ -7,19 +7,23 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows_sys::Win32::System::Ole::OleSetClipboard;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleSetClipboard};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT};
 
+use super::text::folder_of;
 use crate::com::{Object, check};
 
 const ICONTEXT_MENU: GUID = GUID::from_u128(0x000214e4_0000_0000_c000_000000000046);
 const ICONTEXT_MENU2: GUID = GUID::from_u128(0x000214f4_0000_0000_c000_000000000046);
 const ICONTEXT_MENU3: GUID = GUID::from_u128(0xbcfce0a0_ec17_11d0_8d10_00a0c90f2719);
 
+const ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 const IDATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const FILE_OPERATION: GUID = GUID::from_u128(0x3ad05575_8857_4850_9277_11b85bdb8e09);
 const IFILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
@@ -30,10 +34,13 @@ const COPYENGINE_CANCELLED: HRESULT = 0x80270000_u32 as i32;
 const ARRAY_BIND_TO_HANDLER: usize = 3;
 const OPERATION_SET_FLAGS: usize = 5;
 const OPERATION_SET_OWNER: usize = 9;
+const OPERATION_RENAME_ITEM: usize = 12;
 const OPERATION_DELETE_ITEMS: usize = 19;
 const OPERATION_PERFORM: usize = 21;
+const OPERATION_WAS_ABORTED: usize = 22;
 const MENU_QUERY: usize = 3;
 const MENU_INVOKE: usize = 4;
+const MENU_GET_STRING: usize = 5;
 const MENU2_HANDLE: usize = 6;
 const MENU3_HANDLE: usize = 7;
 
@@ -44,11 +51,14 @@ const LAST: u32 = 0x7FFF;
 /// Files that exist.
 pub struct Files {
     array: Object,
+    /// That of the first file, NUL-terminated.
+    folder: Vec<u16>,
 }
 
 /// Explorer's menu for files that are all in one folder.
 pub struct Menu {
     object: Object,
+    folder: Vec<u16>,
 }
 
 struct IdLists(Vec<*mut ITEMIDLIST>);
@@ -79,7 +89,7 @@ impl Files {
             }
             let pointers = ids.0.as_ptr() as *const *const ITEMIDLIST;
             let array = Object::from_call(|out| SHCreateShellItemArrayFromIDLists(ids.0.len() as u32, pointers, out))?;
-            Ok(Self { array })
+            Ok(Self { array, folder: folder_of(&paths[0]) })
         }
     }
 
@@ -95,7 +105,7 @@ impl Files {
     /// Fails for files in different folders. (The desktop offers a menu for those, but its
     /// commands report success without doing anything.)
     pub unsafe fn menu(&self) -> io::Result<Menu> {
-        unsafe { Ok(Menu { object: self.bind(&BHID_SFUIObject, &ICONTEXT_MENU)? }) }
+        unsafe { Ok(Menu { object: self.bind(&BHID_SFUIObject, &ICONTEXT_MENU)?, folder: self.folder.clone() }) }
     }
 
     unsafe fn data(&self) -> io::Result<Object> {
@@ -117,39 +127,97 @@ impl Files {
     }
 
     unsafe fn delete_with(&self, owner: HWND, more_flags: u32) -> io::Result<()> {
+        type DeleteItems = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
+        unsafe {
+            // Warns before anything would be deleted for good.
+            let op = Operation::new(owner, FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | more_flags)?;
+            let delete: DeleteItems = std::mem::transmute(op.0.method(OPERATION_DELETE_ITEMS));
+            check(delete(op.0.0, self.array.0))?;
+            op.perform().map(|_| ())
+        }
+    }
+
+    /// Lets the user drag the files somewhere.
+    pub unsafe fn drag(&self, owner: HWND) -> io::Result<()> {
+        let mut effect = 0;
+        unsafe {
+            let data = self.data()?;
+            // Getting here can take a moment. Once let go, it would drop at once.
+            if ![VK_LBUTTON, VK_RBUTTON].iter().any(|&b| GetAsyncKeyState(b as i32) < 0) {
+                return Ok(());
+            }
+            // Without a source, Windows provides the one that Explorer uses.
+            let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+            check(SHDoDragDrop(owner, data.0, null_mut(), effects, &mut effect))
+        }
+    }
+}
+
+/// Gives a file another name, both NUL-terminated. Returns false if the user changed their mind.
+pub unsafe fn rename(owner: HWND, path: &[u16], name: &[u16]) -> io::Result<bool> {
+    unsafe { rename_with(owner, path, name, 0) }
+}
+
+unsafe fn rename_with(owner: HWND, path: &[u16], name: &[u16], more_flags: u32) -> io::Result<bool> {
+    type RenameItem = unsafe extern "system" fn(*mut c_void, *mut c_void, *const u16, *mut c_void) -> HRESULT;
+    unsafe {
+        let item = Object::from_call(|out| SHCreateItemFromParsingName(path.as_ptr(), null_mut(), &ISHELL_ITEM, out))?;
+        let op = Operation::new(owner, more_flags)?;
+        let rename: RenameItem = std::mem::transmute(op.0.method(OPERATION_RENAME_ITEM));
+        check(rename(op.0.0, item.0, name.as_ptr(), null_mut()))?;
+        op.perform()
+    }
+}
+
+/// Something that Explorer does with files, and can undo.
+struct Operation(Object);
+
+impl Operation {
+    unsafe fn new(owner: HWND, flags: u32) -> io::Result<Self> {
         type SetFlags = unsafe extern "system" fn(*mut c_void, u32) -> HRESULT;
         type SetOwner = unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT;
-        type DeleteItems = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
-        type Perform = unsafe extern "system" fn(*mut c_void) -> HRESULT;
         unsafe {
             let op = Object::from_call(|out| {
                 CoCreateInstance(&FILE_OPERATION, null_mut(), CLSCTX_ALL, &IFILE_OPERATION, out)
             })?;
             let set_flags: SetFlags = std::mem::transmute(op.method(OPERATION_SET_FLAGS));
-            // Warns before anything would be deleted for good.
-            let flags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE;
-            check(set_flags(op.0, flags | more_flags))?;
+            check(set_flags(op.0, FOF_ALLOWUNDO | flags))?;
             let set_owner: SetOwner = std::mem::transmute(op.method(OPERATION_SET_OWNER));
             check(set_owner(op.0, owner))?;
-            let delete: DeleteItems = std::mem::transmute(op.method(OPERATION_DELETE_ITEMS));
-            check(delete(op.0, self.array.0))?;
-            let perform: Perform = std::mem::transmute(op.method(OPERATION_PERFORM));
-            match perform(op.0) {
-                USER_CANCELLED | COPYENGINE_CANCELLED => Ok(()),
-                other => check(other),
+            Ok(Self(op))
+        }
+    }
+
+    /// Returns false if the user changed their mind.
+    unsafe fn perform(&self) -> io::Result<bool> {
+        type Perform = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+        type WasAborted = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+        unsafe {
+            let perform: Perform = std::mem::transmute(self.0.method(OPERATION_PERFORM));
+            match perform(self.0.0) {
+                USER_CANCELLED | COPYENGINE_CANCELLED => return Ok(false),
+                other => check(other)?,
             }
+            let was_aborted: WasAborted = std::mem::transmute(self.0.method(OPERATION_WAS_ABORTED));
+            let mut aborted = 0;
+            check(was_aborted(self.0.0, &mut aborted))?;
+            Ok(aborted == 0)
         }
     }
 }
 
 impl Menu {
-    /// Adds Explorer's entries at `position`.
-    pub unsafe fn fill(&self, menu: HMENU, position: u32) -> io::Result<()> {
+    /// Adds Explorer's entries at `position`. The one for renaming is not among those that can
+    /// be run, see `is_rename`.
+    pub unsafe fn fill(&self, menu: HMENU, position: u32, with_rename: bool) -> io::Result<()> {
         type Query = unsafe extern "system" fn(*mut c_void, HMENU, u32, u32, u32, u32) -> HRESULT;
         unsafe {
             let query: Query = std::mem::transmute(self.object.method(MENU_QUERY));
             // Holding Shift brings up the extra entries, as in Explorer.
-            let flags = if GetKeyState(VK_SHIFT as i32) < 0 { CMF_EXTENDEDVERBS } else { CMF_NORMAL };
+            let mut flags = if GetKeyState(VK_SHIFT as i32) < 0 { CMF_EXTENDEDVERBS } else { CMF_NORMAL };
+            if with_rename {
+                flags |= CMF_CANRENAME;
+            }
             check(query(self.object.0, menu, position, FIRST, LAST, flags))
         }
     }
@@ -165,6 +233,18 @@ impl Menu {
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, null());
             ACTIVE.with(|a| a.borrow_mut().take());
             chosen as u32
+        }
+    }
+
+    /// Whether the entry with this id is the one for renaming, which is up to whoever shows it.
+    pub unsafe fn is_rename(&self, id: u32) -> bool {
+        type GetString = unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32, *mut u16, u32) -> HRESULT;
+        let mut verb = [0u16; 64];
+        unsafe {
+            let f: GetString = std::mem::transmute(self.object.method(MENU_GET_STRING));
+            let entry = (id - FIRST) as usize;
+            let found = f(self.object.0, entry, GCS_VERBW, null_mut(), verb.as_mut_ptr(), verb.len() as u32) >= 0;
+            found && verb.starts_with(&super::wide("rename"))
         }
     }
 
@@ -185,6 +265,7 @@ impl Menu {
             info.hwnd = owner;
             info.lpVerb = verb;
             info.lpVerbW = wide_verb;
+            info.lpDirectoryW = self.folder.as_ptr();
             info.nShow = SW_SHOWNORMAL;
             let f: Invoke = std::mem::transmute(self.object.method(MENU_INVOKE));
             match f(self.object.0, &info) {
@@ -252,13 +333,55 @@ mod tests {
                 assert_eq!(menu.is_ok(), works);
                 if let Ok(menu) = menu {
                     let popup = CreatePopupMenu();
-                    menu.fill(popup, 0).unwrap();
-                    assert!(GetMenuItemCount(popup) > 3);
+                    menu.fill(popup, 0, true).unwrap();
+                    let ids: Vec<u32> = (0..GetMenuItemCount(popup)).map(|i| GetMenuItemID(popup, i)).collect();
+                    assert!(ids.len() > 3);
+                    let own = ids.into_iter().filter(|id| (FIRST..LAST).contains(id));
+                    assert_eq!(own.filter(|&id| menu.is_rename(id)).count(), 1);
                     DestroyMenu(popup);
                 }
                 std::fs::remove_dir_all(&base).unwrap();
             }
         }
+    }
+
+    /// Runs a script, so only when asked for.
+    #[test]
+    #[ignore]
+    fn starts_programs_in_their_own_folder() {
+        let base = std::env::temp_dir().join(format!("issai-test-{}-папка", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let script = base.join("where.vbs");
+        // Relative, so it only ends up here if started here.
+        let source = "CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(WScript.Arguments.Count & \".txt\")";
+        std::fs::write(&script, source).unwrap();
+        let path = super::super::wide(script.to_str().unwrap());
+        let (by_menu, by_default) = (base.join("0.txt"), base.join("0.txt"));
+        unsafe {
+            OleInitialize(null());
+            super::super::shell(null_mut(), &path, null());
+            assert!(appears(&by_default), "opened");
+            std::fs::remove_file(&by_default).unwrap();
+
+            let menu = Files::new(&[path]).unwrap().menu().unwrap();
+            let popup = CreatePopupMenu();
+            menu.fill(popup, 0, false).unwrap();
+            let verb = super::super::wide("open");
+            menu.invoke(null_mut(), c"open".as_ptr().cast(), verb.as_ptr()).unwrap();
+            DestroyMenu(popup);
+            assert!(appears(&by_menu), "opened through the menu");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn appears(file: &std::path::Path) -> bool {
+        let found = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            file.exists()
+        });
+        // Until the script has let go of it.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        found
     }
 
     /// What would go on the clipboard, without touching the clipboard.
@@ -282,6 +405,91 @@ mod tests {
                 std::fs::remove_dir_all(&base).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn renames_files_and_folders() {
+        let base = std::env::temp_dir().join(format!("issai-test-{}-rename", std::process::id()));
+        std::fs::create_dir_all(base.join("папка.old")).unwrap();
+        std::fs::write(base.join("one.txt"), "x").unwrap();
+        let rename = |from: &str, to: &str| unsafe {
+            let path = super::super::wide(base.join(from).to_str().unwrap());
+            let silent = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+            rename_with(null_mut(), &path, &super::super::wide(to), silent)
+        };
+        let names = || {
+            let mut all: Vec<_> =
+                std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        unsafe { OleInitialize(null()) };
+        // With and without the extension, whatever Explorer is set to show.
+        for (from, to) in [
+            ("one.txt", "два.txt"),
+            ("два.txt", "Два.TXT"),
+            ("Два.TXT", "no extension"),
+            ("no extension", "a.b.c"),
+            ("папка.old", "folder"),
+        ] {
+            assert!(rename(from, to).unwrap(), "{from}");
+            assert!(names().contains(&to.to_string()) && names().len() == 2, "{from}: {:?}", names());
+        }
+        assert!(rename("missing", "x").is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What is dragged, dropped on a folder. Explorer may show a window, so only when asked for.
+    #[test]
+    #[ignore]
+    fn folders_accept_what_is_dragged() {
+        const IDROP_TARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
+        const TARGET_ENTER: usize = 3;
+        const TARGET_DROP: usize = 6;
+        const LEFT_BUTTON: u32 = 1;
+        type Drag = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINT, *mut u32) -> HRESULT;
+        let base = std::env::temp_dir().join(format!("issai-test-{}-drag", std::process::id()));
+        for dir in ["from", "to"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let path = |dir: &str, name: &str| super::super::wide(base.join(dir).join(name).to_str().unwrap());
+        for name in ["один.txt", "two.txt", "keep.txt"] {
+            std::fs::write(base.join("from").join(name), "x").unwrap();
+        }
+        let names = |dir: &str| {
+            let entries = std::fs::read_dir(base.join(dir)).unwrap();
+            let mut all: Vec<_> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        unsafe {
+            OleInitialize(null());
+            let folder = Files::new(&[super::super::wide(base.join("to").to_str().unwrap())]).unwrap();
+            let target = folder.bind(&BHID_SFUIObject, &IDROP_TARGET).unwrap();
+            let data = Files::new(&[path("from", "один.txt"), path("from", "two.txt")]).unwrap().data().unwrap();
+            let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+            let mut effect = all;
+            let enter: Drag = std::mem::transmute(target.method(TARGET_ENTER));
+            check(enter(target.0, data.0, LEFT_BUTTON, POINT { x: 0, y: 0 }, &mut effect)).unwrap();
+            assert_eq!(effect, DROPEFFECT_MOVE, "as between folders of one drive");
+            effect = all;
+            let drop: Drag = std::mem::transmute(target.method(TARGET_DROP));
+            check(drop(target.0, data.0, LEFT_BUTTON, POINT { x: 0, y: 0 }, &mut effect)).unwrap();
+            // Explorer finishes on its own time.
+            for _ in 0..100 {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+                if names("to").len() == 2 && names("from").len() == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let (from, to) = (names("from"), names("to"));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!((from, to), (vec!["keep.txt".to_string()], vec!["two.txt".into(), "один.txt".into()]));
     }
 
     /// Moves four tiny files to the recycle bin, so it only runs when asked for.

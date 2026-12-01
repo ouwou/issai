@@ -12,11 +12,12 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 use crate::engine::Engine;
+use crate::gui::text::full_path;
 use crate::index::ROOT_RECORD;
 use crate::pipe::{Client, Fixed, PIPE, Server};
 use crate::policy::{Mode, Settings};
 use crate::query::{HELP, Query};
-use crate::results::{Results, Sort};
+use crate::results::{Results, Row, Sort};
 use crate::search::{View, search};
 use crate::service::Program;
 use crate::state::Shared;
@@ -205,14 +206,18 @@ fn find(text: &str) -> io::Result<()> {
     let mut client = Client::connect(PIPE)?;
     let found = client.search(text)?;
     for row in client.rows(0, FIND_ROWS)? {
-        let folder = String::from_utf8_lossy(&row.folder);
-        println!("{:>15}  {folder}\\{}", row.meta.size, String::from_utf8_lossy(&row.name));
+        print_row(&row);
     }
     if let Some(problem) = &found.problem {
         println!("{problem}");
     }
     println!("{} results in {:.1} ms", found.count, found.seconds * 1e3);
     Ok(())
+}
+
+fn print_row(row: &Row) {
+    let path = String::from_utf16_lossy(&full_path(&row.folder, &row.name));
+    println!("{:>15}  {path}", row.meta.size);
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -439,10 +444,9 @@ fn show(volumes: &[Arc<Shared>], text: &str) -> bool {
     let results = Results::search(volumes.to_vec(), text, Sort::Name, false);
     let elapsed = start.elapsed();
     for row in results.rows(0, SHOWN).unwrap_or_default() {
-        let folder = String::from_utf8_lossy(&row.folder);
-        println!("{:>15}  {folder}\\{}", row.meta.size, String::from_utf8_lossy(&row.name));
+        print_row(&row);
     }
-    if let Some(problem) = &results.problem {
+    if let Some(problem) = results.problem() {
         println!("{problem}");
     }
     println!("{} results in {:.1} ms", results.len(), elapsed.as_secs_f64() * 1e3);

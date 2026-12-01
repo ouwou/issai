@@ -33,7 +33,8 @@ Actions; `gh attestation verify issai-setup.exe --repo ouwou/issai` checks that 
 ## Use
 
 Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to show or hide the window; the hotkey can be
-changed in Tools > Options. Closing the window keeps it in the notification area.
+changed in Tools > Options. Closing the window keeps it in the notification area. Files can be
+dragged out of the list, and renamed with <kbd>F2</kbd>.
 
 | Search | Finds |
 |---|---|

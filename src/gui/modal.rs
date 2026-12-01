@@ -8,6 +8,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Shell::SetWindowSubclass;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::wide;
@@ -50,6 +51,9 @@ impl Dialog {
                 null(),
             );
             SendMessageW(control, WM_SETFONT, self.font as usize, 1);
+            if class == "EDIT" {
+                SetWindowSubclass(control, Some(super::word_proc), 1, 0);
+            }
             control
         }
     }

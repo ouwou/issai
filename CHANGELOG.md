@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.2
+
+- New files show up within about a second, also while something is selected. The selection stays
+  on its file, and a scrolled list stays in place.
+- The search is only repeated when a file that changed could match it.
+- Files can be dragged out of the list, and renamed with F2.
+- Files opened from issai start in their own folder.
+- While drives are indexed for the first time, the status bar says so.
+- Ctrl+Backspace deletes a word, and Tab moves between the search box and the list. Coming back to
+  the window leaves the focus where it was.
+- Drives no longer show up as files named ".", and right-clicking a column header no longer opens
+  the menu of a file.
+- Pressing Enter after typing a new name for a bookmark keeps that name.
+- Fixed a crash of the service when thousands of files that match an open search were created and
+  deleted again.
+
 ## 0.1.1
 
 - The download is now a single program, `issai-setup.exe`, which installs or updates issai.

@@ -32,6 +32,8 @@ const DESCRIPTION: &str = "Keeps an index of file names so that searches are ins
 const LOG_LIMIT: u64 = 256 << 10;
 /// Memory used for searching is handed back after this long without any.
 const IDLE: Duration = Duration::from_secs(60);
+/// How long a window that asks for changes may be kept waiting.
+const CATCH_UP: Duration = Duration::from_millis(100);
 const STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const DELETE: u32 = 0x0001_0000;
 
@@ -47,6 +49,16 @@ struct EngineCatalog(Weak<Engine>);
 impl Catalog for EngineCatalog {
     fn volumes(&self) -> Vec<Arc<Shared>> {
         self.0.upgrade().map_or(Vec::new(), |e| e.volumes().iter().map(|v| v.shared.clone()).collect())
+    }
+
+    fn indexing(&self) -> String {
+        self.0.upgrade().map_or(String::new(), |e| e.indexing())
+    }
+
+    fn catch_up(&self) {
+        if let Some(engine) = self.0.upgrade() {
+            engine.poll_now(CATCH_UP);
+        }
     }
 
     fn status(&self) -> String {

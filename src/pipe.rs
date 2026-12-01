@@ -25,7 +25,7 @@ use crate::state::Shared;
 
 pub const PIPE: &str = r"\\.\pipe\issai";
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const OP_SEARCH: u8 = 1;
 const OP_ROWS: u8 = 2;
 const OP_STATUS: u8 = 3;
@@ -35,6 +35,9 @@ const MAX_REQUEST: usize = 16 << 10;
 const MAX_REPLY: usize = 16 << 20;
 const MAX_ROWS: u32 = 2000;
 const MAX_CLIENTS: usize = 32;
+/// Most results that a search can be told to follow.
+pub const MAX_FOLLOWED: usize = 200;
+const NOWHERE: u64 = u64::MAX;
 const BUFFER: u32 = 64 << 10;
 
 /// Read and write, but not FILE_APPEND_DATA: on pipes that is the right to create another
@@ -45,6 +48,12 @@ const CLIENT_ACCESS: u32 = (FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_APPE
 pub trait Catalog: Send + Sync {
     fn volumes(&self) -> Vec<Arc<Shared>>;
     fn status(&self) -> String;
+    /// Drives that will be searchable later, for people.
+    fn indexing(&self) -> String {
+        String::new()
+    }
+    /// Takes in what has changed just now, if that is quickly done.
+    fn catch_up(&self) {}
 }
 
 /// A catalog that never changes by itself.
@@ -268,6 +277,8 @@ struct Session {
     text: String,
     sort: Sort,
     descending: bool,
+    /// What was still being indexed when the results were found.
+    indexing: String,
     results: Results,
 }
 
@@ -293,13 +304,24 @@ impl Session {
                 };
                 self.descending = r.u8()? != 0;
                 self.text = String::from_utf8_lossy(r.bytes()?).into_owned();
+                let mut followed = Vec::new();
+                for _ in 0..r.u32()? {
+                    followed.push(usize::try_from(r.u64()?).map_err(io::Error::other)?);
+                }
                 let start = Instant::now();
+                let spots = self.results.spots(&followed);
                 // Frees the previous results first, so that both are never held at once.
                 self.results = Results::default();
+                // Before searching, so that a drive that gets ready meanwhile is not missed.
+                self.indexing = catalog.indexing();
                 self.results = self.search(catalog);
                 out.extend((self.results.len() as u64).to_le_bytes());
                 out.extend(start.elapsed().as_secs_f64().to_le_bytes());
-                put_bytes(&mut out, self.results.problem.as_deref().unwrap_or("").as_bytes());
+                put_bytes(&mut out, self.results.problem().unwrap_or("").as_bytes());
+                put_bytes(&mut out, self.indexing.as_bytes());
+                for position in self.results.positions(&spots) {
+                    out.extend(position.map_or(NOWHERE, |p| p as u64).to_le_bytes());
+                }
             }
             OP_ROWS => {
                 let (offset, count) = (r.u64()?, r.u32()?.min(MAX_ROWS));
@@ -324,11 +346,9 @@ impl Session {
                 }
             }
             OP_CHANGES => {
-                let mark = catalog.volumes().iter().fold(0u64, |mark, v| {
-                    let id = Arc::as_ptr(v) as u64;
-                    (mark.rotate_left(13) ^ id).wrapping_mul(31).wrapping_add(v.changes.load(Relaxed))
-                });
-                out.extend(mark.to_le_bytes());
+                catalog.catch_up();
+                let outdated = self.results.are_outdated(&catalog.volumes()) || catalog.indexing() != self.indexing;
+                out.push(outdated as u8);
             }
             OP_STATUS => out.extend(catalog.status().into_bytes()),
             _ => return Err(malformed()),
@@ -383,6 +403,10 @@ pub struct Found {
     pub seconds: f64,
     /// Why the search could not be understood.
     pub problem: Option<String>,
+    /// Drives whose files are not among the results yet.
+    pub indexing: String,
+    /// Where the followed results are now.
+    pub moved: Vec<Option<usize>>,
 }
 
 impl Client {
@@ -418,17 +442,23 @@ impl Client {
     }
 
     pub fn search(&mut self, text: &str) -> io::Result<Found> {
-        self.search_sorted(text, Sort::Name, false)
+        self.search_sorted(text, Sort::Name, false, &[])
     }
 
-    pub fn search_sorted(&mut self, text: &str, sort: Sort, descending: bool) -> io::Result<Found> {
+    /// `follow` are positions in the results of the search before, in ascending order.
+    pub fn search_sorted(&mut self, text: &str, sort: Sort, descending: bool, follow: &[usize]) -> io::Result<Found> {
         let mut body = vec![sort as u8, descending as u8];
         put_bytes(&mut body, text.as_bytes());
+        body.extend((follow.len() as u32).to_le_bytes());
+        follow.iter().for_each(|&f| body.extend((f as u64).to_le_bytes()));
         let reply = self.request(OP_SEARCH, &body)?;
         let mut r = Reader(&reply);
         let (count, seconds) = (r.u64()?, f64::from_le_bytes(r.array()?));
         let problem = String::from_utf8_lossy(r.bytes()?).into_owned();
-        Ok(Found { count, seconds, problem: Some(problem).filter(|p| !p.is_empty()) })
+        let indexing = String::from_utf8_lossy(r.bytes()?).into_owned();
+        let position = |p: u64| (p != NOWHERE).then_some(p as usize);
+        let moved = follow.iter().map(|_| r.u64().map(position)).collect::<io::Result<_>>()?;
+        Ok(Found { count, seconds, problem: Some(problem).filter(|p| !p.is_empty()), indexing, moved })
     }
 
     pub fn rows(&mut self, offset: u64, count: u32) -> io::Result<Vec<Row>> {
@@ -453,9 +483,9 @@ impl Client {
         Ok((rows, changed))
     }
 
-    /// A value that differs whenever something searchable has changed.
-    pub fn changes(&mut self) -> io::Result<u64> {
-        Reader(&self.request(OP_CHANGES, &[])?).u64()
+    /// Whether repeating the latest search may give something else.
+    pub fn is_outdated(&mut self) -> io::Result<bool> {
+        Ok(Reader(&self.request(OP_CHANGES, &[])?).u8()? != 0)
     }
 
     pub fn status(&mut self) -> io::Result<String> {
@@ -467,10 +497,14 @@ impl Client {
 mod tests {
     use super::*;
     use crate::results::tests::volume;
+    use crate::state::FileState;
     use std::sync::Mutex;
 
     struct Changeable(Arc<Mutex<Vec<Arc<Shared>>>>);
     impl Catalog for Changeable {
+        fn indexing(&self) -> String {
+            if self.0.lock().unwrap().is_empty() { "C: K:".into() } else { String::new() }
+        }
         fn volumes(&self) -> Vec<Arc<Shared>> {
             self.0.lock().unwrap().clone()
         }
@@ -504,13 +538,30 @@ mod tests {
         let wrong = c.search("size:big").unwrap();
         assert!(wrong.count == 0 && wrong.problem.unwrap().contains("big"));
         assert_eq!(c.search(r"k:\dir\ size:>=598").unwrap().count, 2);
-        let by_size = c.search_sorted("файл", Sort::Size, true).unwrap();
+        let by_size = c.search_sorted("файл", Sort::Size, true, &[]).unwrap();
         assert_eq!((by_size.count, c.rows(0, 1).unwrap()[0].meta.size), (1000, 599));
 
-        let before = c.changes().unwrap();
-        assert_eq!(c.changes().unwrap(), before);
-        volumes.lock().unwrap()[0].changes.fetch_add(1, Relaxed);
-        assert_ne!(c.changes().unwrap(), before);
+        assert_eq!(c.search("файл").unwrap().count, 1000);
+        assert!(!c.is_outdated().unwrap());
+        let file = FileState { meta: Meta::default(), links: vec![(20, "файл 000a.txt".into())] };
+        volumes.lock().unwrap()[0].state.write().unwrap().apply(7000, Some(file));
+        assert!(c.is_outdated().unwrap());
+        let found = c.search_sorted("файл", Sort::Name, false, &[0, 2, 999, 1000]).unwrap();
+        assert_eq!((found.count, found.moved), (1001, vec![Some(0), Some(3), Some(1000), None]));
+        assert!(!c.is_outdated().unwrap());
+        volumes.lock().unwrap()[0].state.write().unwrap().apply(7000, None);
+        assert!(Client::connect(&name).unwrap().is_outdated().unwrap(), "never searched");
+
+        // Results say what they lack, until they no longer do.
+        let mut early = Client::connect(&name).unwrap();
+        let all = std::mem::take(&mut *volumes.lock().unwrap());
+        let found = early.search("файл").unwrap();
+        assert_eq!((found.count, found.indexing.as_str()), (0, "C: K:"));
+        assert!(!early.is_outdated().unwrap());
+        *volumes.lock().unwrap() = all;
+        assert!(early.is_outdated().unwrap());
+        let found = early.search("файл").unwrap();
+        assert_eq!((found.count, found.indexing.as_str()), (1000, ""));
 
         // An unmounted volume disappears from results that are already open.
         volumes.lock().unwrap().pop();

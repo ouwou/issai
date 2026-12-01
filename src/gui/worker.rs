@@ -1,6 +1,6 @@
 //! Talks to the service on its own thread, so that the window never waits.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -19,12 +19,24 @@ pub struct Request {
     pub descending: bool,
 }
 
+/// The part of the results on screen.
+#[derive(Default)]
+pub struct Place {
+    /// The search that the positions refer to.
+    pub of: u64,
+    pub top: usize,
+    pub height: usize,
+    /// Positions to find again in the new results, in ascending order. If `top` is one of them,
+    /// the view will move along with it.
+    pub follow: Vec<usize>,
+}
+
 enum Job {
-    /// Search, then fetch the page that will be on screen.
+    /// Search, then fetch what will be on screen.
     Search {
         id: u64,
         request: Request,
-        page: usize,
+        place: Place,
     },
     Page {
         id: u64,
@@ -43,8 +55,22 @@ enum Job {
 }
 
 pub enum Event {
-    Found { id: u64, count: usize, problem: Option<String>, elapsed: Duration, page: usize, rows: Vec<Row> },
-    Rows { id: u64, page: usize, rows: Vec<Row> },
+    Found {
+        id: u64,
+        count: usize,
+        problem: Option<String>,
+        /// Drives whose files are not among the results yet.
+        indexing: String,
+        elapsed: Duration,
+        pages: HashMap<usize, Vec<Row>>,
+        /// Where the followed results are now, as far as they are still there.
+        moved: HashMap<usize, usize>,
+    },
+    Rows {
+        id: u64,
+        page: usize,
+        rows: Vec<Row>,
+    },
     Changed,
     Failed(String),
 }
@@ -58,15 +84,14 @@ impl Worker {
     pub fn start(pipe: String, deliver: impl Fn(Event) + Send + 'static) -> Self {
         let (jobs, inbox) = channel();
         std::thread::spawn(move || {
-            let mut state = State { pipe, client: None, current: 0, mark: None };
+            let mut state = State { pipe, client: None, current: 0 };
             let mut queue = VecDeque::new();
             while let Some(job) = next(&mut queue, &inbox) {
                 match state.run(job) {
                     Ok(Some(event)) => deliver(event),
                     Ok(None) => {}
                     Err(e) => {
-                        state.client = None;
-                        state.mark = None;
+                        state.disconnect();
                         deliver(Event::Failed(e.to_string()));
                     }
                 }
@@ -75,8 +100,8 @@ impl Worker {
         Self { jobs }
     }
 
-    pub fn search(&self, id: u64, request: Request, page: usize) {
-        let _ = self.jobs.send(Job::Search { id, request, page });
+    pub fn search(&self, id: u64, request: Request, place: Place) {
+        let _ = self.jobs.send(Job::Search { id, request, place });
     }
 
     pub fn page(&self, id: u64, page: usize) {
@@ -108,23 +133,30 @@ fn next(queue: &mut VecDeque<Job>, inbox: &Receiver<Job>) -> Option<Job> {
     if let Some(latest) = queue.iter().rposition(|j| matches!(j, Job::Search { .. })) {
         queue.drain(..latest);
     }
-    queue.pop_front()
+    let job = queue.pop_front();
+    if let Some(Job::CheckChanges) = job {
+        // Once is enough.
+        queue.retain(|j| !matches!(j, Job::CheckChanges));
+    }
+    job
 }
 
 struct State {
     pipe: String,
     client: Option<Client>,
-    /// The search whose results the service is holding for us.
+    /// The search whose results the service is holding for us, or 0.
     current: u64,
-    mark: Option<u64>,
 }
 
 impl State {
+    fn disconnect(&mut self) {
+        self.client = None;
+        self.current = 0;
+    }
+
     fn run(&mut self, job: Job) -> io::Result<Option<Event>> {
         if let Job::Disconnect = job {
-            self.client = None;
-            self.mark = None;
-            self.current = 0;
+            self.disconnect();
             return Ok(None);
         }
         if self.client.is_none() {
@@ -132,17 +164,29 @@ impl State {
         }
         let client = self.client.as_mut().expect("just connected");
         Ok(match job {
-            Job::Search { id, request, page } => {
-                // Before searching, so that a change during the search is not missed.
-                self.mark = Some(client.changes()?);
+            Job::Search { id, request, place } => {
                 let start = Instant::now();
-                let found = client.search_sorted(&request.text, request.sort, request.descending)?;
+                // Positions in any other results would mean something else.
+                let follow = if place.of == self.current { &place.follow[..] } else { &[] };
+                self.current = 0;
+                let found = client.search_sorted(&request.text, request.sort, request.descending, follow)?;
                 let count = found.count as usize;
-                let page = page.min(count.saturating_sub(1) / PAGE);
-                let rows = client.rows((page * PAGE) as u64, PAGE as u32)?;
+                let pairs = follow.iter().zip(found.moved);
+                let moved: HashMap<usize, usize> = pairs.filter_map(|(&from, to)| Some((from, to?))).collect();
+
+                let top = moved.get(&place.top).copied().unwrap_or(place.top);
+                let first = top.min(count.saturating_sub(place.height)) / PAGE;
+                let last = (top + place.height).min(count.saturating_sub(1)) / PAGE;
+                let fetch = (last + 1 - first) * PAGE;
+                let (rows, changed) = client.rows_checked((first * PAGE) as u64, fetch as u32)?;
+                if changed {
+                    return Ok(Some(Event::Changed));
+                }
+                let mut rows = rows.into_iter();
+                let pages = (first..=last).map(|p| (p, rows.by_ref().take(PAGE).collect())).collect();
                 self.current = id;
-                let (problem, elapsed) = (found.problem, start.elapsed());
-                Some(Event::Found { id, count, problem, elapsed, page, rows })
+                let (problem, indexing, elapsed) = (found.problem, found.indexing, start.elapsed());
+                Some(Event::Found { id, count, problem, indexing, elapsed, pages, moved })
             }
             Job::Page { id, page } if id == self.current => {
                 let (rows, changed) = client.rows_checked((page * PAGE) as u64, PAGE as u32)?;
@@ -167,10 +211,7 @@ impl State {
             }
             // Dropping a reply channel answers "no longer current".
             Job::Page { .. } | Job::Disconnect | Job::Fetch { .. } => None,
-            Job::CheckChanges => match self.mark {
-                Some(mark) if client.changes()? == mark => None,
-                _ => Some(Event::Changed),
-            },
+            Job::CheckChanges => (self.current == 0 || client.is_outdated()?).then_some(Event::Changed),
         })
     }
 }

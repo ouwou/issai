@@ -93,6 +93,23 @@ impl Test {
         Results::search(volumes, text, Sort::Name, false).len()
     }
 
+    /// As an open window asks, without waiting for the next poll.
+    fn check_at_once(&mut self, running: &Running, tag: &str) -> io::Result<()> {
+        let volumes = || -> Vec<_> { running.engine.volumes().iter().map(|v| v.shared.clone()).collect() };
+        let mut slowest = Duration::ZERO;
+        let mut all = true;
+        for n in 0..5 {
+            let mut open = Results::search(volumes(), &format!("{tag}-at-once"), Sort::Name, false);
+            fs::write(self.root.join(format!("{tag}-at-once {n}.png")), "x")?;
+            let start = Instant::now();
+            running.engine.poll_now(Duration::from_secs(5));
+            slowest = slowest.max(start.elapsed());
+            all &= open.are_outdated(&volumes()) && self.hits(running, &format!("{tag}-at-once")) == n + 1;
+        }
+        self.expect(&format!("an open search notices new files, within {} ms", slowest.as_millis()), all);
+        Ok(())
+    }
+
     fn all(&mut self, store: &Path) -> io::Result<()> {
         let tag = format!("issaiuniq{}", std::process::id());
         println!("first scan");
@@ -106,6 +123,7 @@ impl Test {
         self.expect("search finds a new Cyrillic name, ignoring case", found == 1);
         let gone = self.hits(&running, &format!("{tag}-deleted"));
         self.expect("search no longer finds a deleted file", gone == 0);
+        self.check_at_once(&running, &tag)?;
 
         println!("waiting for folder dates to settle");
         std::thread::sleep(Duration::from_secs(8));

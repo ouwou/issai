@@ -440,6 +440,11 @@ impl Query {
         Self { expr, anchors, is_plain, path_terms: p.path_terms, problem }
     }
 
+    /// Whether a file of this name could match. If not, it neither does now nor ever did.
+    pub fn may_match(&self, name: &[u8]) -> bool {
+        self.expr.as_ref().is_none_or(|e| e.on_name(name, None) != Verdict::No)
+    }
+
     /// The parts of a folder's path and of a name in it that the search text matches, in order
     /// and without overlaps.
     pub fn highlights(&self, folder: &[u8], name: &[u8]) -> Highlights {

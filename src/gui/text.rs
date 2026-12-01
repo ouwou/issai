@@ -39,6 +39,31 @@ pub fn full_path(folder: &[u8], name: &[u8]) -> Vec<u16> {
     path
 }
 
+/// The folder a path is in, NUL-terminated. The path may be too.
+pub fn folder_of(path: &[u16]) -> Vec<u16> {
+    let end = path.iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0);
+    // "C:" would mean the current folder of that drive.
+    let keep = if end == 2 { 3 } else { end };
+    path[..keep].iter().copied().chain([0]).collect()
+}
+
+/// A name that was typed, the way Windows would store it, or why it cannot be one.
+pub fn file_name(typed: &str) -> Result<&str, &'static str> {
+    let name = typed.trim().trim_end_matches(['.', ' ']);
+    if name.contains(|c: char| c < ' ' || r#"\/:*?"<>|"#.contains(c)) {
+        return Err(r#"a name cannot contain any of \ / : * ? " < > |"#);
+    }
+    if name.is_empty() { Err("the name is empty") } else { Ok(name) }
+}
+
+/// Where the word before a position begins. Anything that is not a letter or digit separates
+/// words, and belongs to the one before it.
+pub fn word_start(text: &[u16], at: usize) -> usize {
+    let in_word = |&c: &u16| char::from_u32(c as u32).is_none_or(|c| c.is_alphanumeric() || c == '_');
+    let end = text[..at].iter().rposition(in_word).map_or(0, |i| i + 1);
+    text[..end].iter().rposition(|c| !in_word(c)).map_or(0, |i| i + 1)
+}
+
 /// Lowercase, without the dot. Empty if there is none.
 pub fn extension(name: &[u8]) -> String {
     match name.iter().rposition(|&b| b == b'.') {
@@ -120,6 +145,42 @@ mod tests {
         let path = |f: &str, n: &str| String::from_utf16(&full_path(f.as_bytes(), n.as_bytes())).unwrap();
         assert_eq!(path("C:", "a"), r"C:\a");
         assert_eq!(path(r"C:\x", "a"), r"C:\x\a");
+    }
+
+    #[test]
+    fn finds_folders() {
+        for (path, want) in [(r"C:\a", r"C:\"), (r"C:\x y\a.txt", r"C:\x y"), ("a", "")] {
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            assert_eq!(folder_of(&wide), want.encode_utf16().chain([0]).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn checks_names() {
+        assert_eq!(file_name("  a b.txt . "), Ok("a b.txt"));
+        assert_eq!(file_name(".gitignore"), Ok(".gitignore"));
+        for bad in ["", " ", "..", "a/b", r"a\b", "a:b", "what?", "a\tb", "\"x\""] {
+            assert!(file_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_words() {
+        for (text, want) in [
+            ("one two", "one "),
+            ("one two  ", "one "),
+            (r"C:\folder\", r"C:\"),
+            (r"C:\", ""),
+            ("*.txt", "*."),
+            ("отчёт 2024", "отчёт "),
+            ("a😀b", ""),
+            ("...", ""),
+            ("", ""),
+        ] {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let start = word_start(&wide, wide.len());
+            assert_eq!(String::from_utf16(&wide[..start]).unwrap(), want);
+        }
     }
 
     #[test]

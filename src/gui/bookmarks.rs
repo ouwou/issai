@@ -160,6 +160,12 @@ pub unsafe fn organize(owner: HWND, font: HFONT, dpi: i32, now: Vec<Bookmark>) -
                 let at = at.filter(|&i| i < all.len());
                 let select = match (id, at) {
                     (IDOK, _) => {
+                        // A name that was typed, but not confirmed with the button.
+                        let name = d.text(ID_NAME).trim().to_string();
+                        if let Some(b) = at.and_then(|i| all.get_mut(i)).filter(|_| !name.is_empty()) {
+                            b.name = name;
+                            *edited.borrow_mut() = all;
+                        }
                         *ok.borrow_mut() = true;
                         return true;
                     }

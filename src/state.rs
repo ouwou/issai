@@ -4,7 +4,7 @@
 //! replaces whatever was known about it, so updates are idempotent and order-independent.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 use crate::bits::Bits;
@@ -35,8 +35,10 @@ impl FileState {
         for (list, names) in [(&batch.links, &batch.names), (&batch.ext_links, &batch.ext_names)] {
             let mut start = 0;
             for l in list {
-                if l.record == record {
-                    links.push((l.parent, names[start..l.name_end as usize].to_vec()));
+                // See `State::hide_root`.
+                let name = &names[start..l.name_end as usize];
+                if l.record == record && (record, name) != (ROOT_RECORD, b".") {
+                    links.push((l.parent, name.to_vec()));
                 }
                 start = l.name_end as usize;
             }
@@ -123,10 +125,11 @@ impl Overlay {
         }
     }
 
-    /// Drops superseded items once they outnumber live ones.
-    fn tidy(&mut self) {
+    /// Drops superseded items once they outnumber live ones. Returns whether it did, which
+    /// renumbers the others.
+    fn tidy(&mut self) -> bool {
         if self.superseded < 4096 || self.superseded * 2 < self.added.len() {
-            return;
+            return false;
         }
         let mut fresh = Overlay::default();
         for i in 0..self.added.len() as u32 {
@@ -139,6 +142,38 @@ impl Overlay {
         self.names = fresh.names;
         self.by_record = fresh.by_record;
         self.superseded = 0;
+        true
+    }
+}
+
+/// Stands for all entries: a folder was moved or renamed, and with it what is inside.
+pub const EVERYTHING: u32 = u32::MAX;
+const LOG_LIMIT: usize = 8192;
+
+/// The latest entries to appear, change or disappear, so that searches can tell whether that
+/// matters to them.
+#[derive(Default)]
+pub struct Log {
+    forgotten: u64,
+    entries: Vec<u32>,
+}
+
+impl Log {
+    fn add(&mut self, entry: u32) {
+        if self.entries.len() == LOG_LIMIT {
+            self.entries.drain(..LOG_LIMIT / 2);
+            self.forgotten += LOG_LIMIT as u64 / 2;
+        }
+        self.entries.push(entry);
+    }
+
+    pub fn end(&self) -> u64 {
+        self.forgotten + self.entries.len() as u64
+    }
+
+    /// `None` if that is no longer known.
+    pub fn since(&self, position: u64) -> Option<&[u32]> {
+        self.entries.get(position.checked_sub(self.forgotten)? as usize..)
     }
 }
 
@@ -147,27 +182,43 @@ pub struct Shared {
     /// What entry paths are relative to, e.g. `C:`.
     pub prefix: String,
     pub state: RwLock<State>,
-    /// Changes whenever entry numbers stop being valid.
-    pub epoch: AtomicU64,
-    /// Changes whenever anything does.
-    pub changes: AtomicU64,
 }
 
 impl Shared {
     pub fn new(prefix: String, state: State) -> Arc<Self> {
-        Arc::new(Self { prefix, state: RwLock::new(state), epoch: AtomicU64::new(0), changes: AtomicU64::new(0) })
+        Arc::new(Self { prefix, state: RwLock::new(state) })
     }
+}
+
+/// Unlike any before.
+fn new_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Relaxed)
 }
 
 /// Entries are numbered base first, then overlay.
 pub struct State {
     pub base: Index,
     pub overlay: Overlay,
+    /// Changes whenever entry numbers stop being valid, and is never that of another state.
+    pub epoch: u64,
+    pub log: Log,
 }
 
 impl State {
     pub fn new(base: Index) -> Self {
-        Self { base, overlay: Overlay::default() }
+        let mut state = Self { base, overlay: Overlay::default(), epoch: new_epoch(), log: Log::default() };
+        state.hide_root();
+        state
+    }
+
+    /// A drive's root folder is listed in itself, as ".", which nobody searches for.
+    pub fn hide_root(&mut self) {
+        let root = self.base.entry_of(ROOT_RECORD).filter(|&e| self.base.name(e) == b"." && self.is_live(e));
+        if let Some(e) = root {
+            self.overlay.dead.set(e);
+            self.overlay.dead_count += 1;
+        }
     }
 
     pub fn empty() -> Self {
@@ -289,25 +340,35 @@ impl State {
             };
             have.sort_unstable();
             if want == have {
+                let first_added = self.base.len() as u32;
+                let entries = match in_overlay {
+                    true => self.overlay.links(record).map(|i| first_added + i).collect(),
+                    false => base_links,
+                };
+                if self.meta(entries[0]) == file.meta {
+                    return;
+                }
+                entries.iter().for_each(|&e| self.log.add(e));
                 if in_overlay {
-                    let links: Vec<u32> = self.overlay.links(record).collect();
-                    for i in links {
-                        self.overlay.added[i as usize].meta = file.meta;
+                    for e in entries {
+                        self.overlay.added[(e - first_added) as usize].meta = file.meta;
                     }
-                } else if self.base.meta(base_links[0]) == file.meta {
+                } else if self.base.meta(entries[0]) == file.meta {
                     self.overlay.patches.remove(&record);
                 } else {
                     self.overlay.patches.insert(record, file.meta);
-                    base_links.iter().for_each(|&e| self.overlay.patched.set(e));
+                    entries.iter().for_each(|&e| self.overlay.patched.set(e));
                 }
                 return;
             }
         }
 
+        let first_added = self.base.len() as u32;
         if in_base {
             self.overlay.patches.remove(&record);
             for &e in &base_links {
                 self.overlay.dead.set(e);
+                self.log.add(e);
             }
             self.overlay.dead_count += base_links.len();
         }
@@ -315,14 +376,21 @@ impl State {
         for i in links {
             self.overlay.added[i as usize].record = NONE;
             self.overlay.superseded += 1;
+            self.log.add(first_added + i);
         }
         self.overlay.by_record.remove(&record);
         if let Some(file) = now {
+            if file.meta.is_dir && (in_base || in_overlay) {
+                self.log.add(EVERYTHING);
+            }
             for (parent, name) in &file.links {
+                self.log.add(first_added + self.overlay.added.len() as u32);
                 self.overlay.add(record, file.meta, *parent, name);
             }
         }
-        self.overlay.tidy();
+        if self.overlay.tidy() {
+            self.epoch = new_epoch();
+        }
     }
 
     /// Merges the overlay into a fresh base index.
@@ -475,8 +543,87 @@ pub mod tests {
         let mut rng = Rng(77);
         let mut model = Model::new();
         let mut state = State::new(build(&model));
+        let epoch = state.epoch;
         mutate(&mut state, &mut model, &mut rng, 30_000);
         assert!(state.overlay.added.len() < 20_000);
+        assert_ne!(state.epoch, epoch, "entries were renumbered");
         check(&state, &model);
+    }
+
+    #[test]
+    fn hides_the_root_folder_itself() {
+        let root =
+            FileState { meta: Meta { is_dir: true, ..Default::default() }, links: vec![(ROOT_RECORD, b".".to_vec())] };
+        let file = FileState { meta: Meta::default(), links: vec![(ROOT_RECORD, b"file".to_vec())] };
+        let model = Model::from([(ROOT_RECORD, root.clone()), (100, file.clone())]);
+        let mut state = State::new(build(&model));
+        let nameless = FileState { links: Vec::new(), ..root };
+        for _ in 0..2 {
+            assert_eq!(state.live_count(), 1);
+            let live: Vec<u32> = (0..state.entry_bound()).filter(|&e| state.is_live(e)).collect();
+            assert_eq!((live.len(), state.path(live[0]), state.folder(live[0])), (1, br"\file".to_vec(), Vec::new()));
+            // Read again because something in it changed.
+            state.apply(ROOT_RECORD, Some(nameless.clone()));
+            assert_eq!(state.live_count(), 1);
+            state = State::new(state.compact());
+        }
+        let mut batch = Batch::default();
+        batch.files.push((ROOT_RECORD, nameless.meta));
+        batch.names.extend_from_slice(b".");
+        batch.links.push(Link { record: ROOT_RECORD, parent: ROOT_RECORD, name_end: 1 });
+        assert_eq!(FileState::from_batch(batch), Some(nameless));
+    }
+
+    #[test]
+    fn logs_every_entry_that_differs() {
+        for seed in 1..30u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut model: Model = (0..200).map(|_| (rng.below(300), random_file(&mut rng))).collect();
+            let mut state = State::new(build(&model));
+            let mut seen = 0;
+            for _ in 0..40 {
+                let bound = state.entry_bound();
+                let before: Vec<_> = (0..bound).map(|e| state.is_live(e).then(|| state.meta(e))).collect();
+                mutate(&mut state, &mut model, &mut rng, 3);
+                let logged = state.log.since(seen).unwrap();
+                for e in 0..state.entry_bound() {
+                    let now = state.is_live(e).then(|| state.meta(e));
+                    let differs = now != before.get(e as usize).copied().flatten();
+                    assert!(!differs || logged.contains(&e), "entry {e}");
+                }
+                seen = state.log.end();
+            }
+            let (record, file) = model.iter().find(|(_, f)| !f.links.is_empty()).unwrap();
+            state.apply(*record, Some(file.clone()));
+            assert_eq!(state.log.end(), seen, "nothing changed");
+        }
+    }
+
+    #[test]
+    fn forgets_old_changes() {
+        let mut log = Log::default();
+        for e in 0..LOG_LIMIT as u32 * 3 + 5 {
+            log.add(e);
+            assert_eq!(log.since(log.end() - 1), Some(&[e][..]));
+            assert_eq!(log.since(log.end()), Some(&[][..]));
+        }
+        assert!(log.entries.len() <= LOG_LIMIT);
+        assert_eq!(log.since(0), None);
+    }
+
+    #[test]
+    fn moving_a_folder_concerns_everything_in_it() {
+        let folder = |parent| FileState {
+            meta: Meta { is_dir: true, ..Default::default() },
+            links: vec![(parent, b"folder".to_vec())],
+        };
+        let mut state = State::new(build(&Model::from([(20, folder(5))])));
+        state.apply(21, Some(folder(5)));
+        assert!(!state.log.since(0).unwrap().contains(&EVERYTHING), "nothing was in it yet");
+        for record in [20, 21] {
+            let end = state.log.end();
+            state.apply(record, Some(folder(6)));
+            assert!(state.log.since(end).unwrap().contains(&EVERYTHING));
+        }
     }
 }

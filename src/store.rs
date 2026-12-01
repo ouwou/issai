@@ -141,6 +141,8 @@ impl Store {
         let mut loaded = Loaded { state: State::new(index), position, generation };
         if let Some((overlay, position)) = self.load_delta(serial, generation, &loaded.state.base) {
             loaded.state.overlay = overlay;
+            // It may have been saved by a version that did not.
+            loaded.state.hide_root();
             loaded.position = position;
         }
         Some(loaded)

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -105,12 +105,22 @@ pub struct Engine {
     /// Why drives are not indexed.
     notes: Mutex<BTreeMap<char, String>>,
     only: Option<Vec<char>>,
+    /// The thread that polls the journals.
+    watcher: OnceLock<Thread>,
+    rounds: Mutex<Rounds>,
+    round_done: Condvar,
+}
+
+/// How often all journals were polled.
+#[derive(Default)]
+struct Rounds {
+    started: u64,
+    finished: u64,
 }
 
 pub struct Running {
     pub engine: Arc<Engine>,
     watcher: Option<JoinHandle<()>>,
-    waker: Thread,
 }
 
 impl Home {
@@ -147,11 +157,30 @@ impl Engine {
             retry_after: Mutex::default(),
             notes: Mutex::default(),
             only,
+            watcher: OnceLock::new(),
+            rounds: Mutex::default(),
+            round_done: Condvar::new(),
         });
         let e = engine.clone();
         let watcher = std::thread::spawn(move || e.watch());
-        let waker = watcher.thread().clone();
-        Ok(Running { engine, watcher: Some(watcher), waker })
+        let _ = engine.watcher.set(watcher.thread().clone());
+        Ok(Running { engine, watcher: Some(watcher) })
+    }
+
+    fn wake(&self) {
+        if let Some(watcher) = self.watcher.get() {
+            watcher.unpark();
+        }
+    }
+
+    /// Polls the journals now rather than when next due. Does not wait longer than `limit`,
+    /// because a disk may have to spin up first.
+    pub fn poll_now(&self, limit: Duration) {
+        let rounds = self.rounds.lock().unwrap();
+        // One that is under way may be past a drive that has changed since.
+        let next = rounds.started + 1;
+        self.wake();
+        drop(self.round_done.wait_timeout_while(rounds, limit, |r| r.finished < next));
     }
 
     pub fn volumes(&self) -> Vec<Arc<Live>> {
@@ -160,6 +189,18 @@ impl Engine {
 
     pub fn is_busy(&self) -> bool {
         !self.busy.lock().unwrap().is_empty()
+    }
+
+    /// The drives being indexed for the first time, e.g. `C: D:`.
+    pub fn indexing(&self) -> String {
+        let busy = self.busy.lock().unwrap().clone();
+        let known: Vec<char> = self.volumes().iter().map(|v| v.letter).collect();
+        // Those that could not be indexed are tried again and again, which is not worth mentioning.
+        let notes = self.notes.lock().unwrap();
+        let mut letters: Vec<char> =
+            busy.into_iter().filter(|l| !known.contains(l) && !notes.contains_key(l)).collect();
+        letters.sort_unstable();
+        letters.iter().map(|l| format!("{l}:")).collect::<Vec<_>>().join(" ")
     }
 
     /// One line per volume, for people.
@@ -192,6 +233,7 @@ impl Engine {
         let mut mask = 0;
         let mut listed = Instant::now();
         while !self.stop.load(Relaxed) {
+            self.rounds.lock().unwrap().started += 1;
             let now_mask = volume::letter_mask();
             if now_mask != mask || listed.elapsed() >= RELIST {
                 mask = now_mask;
@@ -204,6 +246,11 @@ impl Engine {
             }
             if relist {
                 self.relist();
+            }
+            {
+                let mut rounds = self.rounds.lock().unwrap();
+                rounds.finished = rounds.started;
+                self.round_done.notify_all();
             }
             std::thread::park_timeout(POLL);
         }
@@ -468,7 +515,6 @@ impl Engine {
         for (record, file) in fresh {
             state.apply(record, file);
         }
-        live.shared.changes.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -567,21 +613,14 @@ impl Engine {
                 drop(index);
                 live.generation.store(saved.generation, Relaxed);
                 live.saved_usn.store(usn, Relaxed);
-                replace_state(live, saved.state);
+                *live.shared.state.write().unwrap() = saved.state;
                 store.remove_old(live.serial, saved.generation);
             }
-            None => replace_state(live, State::new(index)),
+            None => *live.shared.state.write().unwrap() = State::new(index),
         }
         trim_working_set();
         Ok(())
     }
-}
-
-fn replace_state(live: &Live, state: State) {
-    let mut current = live.shared.state.write().unwrap();
-    live.shared.epoch.fetch_add(1, Relaxed);
-    live.shared.changes.fetch_add(1, Relaxed);
-    *current = state;
 }
 
 fn journal_size(live: &Live) -> i64 {
@@ -610,7 +649,7 @@ impl Running {
     pub fn sync(&self, letter: char) -> io::Result<()> {
         let target = journal::query(&Volume::open(letter)?)?.next;
         let deadline = Instant::now() + Duration::from_secs(30);
-        self.waker.unpark();
+        self.engine.wake();
         loop {
             let live = self.engine.volumes().into_iter().find(|v| v.letter == letter);
             if live.is_some_and(|v| v.usn.load(Relaxed) >= target) {
@@ -631,7 +670,7 @@ impl Running {
     fn shut_down(&mut self, save: bool) {
         let Some(watcher) = self.watcher.take() else { return };
         self.engine.stop.store(true, Relaxed);
-        self.waker.unpark();
+        self.engine.wake();
         let _ = watcher.join();
         // Background threads hold the engine, and with it the lock on the index folder.
         while Arc::strong_count(&self.engine) > 1 {

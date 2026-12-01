@@ -1,15 +1,16 @@
 //! The results of one search across volumes, readable in name order from any position.
 
 use std::cmp::Ordering;
-use std::sync::atomic::Ordering::Relaxed;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLockReadGuard, Weak};
 
+use crate::bits::Bits;
 use crate::fold;
 use crate::folders::Ranks;
 use crate::index::Meta;
 use crate::query::Query;
 use crate::search::{Hits, View, search};
-use crate::state::{Shared, State};
+use crate::state::{EVERYTHING, Shared, State};
 
 pub struct Row {
     pub meta: Meta,
@@ -22,7 +23,16 @@ struct Part {
     /// Weak, so that an open search does not keep an unmounted volume's names in memory.
     volume: Weak<Shared>,
     epoch: u64,
+    /// How far the volume's log has been taken into account.
+    seen: u64,
     hits: Hits,
+}
+
+/// An entry, wherever it may be among some results.
+pub struct Spot {
+    volume: Weak<Shared>,
+    epoch: u64,
+    entry: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,8 +50,8 @@ pub struct Results {
     descending: bool,
     /// For sorts other than by name: key in the upper half, position in the lower.
     keyed: Option<Vec<u64>>,
-    /// Why the search could not be understood.
-    pub problem: Option<String>,
+    /// `None` before the first search.
+    query: Option<Query>,
 }
 
 /// One name-ordered run of results.
@@ -75,13 +85,36 @@ impl Results {
         let parts: Vec<Part> = volumes
             .iter()
             .zip(found)
-            .map(|(v, hits)| Part { volume: Arc::downgrade(v), epoch: v.epoch.load(Relaxed), hits })
+            .zip(&guards)
+            .map(|((v, hits), s)| Part { volume: Arc::downgrade(v), epoch: s.epoch, seen: s.log.end(), hits })
             .collect();
         let keyed = match sort {
             Sort::Name => None,
             _ => Some(sort_by_key(&sequences(&parts, &guards), sort, descending)),
         };
-        Self { parts, descending, keyed, problem: query.problem }
+        Self { parts, descending, keyed, query: Some(query) }
+    }
+
+    /// Why the search could not be understood.
+    pub fn problem(&self) -> Option<&str> {
+        self.query.as_ref()?.problem.as_deref()
+    }
+
+    /// Whether searching `volumes` again may give something else.
+    pub fn are_outdated(&mut self, volumes: &[Arc<Shared>]) -> bool {
+        let Some(query) = &self.query else { return true };
+        if !volumes.iter().map(Arc::as_ptr).eq(self.parts.iter().map(|p| p.volume.as_ptr())) {
+            return true;
+        }
+        for (volume, part) in volumes.iter().zip(&mut self.parts) {
+            let state = volume.state.read().unwrap();
+            let Some(changed) = state.log.since(part.seen).filter(|_| state.epoch == part.epoch) else { return true };
+            if changed.iter().any(|&e| e == EVERYTHING || query.may_match(state.name(e))) {
+                return true;
+            }
+            part.seen = state.log.end();
+        }
+        false
     }
 
     pub fn len(&self) -> usize {
@@ -90,40 +123,117 @@ impl Results {
 
     /// `None` if a volume has gone or been rebuilt since, so the search must be repeated.
     pub fn rows(&self, offset: usize, count: usize) -> Option<Vec<Row>> {
+        self.with_sequences(|volumes, sequences| {
+            let row = |(s, i): (usize, usize)| {
+                let (sequence, entry) = (&sequences[s], sequences[s].entry(i));
+                let mut folder = volumes[sequence.part].prefix.clone().into_bytes();
+                let inner = sequence.state.folder(entry);
+                // A drive's root is written with a separator.
+                let is_root = inner.is_empty() && folder.ends_with(b":");
+                folder.extend(if is_root { b"\\".to_vec() } else { inner });
+                Row { meta: sequence.state.meta(entry), folder, name: sequence.state.name(entry).to_vec() }
+            };
+            self.places(sequences, offset, count).into_iter().map(row).collect()
+        })
+    }
+
+    /// The entries at some positions, which must be in ascending order.
+    pub fn spots(&self, positions: &[usize]) -> Vec<Option<Spot>> {
+        let spots = self.with_sequences(|_, sequences| {
+            let spot = |(s, i): (usize, usize)| {
+                let part = &self.parts[sequences[s].part];
+                Spot { volume: part.volume.clone(), epoch: part.epoch, entry: sequences[s].entry(i) }
+            };
+            let mut out = Vec::with_capacity(positions.len());
+            // Neighbors are cheaper to find together.
+            for run in positions.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+                let mut places = self.places(sequences, run[0], run.len()).into_iter();
+                out.extend(run.iter().map(|_| places.next().map(spot)));
+            }
+            out
+        });
+        spots.unwrap_or_else(|| positions.iter().map(|_| None).collect())
+    }
+
+    /// Where entries are now, as far as they are among these results.
+    pub fn positions(&self, spots: &[Option<Spot>]) -> Vec<Option<usize>> {
+        if spots.iter().all(Option::is_none) {
+            return vec![None; spots.len()];
+        }
+        let positions = self.with_sequences(|_, sequences| {
+            let mut places: Vec<Option<(usize, usize)>> = vec![None; spots.len()];
+            for (p, part) in self.parts.iter().enumerate() {
+                let is_here = |s: &Spot| s.epoch == part.epoch && s.volume.ptr_eq(&part.volume);
+                let wanted: HashMap<u32, usize> = (0..)
+                    .zip(spots)
+                    .filter_map(|(n, s)| s.as_ref().filter(|s| is_here(s)).map(|s| (s.entry, n)))
+                    .collect();
+                // To rule out almost all entries faster than the map can.
+                let mut marked = Bits::default();
+                wanted.keys().for_each(|&e| marked.set(e));
+                let mut missing = wanted.len();
+                for (i, e) in part.hits.iter().enumerate() {
+                    if missing == 0 {
+                        break;
+                    }
+                    if marked.get(e) {
+                        missing -= 1;
+                        let base = part.hits.base_len();
+                        places[wanted[&e]] = Some(if i < base { (2 * p, i) } else { (2 * p + 1, i - base) });
+                    }
+                }
+            }
+            let Some(keyed) = &self.keyed else {
+                let rank = |(s, i)| {
+                    let rank = before(sequences, s, i).iter().sum();
+                    if self.descending { self.len() - 1 - rank } else { rank }
+                };
+                return places.into_iter().map(|p| p.map(rank)).collect();
+            };
+            let starts = starts(sequences);
+            let keys: Vec<Option<u32>> = places.iter().map(|p| p.map(|(s, i)| (starts[s] + i) as u32)).collect();
+            let mut marked = Bits::default();
+            keys.iter().flatten().for_each(|&k| marked.set(k));
+            let ordered = keyed.iter().map(|&k| k as u32).enumerate();
+            let found: HashMap<u32, usize> = ordered.filter(|o| marked.get(o.1)).map(|(n, k)| (k, n)).collect();
+            keys.into_iter().map(|k| found.get(&k?).copied()).collect()
+        });
+        positions.unwrap_or_else(|| vec![None; spots.len()])
+    }
+
+    /// `None` if a volume has gone or been rebuilt since.
+    fn with_sequences<T>(&self, f: impl FnOnce(&[Arc<Shared>], &[Sequence]) -> T) -> Option<T> {
         let volumes: Vec<Arc<Shared>> = self.parts.iter().map(|p| p.volume.upgrade()).collect::<Option<_>>()?;
         let guards: Vec<RwLockReadGuard<State>> = volumes.iter().map(|v| v.state.read().unwrap()).collect();
-        if volumes.iter().zip(&self.parts).any(|(v, p)| v.epoch.load(Relaxed) != p.epoch) {
+        if guards.iter().zip(&self.parts).any(|(s, p)| s.epoch != p.epoch) {
             return None;
         }
-        let sequences = sequences(&self.parts, &guards);
+        Some(f(&volumes, &sequences(&self.parts, &guards)))
+    }
+
+    /// Sequence, and position in it, of some consecutive results.
+    fn places(&self, sequences: &[Sequence], offset: usize, count: usize) -> Vec<(usize, usize)> {
         let offset = offset.min(self.len());
         let count = count.min(self.len() - offset);
-        let row = |s: usize, i: usize| {
-            let (sequence, entry) = (&sequences[s], sequences[s].entry(i));
-            let mut folder = volumes[sequence.part].prefix.clone().into_bytes();
-            folder.extend(sequence.state.folder(entry));
-            Row { meta: sequence.state.meta(entry), folder, name: sequence.state.name(entry).to_vec() }
-        };
         if let Some(keyed) = &self.keyed {
-            let starts = starts(&sequences);
-            let position = |&k: &u64| locate(&starts, k as u32 as usize);
-            return Some(keyed[offset..offset + count].iter().map(position).map(|(s, i)| row(s, i)).collect());
+            let starts = starts(sequences);
+            return keyed[offset..offset + count].iter().map(|&k| locate(&starts, k as u32 as usize)).collect();
         }
         let first = if self.descending { self.len() - offset - count } else { offset };
-        let mut at = split(&sequences, first);
-        let mut rows = Vec::with_capacity(count);
-        while rows.len() < count {
+        let mut at = split(sequences, first);
+        let mut places = Vec::with_capacity(count);
+        while places.len() < count {
             let next = (0..sequences.len())
                 .filter(|&s| at[s] < sequences[s].len())
                 .min_by(|&a, &b| fold::compare(sequences[a].name(at[a]), sequences[b].name(at[b])));
             let Some(s) = next else { break };
-            rows.push(row(s, at[s]));
+            places.push((s, at[s]));
             at[s] += 1;
         }
         if self.descending {
-            rows.reverse();
+            places.reverse();
         }
-        Some(rows)
+        places
     }
 }
 
@@ -249,19 +359,7 @@ fn split(sequences: &[Sequence], rank: usize) -> Vec<usize> {
             return lo;
         };
         let middle = (lo[s] + hi[s]) / 2;
-        let pivot = sequences[s].name(middle);
-        // Results that sort before the pivot; equal names are ordered by sequence.
-        let before: Vec<usize> = (0..sequences.len())
-            .map(|t| {
-                if t == s {
-                    return middle;
-                }
-                partition(sequences[t].len(), |i| match fold::compare(sequences[t].name(i), pivot) {
-                    Ordering::Equal => t < s,
-                    other => other.is_lt(),
-                })
-            })
-            .collect();
+        let before = before(sequences, s, middle);
         if before.iter().sum::<usize>() >= rank {
             for t in 0..sequences.len() {
                 hi[t] = hi[t].min(before[t]);
@@ -273,6 +371,22 @@ fn split(sequences: &[Sequence], rank: usize) -> Vec<usize> {
             lo[s] = middle + 1;
         }
     }
+}
+
+/// How many results of each sequence sort before one of them. Equal names are ordered by
+/// sequence.
+fn before(sequences: &[Sequence], s: usize, i: usize) -> Vec<usize> {
+    let pivot = sequences[s].name(i);
+    let count = |t: usize| {
+        if t == s {
+            return i;
+        }
+        partition(sequences[t].len(), |i| match fold::compare(sequences[t].name(i), pivot) {
+            Ordering::Equal => t < s,
+            other => other.is_lt(),
+        })
+    };
+    (0..sequences.len()).map(count).collect()
 }
 
 fn partition(len: usize, before: impl Fn(usize) -> bool) -> usize {
@@ -443,10 +557,116 @@ pub mod tests {
         let mut volumes = vec![volume("C:", &["a".into()]), volume("D:", &["a".into()])];
         let results = Results::search(volumes.clone(), "a", Sort::Name, false);
         assert_eq!(results.rows(0, 9).unwrap().len(), 2);
-        volumes[0].epoch.fetch_add(1, Relaxed);
+        {
+            let mut state = volumes[0].state.write().unwrap();
+            *state = State::new(state.compact());
+        }
         assert!(results.rows(0, 9).is_none());
         let results = Results::search(volumes.clone(), "a", Sort::Name, false);
         volumes.pop();
         assert!(results.rows(0, 9).is_none());
+    }
+
+    fn file(name: &str, size: u64) -> Option<FileState> {
+        let meta = Meta { size, modified: size as u32 % 50, is_dir: false };
+        Some(FileState { meta, links: vec![(20, name.as_bytes().to_vec())] })
+    }
+
+    #[test]
+    fn survives_renumbered_entries() {
+        let volumes = vec![volume("C:", &["a".into()])];
+        let apply = |record, now| volumes[0].state.write().unwrap().apply(record, now);
+        (0..10_000).for_each(|n| apply(1000 + n, file(&format!("a{n}"), 1)));
+        let mut results = Results::search(volumes.clone(), "a", Sort::Name, false);
+        let spots = results.spots(&[0, 9999]);
+        assert!(results.len() == 10_001 && spots.iter().all(Option::is_some));
+        // Enough to make the overlay drop what is gone.
+        (0..10_000).for_each(|n| apply(1000 + n, None));
+        assert!(volumes[0].state.read().unwrap().overlay.added.len() < 5000);
+        assert!(results.rows(0, usize::MAX).is_none());
+        assert!(results.spots(&[0, 9999]).iter().all(Option::is_none));
+        assert!(results.are_outdated(&volumes));
+        let again = Results::search(volumes.clone(), "a", Sort::Name, false);
+        assert_eq!(again.positions(&spots), [None, None]);
+    }
+
+    #[test]
+    fn knows_when_it_is_outdated() {
+        let mut volumes = vec![volume("C:", &["one.png".into(), "two.txt".into()]), volume("D:", &[])];
+        let apply = |v: &Arc<Shared>, record, now| v.state.write().unwrap().apply(record, now);
+        let search = |volumes: &[Arc<Shared>], text| Results::search(volumes.to_vec(), text, Sort::Name, false);
+        assert!(Results::default().are_outdated(&volumes));
+
+        let mut png = search(&volumes, ".png");
+        let mut all = search(&volumes, "");
+        let mut sized = search(&volumes, "size:>5");
+        assert!(![&mut png, &mut all, &mut sized].into_iter().any(|r| r.are_outdated(&volumes)));
+        // Another kind of file.
+        apply(&volumes[1], 300, file("new.txt", 9));
+        apply(&volumes[0], 101, file("two.txt", 9));
+        assert!(!png.are_outdated(&volumes));
+        assert!(all.are_outdated(&volumes) && sized.are_outdated(&volumes));
+        // Renamed to one that counts.
+        apply(&volumes[1], 300, file("new.PNG", 9));
+        assert!(png.are_outdated(&volumes));
+        assert!(png.are_outdated(&volumes), "until it is searched again");
+        // Renamed back, resized, deleted.
+        for now in [file("new.txt", 9), file("new.png", 9), file("new.png", 10), None] {
+            let mut png = search(&volumes, ".png");
+            assert!(!png.are_outdated(&volumes));
+            apply(&volumes[1], 300, now);
+            assert!(png.are_outdated(&volumes));
+        }
+        // One that was there from the start.
+        let mut png = search(&volumes, ".png");
+        apply(&volumes[0], 100, None);
+        assert!(png.are_outdated(&volumes));
+
+        let mut png = search(&volumes, ".png");
+        volumes.pop();
+        assert!(png.are_outdated(&volumes));
+    }
+
+    #[test]
+    fn follows_entries_to_their_new_positions() {
+        let names: Vec<String> = (0..400).map(|i| format!("File {:02}.txt", i * 7 % 60)).collect();
+        for sort in [Sort::Name, Sort::Size, Sort::Modified, Sort::Path] {
+            for descending in [false, true] {
+                let volumes = vec![volume("C:", &names), volume("D:", &names[..90]), volume("E:", &[])];
+                let apply = |v: usize, record, now| volumes[v].state.write().unwrap().apply(record, now);
+                (0..40).for_each(|i| apply(0, 600 + i, file(&format!("file {:02}.txt", i % 9), 7000 + i as u64)));
+                let old = Results::search(volumes.clone(), "file", sort, descending);
+                let all: Vec<usize> = (0..old.len() + 3).collect();
+                let spots = old.spots(&all);
+                assert!(spots[old.len()..].iter().all(Option::is_none));
+                let key = |r: &Row| (r.folder.clone(), r.name.clone(), r.meta);
+                let was: Vec<_> = old.rows(0, usize::MAX).unwrap().iter().map(key).collect();
+
+                // Nothing has changed, so nothing has moved.
+                let same: Vec<_> = (0..all.len()).map(|i| (i < old.len()).then_some(i)).collect();
+                assert_eq!(old.positions(&spots), same);
+
+                (0..60).for_each(|i| apply(i as usize % 2, 800 + i, file(&format!("file {:02}.a", i % 31), i as u64)));
+                (0..30).for_each(|i| apply(0, 120 + i, None));
+                (0..10).for_each(|i| apply(0, 610 + i, None));
+                let new = Results::search(volumes.clone(), "file", sort, descending);
+                let now: Vec<_> = new.rows(0, usize::MAX).unwrap().iter().map(key).collect();
+                let moved = new.positions(&spots);
+                assert_eq!(moved.iter().flatten().count(), old.len() - 40);
+                for (i, p) in moved.iter().enumerate() {
+                    assert!(p.is_none_or(|p| now[p] == was[i]), "{sort:?} {i}");
+                }
+                let mut distinct: Vec<_> = moved.iter().flatten().collect();
+                distinct.sort();
+                distinct.dedup();
+                assert_eq!(distinct.len(), old.len() - 40);
+
+                // Only some of them, and far apart.
+                let few = [3, 4, 5, 200, 419];
+                assert_eq!(new.positions(&old.spots(&few)), few.map(|i| moved[i]));
+                let other = Results::search(vec![volume("C:", &names)], "file", sort, descending);
+                assert!(other.positions(&spots).iter().all(Option::is_none), "another volume");
+            }
+        }
     }
 }

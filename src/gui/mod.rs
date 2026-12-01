@@ -9,12 +9,14 @@ mod explorer;
 mod highlight;
 mod modal;
 mod options;
-mod text;
+pub(crate) mod text;
 pub mod tray;
 mod worker;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -34,34 +36,41 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::pipe::PIPE;
+use crate::pipe::{MAX_FOLLOWED, PIPE};
 use crate::query::{HELP, Query};
 use crate::results::{Row, Sort};
 use bookmarks::{Bookmark, FILTERS};
 use config::Config;
 use highlight::{Fonts, Line};
 use options::Choices;
-use text::{Formats, date, extension, full_path, to_wide};
-use worker::{Event, PAGE, Request, Worker};
+use text::{Formats, date, extension, file_name, folder_of, full_path, to_wide, word_start};
+use worker::{Event, PAGE, Place, Request, Worker};
 
 /// Also the window class.
 pub const TITLE: &str = "issai";
 const WM_EVENT: u32 = WM_APP + 1;
 /// A column was fitted to its contents by the list, which does not know about bold text.
 const WM_FITTED: u32 = WM_APP + 5;
+/// A new name was typed.
+const WM_RENAME: u32 = WM_APP + 6;
 /// Sent by a second instance.
 const WM_SHOW: u32 = WM_APP + 3;
 /// Sent by the installer: really exit.
 pub const WM_EXIT: u32 = WM_APP + 4;
 const HOTKEY: i32 = 1;
 const TIMER: usize = 1;
+/// How often to look for changes while the window is visible.
 const TICK_MS: u32 = 500;
 const SHOT_TIMER: usize = 2;
 const SHOT_DELAY_MS: u32 = 1500;
-/// How often to look for changes while the window is visible.
-const REFRESH: Duration = Duration::from_secs(2);
-/// Keeps refreshing below this fraction of the time.
-const REFRESH_COST: u32 = 50;
+/// Keeps repeating the search below this fraction of the time, if the window is in front or not.
+const REFRESH_COST: [u32; 2] = [15, 50];
+/// Longest search, so that it fits into a request.
+const MAX_TEXT: usize = 4000;
+/// How long to wait for the service if it does not answer.
+const RETRY: Duration = Duration::from_secs(2);
+/// Most selected rows that are followed when others appear. With more, the view stands still.
+const FOLLOWED: usize = MAX_FOLLOWED - 2;
 const MAX_PAGES: usize = 64;
 
 const NAME: i32 = 0;
@@ -92,6 +101,7 @@ const ID_ORGANIZE: u16 = 116;
 const ID_SELECT_ALL: u16 = 117;
 const ID_COPY_FILES: u16 = 118;
 const ID_DELETE: u16 = 119;
+const ID_RENAME: u16 = 120;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -111,6 +121,8 @@ struct App {
     edit: Cell<HWND>,
     list: Cell<HWND>,
     status: Cell<HWND>,
+    /// The list had the focus when the user last left.
+    left_list: Cell<bool>,
     font: Cell<HFONT>,
     bold: Cell<HFONT>,
     dpi: Cell<u32>,
@@ -127,6 +139,8 @@ struct App {
     query: RefCell<Query>,
     pages: RefCell<HashMap<usize, Vec<Row>>>,
     pending: RefCell<HashSet<usize>>,
+    /// The file being renamed: folder, name, and the new name once it was typed.
+    renaming: RefCell<Option<(Vec<u8>, Vec<u8>, Vec<u16>)>>,
     icons: RefCell<HashMap<String, i32>>,
     next_check: Cell<Instant>,
     failed: Cell<bool>,
@@ -236,6 +250,7 @@ pub fn run() {
             edit: Cell::new(null_mut()),
             list: Cell::new(null_mut()),
             status: Cell::new(null_mut()),
+            left_list: Cell::new(false),
             font: Cell::new(null_mut()),
             bold: Cell::new(null_mut()),
             dpi: Cell::new(GetDpiForWindow(window)),
@@ -249,6 +264,7 @@ pub fn run() {
             query: RefCell::new(Query::new("")),
             pages: RefCell::default(),
             pending: RefCell::default(),
+            renaming: RefCell::default(),
             icons: RefCell::default(),
             next_check: Cell::new(Instant::now()),
             failed: Cell::new(false),
@@ -276,7 +292,7 @@ pub fn run() {
                 a.restore_place();
                 tray::add(window);
                 if !a.register_hotkey() && !background {
-                    a.set_status("the hotkey is used by another program; see Tools, Options");
+                    tray::notify(window, "The hotkey is used by another program. Choose one in Tools, Options.");
                 }
             }
             if !background {
@@ -348,6 +364,7 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (ID_COPY_NAME, "Copy &Name"),
                 (ID_COPY_PATH, "Copy &Full Path\tCtrl+Shift+C"),
                 (ID_COPY_FILES, "&Copy Files"),
+                (ID_RENAME, "&Rename\tF2"),
                 (ID_DELETE, "&Delete Files"),
                 (0, ""),
                 (ID_SELECT_ALL, "Select &All"),
@@ -404,6 +421,7 @@ unsafe fn accelerators() -> HACCEL {
         key(FCONTROL | FSHIFT, b'C' as u16, ID_COPY_PATH),
         key(FCONTROL, b'F' as u16, ID_FOCUS),
         key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
+        key(0, VK_F2, ID_RENAME),
         key(0, VK_F3, ID_FOCUS),
         key(0, VK_F5, ID_REFRESH),
         key(0, VK_F1, ID_SYNTAX),
@@ -434,7 +452,9 @@ impl App {
             };
             let edit_class = wide("EDIT");
             let edit = child(edit_class.as_ptr(), query, WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_EDIT);
+            SetWindowSubclass(edit, Some(word_proc), 1, 0);
             SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+            SendMessageW(edit, EM_LIMITTEXT, MAX_TEXT, 0);
             let list = child(
                 WC_LISTVIEWW,
                 "",
@@ -734,9 +754,20 @@ impl App {
         let id = self.asked.get() + 1;
         self.asked.set(id);
         self.is_refresh.set(refresh);
-        let page = if refresh { self.top_index() / PAGE } else { 0 };
         let request = self.request.borrow().clone();
-        self.worker.search(id, request, page);
+        let height = unsafe { SendMessageW(self.list.get(), LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize };
+        let mut place = Place { height, ..Place::default() };
+        if refresh {
+            place.of = self.shown.get();
+            place.top = self.top_index();
+            place.follow = self.selection(FOLLOWED).unwrap_or_default();
+            place.follow.extend(self.focused());
+            // At the very top, new rows should come into view instead.
+            place.follow.extend(Some(place.top).filter(|&t| t > 0));
+            place.follow.sort_unstable();
+            place.follow.dedup();
+        }
+        self.worker.search(id, request, place);
     }
 
     fn top_index(&self) -> usize {
@@ -745,33 +776,36 @@ impl App {
 
     fn handle(&self, event: Event) {
         match event {
-            Event::Found { id, count, problem, elapsed, page, rows } if id == self.asked.get() => {
+            Event::Found { id, count, problem, indexing, elapsed, pages, moved } if id == self.asked.get() => {
                 self.shown.set(id);
                 self.count.set(count);
                 *self.query.borrow_mut() = Query::new(&self.request.borrow().text);
                 self.failed.set(false);
                 self.pending.borrow_mut().clear();
-                *self.pages.borrow_mut() = HashMap::from([(page, rows)]);
-                self.next_check.set(Instant::now() + REFRESH.max(elapsed * REFRESH_COST));
-                let flags = if self.is_refresh.get() { LVSICF_NOSCROLL } else { 0 };
-                let shown = count.min(i32::MAX as usize);
+                let before = self.pages.replace(pages);
+                let in_front = unsafe { GetForegroundWindow() } == self.window.get();
+                self.next_check.set(Instant::now() + elapsed * REFRESH_COST[!in_front as usize]);
                 unsafe {
-                    let list = self.list.get();
-                    if !self.is_refresh.get() {
+                    if self.is_refresh.get() {
+                        self.show_again(|i| moved.get(&i).copied().or_else(|| self.same_row(&before, i)));
+                    } else {
                         self.deselect();
+                        self.set_item_count(0);
+                        if count > 0 {
+                            SendMessageW(self.list.get(), LVM_ENSUREVISIBLE, 0, 0);
+                        }
                     }
-                    SendMessageW(list, LVM_SETITEMCOUNT, shown, flags as LPARAM);
-                    if !self.is_refresh.get() && count > 0 {
-                        SendMessageW(list, LVM_ENSUREVISIBLE, 0, 0);
-                    }
-                    InvalidateRect(list, null(), 0);
+                    InvalidateRect(self.list.get(), null(), 0);
                 }
                 let noun = if count == 1 { "object" } else { "objects" };
                 let filter = match self.filter.get() {
                     0 => String::new(),
                     i => format!("{}: ", FILTERS[i].0),
                 };
-                let status = format!("{filter}{} {noun}", self.formats.number(count as u64));
+                let mut status = format!("{filter}{} {noun}", self.formats.number(count as u64));
+                if !indexing.is_empty() {
+                    status += &format!(", still indexing {indexing}");
+                }
                 self.set_status(&problem.unwrap_or(status));
             }
             Event::Rows { id, page, rows } if id == self.shown.get() => {
@@ -793,7 +827,7 @@ impl App {
             }
             Event::Failed(why) => {
                 self.failed.set(true);
-                self.next_check.set(Instant::now() + REFRESH);
+                self.next_check.set(Instant::now() + RETRY);
                 self.set_status(&why);
             }
             // Overtaken by a newer search.
@@ -801,17 +835,62 @@ impl App {
         }
     }
 
+    unsafe fn set_item_count(&self, flags: u32) {
+        let shown = self.count.get().min(i32::MAX as usize);
+        unsafe { SendMessageW(self.list.get(), LVM_SETITEMCOUNT, shown, flags as LPARAM) };
+    }
+
+    /// Shows new results without disturbing what the user is looking at. `now` tells where a row
+    /// is, given where it was.
+    unsafe fn show_again(&self, now: impl Fn(usize) -> Option<usize>) {
+        let list = self.list.get();
+        let top = self.top_index();
+        let selected = self.selection(FOLLOWED).unwrap_or_default();
+        let focused = self.focused();
+        unsafe {
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            self.deselect();
+            self.set_item_count(LVSICF_NOSCROLL);
+            for i in selected.into_iter().filter_map(&now) {
+                self.set_state(i, LVIS_SELECTED, true);
+            }
+            // If it is gone, arrow keys continue from where it was.
+            let last = self.count.get().checked_sub(1);
+            if let Some(i) = focused.zip(last).map(|(f, last)| now(f).unwrap_or(f.min(last))) {
+                self.set_state(i, LVIS_FOCUSED, true);
+                SendMessageW(list, LVM_SETSELECTIONMARK, 0, i as LPARAM);
+            }
+            if let Some(to) = now(top).filter(|_| top > 0) {
+                let mut r: RECT = std::mem::zeroed();
+                r.left = LVIR_BOUNDS as i32;
+                SendMessageW(list, LVM_GETITEMRECT, to, &mut r as *mut _ as LPARAM);
+                let rows = to as isize - self.top_index() as isize;
+                SendMessageW(list, LVM_SCROLL, 0, rows * (r.bottom - r.top) as isize);
+            }
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+        }
+    }
+
+    /// Where the file that was in some row is now, if it has been loaded.
+    fn same_row(&self, before: &HashMap<usize, Vec<Row>>, index: usize) -> Option<usize> {
+        let was = before.get(&(index / PAGE))?.get(index % PAGE)?;
+        let is_same = |r: &Row| r.name == was.name && r.folder == was.folder;
+        let pages = self.pages.borrow();
+        pages.iter().find_map(|(page, rows)| Some(page * PAGE + rows.iter().position(is_same)?))
+    }
+
     fn tick(&self) {
         if Instant::now() < self.next_check.get() {
             return;
         }
-        self.next_check.set(Instant::now() + REFRESH);
         if self.failed.get() {
+            self.next_check.set(Instant::now() + RETRY);
             return self.search(true);
         }
         let hidden = unsafe { IsIconic(self.window.get()) != 0 || IsWindowVisible(self.window.get()) == 0 };
-        // A refresh moves rows, so the selection would end up on a different file.
-        if !hidden && self.selected().is_none() {
+        // Nothing should move while a menu is open, or something is being dragged or renamed.
+        let in_use = unsafe { !GetCapture().is_null() || !self.name_edit().is_null() };
+        if !hidden && !in_use && self.selected_count() <= FOLLOWED {
             self.worker.check_changes();
         }
     }
@@ -970,37 +1049,48 @@ impl App {
         }
     }
 
-    fn selected(&self) -> Option<usize> {
-        let i = unsafe { SendMessageW(self.list.get(), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) };
+    fn next_item(&self, after: usize, flags: u32) -> Option<usize> {
+        let i = unsafe { SendMessageW(self.list.get(), LVM_GETNEXTITEM, after, flags as LPARAM) };
         usize::try_from(i).ok()
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.next_item(usize::MAX, LVNI_SELECTED)
+    }
+
+    fn focused(&self) -> Option<usize> {
+        self.next_item(usize::MAX, LVNI_FOCUSED)
+    }
+
+    fn selected_count(&self) -> usize {
+        unsafe { SendMessageW(self.list.get(), LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize }
+    }
+
+    /// All selected rows, in order, unless there are too many.
+    fn selection(&self, limit: usize) -> Option<Vec<usize>> {
+        let rows = || std::iter::successors(self.selected(), |&i| self.next_item(i, LVNI_SELECTED));
+        (self.selected_count() <= limit).then(|| rows().collect())
     }
 
     unsafe fn select(&self, index: usize) {
         unsafe {
-            let mut item: LVITEMW = std::mem::zeroed();
-            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            item.state = LVIS_SELECTED | LVIS_FOCUSED;
-            SendMessageW(self.list.get(), LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
+            self.set_state(index, LVIS_SELECTED | LVIS_FOCUSED, true);
             SendMessageW(self.list.get(), LVM_ENSUREVISIBLE, index, 0);
         }
     }
 
-    /// Selects or deselects a row, or all with `usize::MAX`.
-    unsafe fn set_selected(&self, index: usize, on: bool) {
+    /// Changes a row, or all with `usize::MAX`.
+    unsafe fn set_state(&self, index: usize, state: LIST_VIEW_ITEM_STATE_FLAGS, on: bool) {
         unsafe {
             let mut item: LVITEMW = std::mem::zeroed();
-            item.stateMask = LVIS_SELECTED;
-            item.state = if on { LVIS_SELECTED } else { 0 };
+            item.stateMask = state;
+            item.state = if on { state } else { 0 };
             SendMessageW(self.list.get(), LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
         }
     }
 
     unsafe fn deselect(&self) {
-        unsafe {
-            let mut item: LVITEMW = std::mem::zeroed();
-            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            SendMessageW(self.list.get(), LVM_SETITEMSTATE, usize::MAX, &item as *const _ as LPARAM);
-        }
+        unsafe { self.set_state(usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, false) };
     }
 
     // ---- sorting
@@ -1050,18 +1140,10 @@ impl App {
 
     /// Full path and name of every selected row, or `None` with the reason in the status bar.
     fn selected_rows(&self, limit: usize) -> Option<Vec<(Vec<u16>, Vec<u16>)>> {
-        let mut indices = Vec::new();
-        let mut at = usize::MAX;
-        loop {
-            let next = unsafe { SendMessageW(self.list.get(), LVM_GETNEXTITEM, at, LVNI_SELECTED as LPARAM) };
-            let Ok(next) = usize::try_from(next) else { break };
-            if indices.len() == limit {
-                self.set_status(&format!("select at most {} files for this", self.formats.number(limit as u64)));
-                return None;
-            }
-            indices.push(next);
-            at = next;
-        }
+        let Some(indices) = self.selection(limit) else {
+            self.set_status(&format!("select at most {} files for this", self.formats.number(limit as u64)));
+            return None;
+        };
         let mut rows: HashMap<usize, (Vec<u16>, Vec<u16>)> = HashMap::new();
         let mut take = |page: usize, list: &[Row]| {
             for (index, r) in (page * PAGE..).zip(list) {
@@ -1215,7 +1297,8 @@ impl App {
             ID_SORT_MODIFIED => self.sort_by(Sort::Modified),
             ID_ADD_BOOKMARK => unsafe { self.add_bookmark() },
             ID_ORGANIZE => unsafe { self.organize() },
-            ID_SELECT_ALL => unsafe { self.set_selected(usize::MAX, true) },
+            ID_RENAME => unsafe { self.rename() },
+            ID_SELECT_ALL => unsafe { self.set_state(usize::MAX, LVIS_SELECTED, true) },
             id if (ID_FILTER..ID_FILTER + FILTERS.len() as u16).contains(&id) => {
                 self.set_filter((id - ID_FILTER) as usize);
                 self.search(false);
@@ -1268,6 +1351,99 @@ impl App {
         }
     }
 
+    /// The box for a new name, if it is open.
+    unsafe fn name_edit(&self) -> HWND {
+        unsafe { SendMessageW(self.list.get(), LVM_GETEDITCONTROL, 0, 0) as HWND }
+    }
+
+    /// Lets the user type a new name for the selected file.
+    unsafe fn rename(&self) {
+        unsafe {
+            let Some(index) = self.selected().filter(|_| self.name_edit().is_null()) else { return };
+            if self.selected_count() > 1 {
+                return self.set_status("select a single file to rename it");
+            }
+            let list = self.list.get();
+            SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+            let file = self.row(index, |r| (r.folder.clone(), r.name.clone(), r.meta.is_dir));
+            let Some((folder, name, is_dir)) = file else { return };
+            // The extension is there to change, but seldom meant to be.
+            let dot = name.iter().rposition(|&b| b == b'.').filter(|&dot| dot > 0 && !is_dir);
+            let stem = to_wide(&name[..dot.unwrap_or(name.len())]).len();
+            *self.renaming.borrow_mut() = Some((folder, name, Vec::new()));
+            SetFocus(list);
+            // Not always on, because a second click on a file would then start this too.
+            let style = GetWindowLongPtrW(list, GWL_STYLE);
+            SetWindowLongPtrW(list, GWL_STYLE, style | LVS_EDITLABELS as isize);
+            let edit = SendMessageW(list, LVM_EDITLABELW, index, 0) as HWND;
+            if edit.is_null() {
+                SetWindowLongPtrW(list, GWL_STYLE, style);
+                return;
+            }
+            SetWindowSubclass(edit, Some(word_proc), 1, 0);
+            SendMessageW(edit, EM_SETSEL, 0, stem as LPARAM);
+        }
+    }
+
+    /// Takes note of the name that was typed, if any.
+    unsafe fn name_typed(&self, typed: *const u16) {
+        unsafe {
+            let list = self.list.get();
+            let style = GetWindowLongPtrW(list, GWL_STYLE);
+            SetWindowLongPtrW(list, GWL_STYLE, style & !(LVS_EDITLABELS as isize));
+            let mut renaming = self.renaming.borrow_mut();
+            if typed.is_null() {
+                *renaming = None;
+            } else if let Some((.., new)) = &mut *renaming {
+                let len = (0..).take_while(|&i| *typed.add(i) != 0).count();
+                *new = std::slice::from_raw_parts(typed, len).to_vec();
+                // Not from within the list, which is not done yet.
+                PostMessageW(self.window.get(), WM_RENAME, 0, 0);
+            }
+        }
+    }
+
+    unsafe fn finish_renaming(&self) {
+        let Some((folder, old, typed)) = self.renaming.borrow_mut().take() else { return };
+        if typed == to_wide(&old) {
+            return;
+        }
+        let typed = String::from_utf16_lossy(&typed);
+        let name = match file_name(&typed) {
+            Ok(name) => name.as_bytes(),
+            Err(why) => return self.set_status(why),
+        };
+        let [from, to] = [&old[..], name].map(|n| full_path(&folder, n));
+        let lower = |n: &[u8]| String::from_utf8_lossy(n).to_lowercase();
+        // Other than a change between upper and lower case.
+        let is_taken = lower(&old) != lower(name) && std::fs::symlink_metadata(OsString::from_wide(&to)).is_ok();
+        if is_taken {
+            return self.set_status("there already is a file of that name");
+        }
+        let end = |path: Vec<u16>| path.into_iter().chain([0]).collect::<Vec<u16>>();
+        match unsafe { explorer::rename(self.window.get(), &end(from), &end(to_wide(name))) } {
+            Ok(true) => {
+                // Until the service has noticed, which should keep it selected.
+                let mut pages = self.pages.borrow_mut();
+                let rows = pages.values_mut().flatten();
+                rows.filter(|r| r.folder == folder && r.name == old).for_each(|r| r.name = name.to_vec());
+                drop(pages);
+                self.next_check.set(Instant::now());
+                unsafe { InvalidateRect(self.list.get(), null(), 0) };
+            }
+            Ok(false) => {}
+            Err(e) => self.set_status(&e.to_string()),
+        }
+    }
+
+    unsafe fn drag(&self) {
+        let Some(rows) = self.selected_rows(MAX_IN_MENU) else { return };
+        let dragged = unsafe { explorer::Files::new(&terminated(rows)).and_then(|f| f.drag(self.window.get())) };
+        if let Err(e) = dragged {
+            self.set_status(&e.to_string());
+        }
+    }
+
     unsafe fn context_menu(&self, mut x: i32, mut y: i32) {
         let Some(index) = self.selected() else { return };
         unsafe {
@@ -1296,14 +1472,16 @@ impl App {
             match files.menu() {
                 Ok(e) => {
                     menu = popup(&common);
-                    if let Err(why) = e.fill(menu, GetMenuItemCount(menu) as u32) {
+                    if let Err(why) = e.fill(menu, GetMenuItemCount(menu) as u32, self.selected_count() == 1) {
                         self.set_status(&why.to_string());
                     }
                     id = e.track(menu, x, y, window);
-                    if id >= explorer::FIRST
-                        && let Err(why) = e.run(window, id)
-                    {
-                        self.set_status(&why.to_string());
+                    if id >= explorer::FIRST {
+                        if e.is_rename(id) {
+                            self.rename();
+                        } else if let Err(why) = e.run(window, id) {
+                            self.set_status(&why.to_string());
+                        }
                     }
                 }
                 Err(_) => {
@@ -1359,6 +1537,8 @@ impl App {
                     MODIFIED => self.sort_by(Sort::Modified),
                     _ => {}
                 },
+                LVN_BEGINDRAG | LVN_BEGINRDRAG if from_list => self.drag(),
+                LVN_ENDLABELEDITW if from_list => self.name_typed((*(header as *const NMLVDISPINFOW)).item.pszText),
                 // Ctrl+Enter and Alt+Enter are handled as menu shortcuts.
                 NM_DBLCLK | NM_RETURN if from_list => self.command(ID_OPEN),
                 LVN_KEYDOWN if from_list => {
@@ -1367,6 +1547,7 @@ impl App {
                     // The structure is packed, so its field must be copied out.
                     let key = (*(header as *const NMLVKEYDOWN)).wVKey;
                     match key {
+                        VK_TAB => self.command(ID_FOCUS),
                         VK_DELETE if !shift && !control => self.command(ID_DELETE),
                         k if k == b'C' as u16 && control && !shift => self.command(ID_COPY_FILES),
                         k if k == b'A' as u16 && control => self.command(ID_SELECT_ALL),
@@ -1398,6 +1579,10 @@ impl App {
                     }
                     true
                 }
+                VK_TAB => {
+                    SetFocus(self.list.get());
+                    true
+                }
                 VK_RETURN => {
                     if self.selected().is_none() && self.count.get() > 0 {
                         SetFocus(self.list.get());
@@ -1417,6 +1602,15 @@ impl App {
                 }
                 _ => false,
             }
+        }
+    }
+
+    /// Whether a place on the screen is on the column headers.
+    unsafe fn is_on_header(&self, x: i32, y: i32) -> bool {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(SendMessageW(self.list.get(), LVM_GETHEADER, 0, 0) as HWND, &mut r);
+            PtInRect(&r, POINT { x, y }) != 0
         }
     }
 
@@ -1497,6 +1691,7 @@ unsafe fn copy(owner: HWND, mut text: Vec<u16>) {
 
 /// `path` must be NUL-terminated. A null verb means the default action.
 unsafe fn shell(owner: HWND, path: &[u16], verb: *const u16) {
+    let folder = folder_of(path);
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -1504,6 +1699,7 @@ unsafe fn shell(owner: HWND, path: &[u16], verb: *const u16) {
         info.hwnd = owner;
         info.lpVerb = verb;
         info.lpFile = path.as_ptr();
+        info.lpDirectory = folder.as_ptr();
         info.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut info);
     }
@@ -1519,6 +1715,40 @@ unsafe fn show_in_folder(path: &[u16]) {
     }
 }
 
+/// What Ctrl+Backspace should do.
+unsafe fn delete_word(edit: HWND) {
+    unsafe {
+        let (mut start, mut end) = (0u32, 0u32);
+        SendMessageW(edit, EM_GETSEL, &raw mut start as usize, &raw mut end as LPARAM);
+        if start == end {
+            let text: Vec<u16> = window_text(edit).encode_utf16().collect();
+            let start = word_start(&text, text.len().min(end as usize));
+            SendMessageW(edit, EM_SETSEL, start, end as LPARAM);
+        }
+        SendMessageW(edit, EM_REPLACESEL, 1, wide("").as_ptr() as LPARAM);
+    }
+}
+
+/// For text boxes in general.
+unsafe extern "system" fn word_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        // Ctrl+Backspace, which would insert just that.
+        if message == WM_CHAR && wparam == 0x7F {
+            delete_word(window);
+            return 0;
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+/// For the search box.
 unsafe extern "system" fn edit_proc(
     window: HWND,
     message: u32,
@@ -1531,7 +1761,12 @@ unsafe extern "system" fn edit_proc(
         match message {
             WM_KEYDOWN if with_app(|a| a.edit_key(wparam as u16)) == Some(true) => return 0,
             // These would only beep.
-            WM_CHAR if wparam == VK_RETURN as usize || wparam == VK_ESCAPE as usize => return 0,
+            WM_CHAR if [VK_RETURN, VK_ESCAPE, VK_TAB].contains(&(wparam as u16)) => return 0,
+            // There is nothing to scroll in here.
+            WM_MOUSEWHEEL => {
+                let list = with_app(|a| a.list.get()).unwrap_or(null_mut());
+                return SendMessageW(list, message, wparam, lparam);
+            }
             _ => {}
         }
         DefSubclassProc(window, message, wparam, lparam)
@@ -1544,6 +1779,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_EVENT => {
                 let event = Box::from_raw(lparam as *mut Event);
                 with_app(|a| a.handle(*event));
+                return 0;
+            }
+            WM_RENAME => {
+                with_app(|a| a.finish_renaming());
                 return 0;
             }
             WM_FITTED => {
@@ -1599,15 +1838,26 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 let list = with_app(|a| a.list.get()).unwrap_or(null_mut());
                 if wparam as HWND == list {
                     let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
-                    with_app(|a| a.context_menu(x, y));
+                    with_app(|a| {
+                        if !a.is_on_header(x, y) {
+                            a.context_menu(x, y);
+                        }
+                    });
                     return 0;
                 }
             }
-            WM_ACTIVATE if wparam & 0xFFFF != WA_INACTIVE as usize => {
-                with_app(|a| a.next_check.set(Instant::now()));
+            WM_ACTIVATE => {
+                with_app(|a| {
+                    if wparam & 0xFFFF == WA_INACTIVE as usize {
+                        let focus = GetFocus();
+                        a.left_list.set(focus == a.list.get() || IsChild(a.list.get(), focus) != 0);
+                    } else {
+                        a.next_check.set(Instant::now());
+                    }
+                });
             }
             WM_SETFOCUS => {
-                with_app(|a| SetFocus(a.edit.get()));
+                with_app(|a| SetFocus(if a.left_list.get() { a.list.get() } else { a.edit.get() }));
                 return 0;
             }
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
