@@ -189,7 +189,7 @@ fn checked(ok: i32) -> io::Result<()> {
 
 fn explain(e: io::Error) -> io::Error {
     if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-        return io::Error::new(e.kind(), "this needs an administrator terminal");
+        return io::Error::new(e.kind(), "this needs administrator rights");
     }
     e
 }
@@ -256,13 +256,39 @@ pub fn program_dir() -> io::Result<PathBuf> {
     Ok(admin::known_folder(&FOLDERID_ProgramFiles)?.join(NAME))
 }
 
-/// Needs no special rights.
-pub fn is_installed() -> io::Result<bool> {
-    let manager = opened(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
-    find(&manager, SERVICE_QUERY_STATUS).map(|s| s.is_some())
+/// A program to install.
+pub enum Program {
+    File(PathBuf),
+    Bytes(&'static [u8]),
 }
 
-pub fn install() -> io::Result<()> {
+impl Program {
+    fn write(&self, target: &Path) -> io::Result<()> {
+        match self {
+            // Installed already, and this is the installed one.
+            Program::File(source) if source == target => Ok(()),
+            Program::File(source) => fs::copy(source, target).map(|_| ()),
+            Program::Bytes(bytes) => fs::write(target, bytes),
+        }
+    }
+
+    /// The old program can stay locked for a moment after it was stopped.
+    fn write_when_free(&self, target: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.write(target) {
+                Ok(()) => return Ok(()),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => return Err(explain(e)),
+            }
+        }
+    }
+}
+
+/// Installs or updates, and starts the service. Returns what did not work although the service
+/// does.
+pub fn install(console: &Program, window: Option<&Program>) -> io::Result<Vec<String>> {
+    let mut problems = Vec::new();
     let manager = manager()?;
     let service = existing(&manager)?;
     if let Some(s) = &service {
@@ -270,27 +296,20 @@ pub fn install() -> io::Result<()> {
     }
     let dir = program_dir()?;
     let target = dir.join("issai.exe");
-    let source = std::env::current_exe()?;
-    if source != target {
-        fs::create_dir_all(&dir).map_err(explain)?;
-        copy_program(&source, &target)?;
-    }
+    fs::create_dir_all(&dir).map_err(explain)?;
+    console.write_when_free(&target)?;
 
-    let window = source.with_file_name("issai-gui.exe");
     let installed = dir.join("issai-gui.exe");
-    if window.exists() && source != target {
-        if close_window() {
-            println!("closed the issai window to update it; start it again when you like");
-        }
-        if let Err(e) = copy_program(&window, &installed) {
-            println!("the window was not updated; close it and install again: {e}");
+    if let Some(window) = window {
+        close_window();
+        if let Err(e) = window.write_when_free(&installed) {
+            problems.push(format!("The window was not updated. Close it and install again: {e}"));
         }
     }
     if installed.exists() {
         let made = shortcut::start_menu_path().and_then(|l| shortcut::create(&l, &installed, DISPLAY));
-        match made {
-            Ok(()) => println!("added issai to the Start menu"),
-            Err(e) => println!("could not add issai to the Start menu: {e}"),
+        if let Err(e) = made {
+            problems.push(format!("It could not be added to the Start menu: {e}"));
         }
     }
 
@@ -334,11 +353,10 @@ pub fn install() -> io::Result<()> {
     };
     configure(&service)?;
     if let Err(e) = list_in_settings(&dir) {
-        println!("could not add issai to the list of installed apps: {e}");
+        problems.push(format!("It could not be added to the list of installed apps: {e}"));
     }
     start(&service)?;
-    println!("installed and running from {}", dir.display());
-    wait_until_indexed()
+    Ok(problems)
 }
 
 const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\issai";
@@ -369,11 +387,10 @@ fn list_in_settings(dir: &Path) -> io::Result<()> {
     set("NoRepair", REG_DWORD, &1u32.to_le_bytes())
 }
 
-/// Asks a running window to exit. Returns whether there was one.
-fn close_window() -> bool {
+/// Asks a running window to exit.
+fn close_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     let find = || unsafe { FindWindowW(wide(gui::TITLE).as_ptr(), null()) };
-    let found = !find().is_null();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !find().is_null() && Instant::now() < deadline {
         unsafe {
@@ -382,19 +399,6 @@ fn close_window() -> bool {
             PostMessageW(find(), WM_CLOSE, 0, 0);
         }
         std::thread::sleep(Duration::from_millis(200));
-    }
-    found
-}
-
-/// The old program can stay locked for a moment after the service has stopped.
-fn copy_program(source: &Path, target: &Path) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match fs::copy(source, target) {
-            Ok(_) => return Ok(()),
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
-            Err(e) => return Err(explain(e)),
-        }
     }
 }
 
@@ -424,7 +428,7 @@ fn configure(service: &ScHandle) -> io::Result<()> {
     set(SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (&raw const info).cast())
 }
 
-fn wait_until_indexed() -> io::Result<()> {
+pub fn wait_until_indexed() -> io::Result<()> {
     let mut client = Client::connect(PIPE)?;
     let start = Instant::now();
     loop {
@@ -503,9 +507,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn can_tell_whether_it_is_installed() {
-        assert!(is_installed().is_ok());
+    fn finds_the_service_without_special_rights() {
         let manager = opened(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) }).unwrap();
         assert!(find(&manager, SERVICE_QUERY_STATUS).is_ok());
+    }
+
+    #[test]
+    fn writes_programs_over_older_ones() {
+        let dir = std::env::temp_dir().join(format!("issai-programs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (source, target) = (dir.join("new.exe"), dir.join("old.exe"));
+        fs::write(&source, b"from a file").unwrap();
+        fs::write(&target, b"something old that is longer").unwrap();
+        Program::File(source).write_when_free(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"from a file");
+        Program::File(target.clone()).write_when_free(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"from a file");
+        Program::Bytes(b"held").write_when_free(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"held");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

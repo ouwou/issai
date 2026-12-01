@@ -9,7 +9,6 @@ mod explorer;
 mod highlight;
 mod modal;
 mod options;
-mod setup;
 mod text;
 pub mod tray;
 mod worker;
@@ -103,7 +102,7 @@ const MANY: usize = 10;
 const ID_EDIT: u16 = 200;
 const ID_LIST: u16 = 201;
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
@@ -173,9 +172,6 @@ pub fn run() {
     dev |= offscreen;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if !dev && !background && setup::offer() {
-            return;
-        }
         if !dev && already_running(!background) {
             return;
         }

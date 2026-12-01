@@ -41,11 +41,18 @@ pub fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     }
 }
 
+pub fn windows_dir() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    match buf.get(..len) {
+        Some(path) if len > 0 => OsString::from_wide(path).into(),
+        _ => r"C:\Windows".into(),
+    }
+}
+
 /// The drive Windows runs from.
 pub fn system_letter() -> char {
-    let mut buf = [0u16; 260];
-    unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    let first = u8::try_from(buf[0]).unwrap_or_default().to_ascii_uppercase();
+    let first = windows_dir().as_os_str().as_encoded_bytes()[0].to_ascii_uppercase();
     if first.is_ascii_uppercase() { first as char } else { 'C' }
 }
 
@@ -99,6 +106,7 @@ mod tests {
             assert!(known_folder(id).unwrap().is_dir());
         }
         assert!(known_folder(&GUID::from_u128(1)).is_err());
+        assert!(windows_dir().join("explorer.exe").is_file());
         assert!(Path::new(&format!(r"{}:\", system_letter())).is_dir());
     }
 }

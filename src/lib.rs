@@ -1,6 +1,6 @@
 //! Instant file name search for NTFS drives.
 
-// This library only exists to be shared by the two programs.
+// This library only exists to be shared by the programs.
 #![allow(clippy::missing_safety_doc, clippy::len_without_is_empty, clippy::type_complexity)]
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -30,6 +30,7 @@ pub mod scan;
 pub mod search;
 pub mod selftest;
 pub mod service;
+pub mod setup;
 pub mod shortcut;
 pub mod state;
 pub mod store;

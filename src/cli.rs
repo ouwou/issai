@@ -18,6 +18,7 @@ use crate::policy::{Mode, Settings};
 use crate::query::{HELP, Query};
 use crate::results::{Results, Sort};
 use crate::search::{View, search};
+use crate::service::Program;
 use crate::state::Shared;
 use crate::state::State;
 use crate::volume::{self, Kind};
@@ -74,12 +75,16 @@ const BENCH_QUERIES: [&str; 19] = [
 
 pub fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(command) = args.first() else { return without_command() };
+    let Some(command) = args.first() else {
+        let code = usage_error("");
+        keep_open();
+        return code;
+    };
     match command.as_str() {
         "volumes" => return volumes(),
         "selftest" => return selftest::run(),
         "service" => return service::run(),
-        "install" => return as_admin(&args, service::install),
+        "install" => return as_admin(&args, install),
         "uninstall" => return as_admin(&args, service::uninstall),
         "version" | "--version" | "-V" => {
             println!("{VERSION}");
@@ -121,23 +126,19 @@ pub fn run() -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// Started by double-clicking, most likely to install it.
-fn without_command() -> ExitCode {
-    if !owns_console() {
-        return usage_error("");
+fn install() -> io::Result<()> {
+    let program = std::env::current_exe()?;
+    let window = program.with_file_name("issai-gui.exe");
+    let window = window.exists().then_some(Program::File(window));
+    for problem in service::install(&Program::File(program), window.as_ref())? {
+        println!("{problem}");
     }
-    println!("{VERSION}\n\nThis is the part of issai that runs in the background.");
-    print!("Install or update issai on this computer? (y/n) ");
-    let _ = io::stdout().flush();
-    if !read_line().trim().eq_ignore_ascii_case("y") {
-        return ExitCode::SUCCESS;
-    }
-    as_admin(&["install".into()], service::install)
+    println!("installed and running from {}", service::program_dir()?.display());
+    service::wait_until_indexed()
 }
 
 /// Runs a command that needs administrator rights, asking for them if necessary.
 fn as_admin(args: &[String], command: fn() -> io::Result<()>) -> ExitCode {
-    const FROM_WINDOW: &str = "--from-window";
     if !admin::is_elevated() {
         let result = std::env::current_exe().and_then(|exe| admin::run_elevated(&exe, &args.join(" ")));
         return match result {
@@ -146,27 +147,19 @@ fn as_admin(args: &[String], command: fn() -> io::Result<()>) -> ExitCode {
             Err(e) => done(Err(e)),
         };
     }
-    let result = command();
-    let quiet = result.is_ok() && args.iter().any(|a| a == FROM_WINDOW);
-    let code = done(result);
-    if owns_console() && !quiet {
-        print!("\npress Enter to close ");
-        let _ = io::stdout().flush();
-        read_line();
-    }
+    let code = done(command());
+    keep_open();
     code
 }
 
-/// Whether the console window disappears when this program ends.
-fn owns_console() -> bool {
+/// Waits, if the console window would otherwise disappear along with this program.
+fn keep_open() {
     let mut processes = [0; 2];
-    unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 }
-}
-
-fn read_line() -> String {
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
-    line
+    if unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) } == 1 {
+        print!("\npress Enter to close ");
+        let _ = io::stdout().flush();
+        let _ = io::stdin().read_line(&mut String::new());
+    }
 }
 
 fn done(result: io::Result<()>) -> ExitCode {

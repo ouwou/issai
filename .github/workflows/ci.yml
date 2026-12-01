@@ -11,13 +11,17 @@ permissions:
 jobs:
   check:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      # A fixed version of Rust, because new ones add warnings.
       - uses: actions/checkout@v5
+      # A fixed version of Rust, because new ones add warnings.
       - run: rustup toolchain install 1.97.1 --profile minimal -c clippy -c rustfmt && rustup default 1.97.1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
-      # The runner is elevated, so the end-to-end check can run as well.
+      - run: cargo build --release --locked --features setup --bin issai-setup
+      - run: cargo clippy --release --locked --features setup --bin issai-setup -- -D warnings
+      # The runner is elevated, so the end-to-end checks can run as well.
       - run: target\release\issai.exe selftest
+      - run: .github\workflows\install.ps1

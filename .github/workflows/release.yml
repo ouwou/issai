@@ -16,30 +16,27 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    env:
+      # Leaves the build machine's folders out of the programs. Replaces the flags in
+      # .cargo/config.toml, so crt-static is repeated.
+      RUSTFLAGS: >-
+        -C target-feature=+crt-static
+        --remap-path-prefix=${{ github.workspace }}=issai
+        --remap-path-prefix=C:\Users\runneradmin\.cargo=cargo
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
       - run: cargo test --release --locked
-      # Leaves the build machine's folders out of the programs. Replaces the flags in
-      # .cargo/config.toml, so crt-static is repeated.
       - run: cargo build --release --locked
-        env:
-          RUSTFLAGS: >-
-            -C target-feature=+crt-static
-            --remap-path-prefix=${{ github.workspace }}=issai
-            --remap-path-prefix=C:\Users\runneradmin\.cargo=cargo
-      - name: Package
+      - run: cargo build --release --locked --features setup --bin issai-setup
+      - run: .github\workflows\install.ps1
+      - name: Check the version
         run: |
           $version = (target\release\issai.exe version).Split(' ')[1]
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match version $version" }
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target\release\issai.exe, target\release\issai-gui.exe, LICENSE, README.md dist
-          $zip = "issai-$version-x64.zip"
-          Compress-Archive dist\* $zip
-          "$((Get-FileHash $zip).Hash.ToLower())  $zip" | Out-File SHA256SUMS.txt -Encoding ascii
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: issai-*.zip
-      - run: gh release create $env:GITHUB_REF_NAME (Get-Item issai-*.zip) SHA256SUMS.txt --draft --generate-notes
+          subject-path: target/release/issai-setup.exe
+      - run: gh release create $env:GITHUB_REF_NAME target\release\issai-setup.exe --draft --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

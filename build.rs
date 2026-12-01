@@ -7,8 +7,13 @@ fn main() {
     // Themed controls need version 6 of the common controls, which a program must ask for.
     let common_controls = "type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
         processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'";
-    println!("cargo:rustc-link-arg-bin=issai-gui=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bin=issai-gui=/MANIFESTDEPENDENCY:{common_controls}");
+    for program in ["issai-gui", "issai-setup"] {
+        println!("cargo:rustc-link-arg-bin={program}=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin={program}=/MANIFESTDEPENDENCY:{common_controls}");
+    }
+    if std::env::var_os("CARGO_FEATURE_SETUP").is_some() {
+        find_programs();
+    }
 
     let file = Path::new(&std::env::var("OUT_DIR").unwrap()).join("issai.res");
     std::fs::write(&file, resources(&std::fs::read(ICON_FILE).unwrap())).unwrap();
@@ -19,6 +24,19 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/PDBALTPATH:%_PDB%");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ICON_FILE}");
+}
+
+/// Tells issai-setup where the other programs were built.
+fn find_programs() {
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    // From target/release/build/issai-.../out.
+    let built = Path::new(&out_dir).ancestors().nth(3).unwrap();
+    for (name, variable) in [("issai.exe", "ISSAI_EXE"), ("issai-gui.exe", "ISSAI_GUI_EXE")] {
+        let program = built.join(name);
+        assert!(program.exists(), "{} must be built before issai-setup", program.display());
+        println!("cargo:rustc-env={variable}={}", program.display());
+        println!("cargo:rerun-if-changed={}", program.display());
+    }
 }
 
 /// A compiled resource file holding the program icon as group 1, and the version.

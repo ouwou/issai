@@ -8,7 +8,7 @@ issai lists every file on your NTFS drives as you type. It reads the file table 
 directly instead of walking folders, then follows Windows' change journal to stay up to date.
 
 - **Fast.** Most searches of 15.5 million files take under 10 ms.
-- **Small.** One dependency, two programs, about 1.6 MB together. Saved indexes are mapped from
+- **Small.** One dependency, and 2 MB to download. Saved indexes are mapped from
   disk, so they only take up memory while you search.
 - **Familiar.** The window and the search syntax follow those of
   [Everything](https://www.voidtools.com/), which inspired it.
@@ -19,15 +19,16 @@ directly instead of walking folders, then follows Windows' change journal to sta
 
 You need 64-bit Windows 10 (1607 or later) or Windows 11, and an administrator account.
 
-1. Download the zip from [Releases](https://github.com/ouwou/issai/releases) and extract it.
-2. Run `issai-gui.exe` and agree to install. Windows asks for permission.
+Download
+**[issai-setup.exe](https://github.com/ouwou/issai/releases/latest/download/issai-setup.exe)** and run
+it. Windows asks for permission, and issai opens when it is installed.
 
-The programs are not signed, so SmartScreen may warn about an unknown publisher. Releases are
-built by GitHub Actions; `gh attestation verify issai-*.zip --repo ouwou/issai` checks that yours
-was.
+It is not signed, so SmartScreen may warn about an unknown publisher. Releases are built by GitHub
+Actions; `gh attestation verify issai-setup.exe --repo ouwou/issai` checks that yours was.
 
-**Update:** extract the new version, run `issai.exe`, and answer `y`.
-**Uninstall:** Settings > Apps, or `issai uninstall`. This also deletes the saved indexes.
+- **Update:** run the new `issai-setup.exe`.
+- **Uninstall:** Settings > Apps. This also deletes the saved indexes.
+- **From a script:** `issai-setup.exe /quiet` shows nothing and does not open issai.
 
 ## Use
 
@@ -52,8 +53,8 @@ changed in Tools > Options. Closing the window keeps it in the notification area
 | `case:Abc` | match case |
 | `exact:` `startwith:` `endwith:` `noext:` | whole or part of the name |
 
-<kbd>F1</kbd> shows this in the window. On the command line, use `issai find TEXT`,
-`issai status`, and `issai help` for everything else.
+<kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
+`C:\Program Files\issai`: `issai find TEXT`, `issai status`, and `issai help` for everything else.
 
 ## Which drives are indexed, and where the index is kept
 
@@ -108,6 +109,9 @@ cargo build --release
 cargo test
 target\release\issai.exe install
 ```
+
+`cargo build --release --features setup --bin issai-setup` then puts both programs into
+`issai-setup.exe`.
 
 `issai selftest` checks live updates, crashes and restarts against the real file system, in a
 folder of its own. It needs an administrator terminal. To work on the window without the service:

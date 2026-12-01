@@ -1,6 +1,6 @@
 [package]
 name = "issai"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Instant file name search for Windows"
@@ -9,6 +9,14 @@ repository = "https://github.com/ouwou/issai"
 readme = "README.md"
 publish = false
 default-run = "issai"
+
+[features]
+# Builds issai-setup, which holds the other two programs. Build those first.
+setup = []
+
+[[bin]]
+name = "issai-setup"
+required-features = ["setup"]
 
 [dependencies]
 windows-sys = { version = "0.61", features = [
