@@ -14,6 +14,8 @@ directly instead of walking folders, then follows Windows' change journal to sta
   [Everything](https://www.voidtools.com/), which inspired it.
 - **Private.** No network access and no telemetry. A drive's file names are never written to
   another drive.
+- **Browses folders too.** A File Browser that works like Explorer's, with folder sizes from the
+  index, in light or dark.
 - **Shows what takes up space.** Disk Usage opens instantly from the same index: folders, file
   types and a map of every drive, without scanning anything.
 - **Useful to Claude.** Claude Code and Claude Desktop can search with it too, and ask what takes

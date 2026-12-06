@@ -2,6 +2,9 @@
 
 ## 0.3.0
 
+- A File Browser (View > File Browser, Ctrl+E, or "Show in File Browser" on a result): folders
+  as in Explorer, with a folder tree, address bar, toolbar, search box, sizes of folders from the
+  index, and the usual copy, paste, rename, delete and right-click menus.
 - The file browser's Quick access shows the folders pinned there, as Explorer does, and changes
   as soon as a folder is pinned or unpinned, in issai or in Explorer.
 - Dark mode: issai follows Windows' light or dark setting for apps, and switches when it does.
