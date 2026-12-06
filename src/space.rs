@@ -411,6 +411,23 @@ pub fn list(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize)
     Ok(Listing { path, sum: totals.of(record), items, more: more as u32, rest })
 }
 
+/// Totals of some folders directly in `folder`, by name, as for a list of what is in it that
+/// someone already has. `None` for names that are not folders, or that the index does not know
+/// yet. Looking each name up keeps this quick in folders of any size.
+pub fn sizes(volumes: &[Arc<Shared>], folder: &str, names: &[Vec<u8>]) -> Result<Vec<Option<Sum>>, String> {
+    let (volume, inner) = locate(volumes, folder)?;
+    let state = volume.state.read().unwrap();
+    let record = find(&state, &inner).ok_or_else(|| format!("{folder} does not exist"))?;
+    let totals = totals(volume, &state);
+    Ok(names
+        .iter()
+        .map(|name| {
+            let entry = child(&state, record, name)?;
+            state.meta(entry).is_dir.then(|| totals.of(state.record_of(entry)))
+        })
+        .collect())
+}
+
 pub struct Drive {
     pub prefix: String,
     /// Of the whole volume, as Windows reports it.
@@ -755,6 +772,23 @@ mod tests {
         assert!(list(&v, "D:\\", Measure::Allocated, 9).unwrap_err().contains("not on an indexed drive"));
         let file = list(&v, "C:\\big.iso", Measure::Size, 9).unwrap();
         assert_eq!((file.sum.size, file.items.len()), (8 * MB, 0));
+    }
+
+    #[test]
+    fn looks_up_sizes_of_named_folders() {
+        let v = [sample()];
+        let ask = |folder: &str, names: &[&str]| {
+            let names: Vec<Vec<u8>> = names.iter().map(|n| n.as_bytes().to_vec()).collect();
+            sizes(&v, folder, &names)
+        };
+        let found = ask("C:\\", &["music", "Docs", "big.iso", "missing", ""]).unwrap();
+        assert_eq!(found[0], Some(Sum { size: 6100, allocated: 16384, files: 3, folders: 1 }));
+        // The hard link in it counts in Music, where its first name is.
+        assert_eq!(found[1].map(|s| (s.files, s.size)), Some((1, 3 * MB)));
+        assert_eq!(&found[2..], [None, None, None]);
+        assert_eq!(ask("C:\\Music", &["live"]).unwrap()[0].map(|s| s.size), Some(5000));
+        assert!(ask("C:\\nope", &["x"]).unwrap_err().contains("does not exist"));
+        assert_eq!(ask("C:\\", &[]).unwrap(), []);
     }
 
     #[test]

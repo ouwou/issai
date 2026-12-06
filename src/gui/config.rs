@@ -26,6 +26,11 @@ pub struct Config {
     pub claude: bool,
     /// Whether that includes drives that may be encrypted or removed.
     pub claude_everywhere: bool,
+    /// Win+S opens this window instead of Windows search.
+    pub win_s: bool,
+    /// Win+E opens a folder window instead of File Explorer.
+    pub win_e: bool,
+    pub theme: super::theme::Choice,
 }
 
 const CONTROL_ALT: u16 = 6 << 8;
@@ -44,6 +49,10 @@ impl Default for Config {
             told: false,
             claude: true,
             claude_everywhere: true,
+            // Keys Windows has its own use for are taken only when asked.
+            win_s: false,
+            win_e: false,
+            theme: super::theme::Choice::System,
         }
     }
 }
@@ -96,6 +105,9 @@ impl Config {
                 "told" => c.told = yes,
                 "claude" => c.claude = yes,
                 "claude_everywhere" => c.claude_everywhere = yes,
+                "win_s" => c.win_s = yes,
+                "win_e" => c.win_e = yes,
+                "theme" => c.theme = super::theme::Choice::from_code(value).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -111,6 +123,7 @@ impl Config {
             Sort::Path => "path",
         };
         let mut out = self.place.map(|p| format!("place={}\n", list(p))).unwrap_or_default();
+        out += &format!("theme={}\n", self.theme.code());
         out +=
             &format!("widths={}\norder={}\nsort={sort}\nhotkey={}\n", list(self.widths), list(self.order), self.hotkey);
         for (key, value) in [
@@ -120,6 +133,8 @@ impl Config {
             ("told", self.told),
             ("claude", self.claude),
             ("claude_everywhere", self.claude_everywhere),
+            ("win_s", self.win_s),
+            ("win_e", self.win_e),
         ] {
             out += &format!("{key}={}\n", value as u8);
         }
@@ -145,6 +160,9 @@ mod tests {
             told: true,
             claude: false,
             claude_everywhere: false,
+            win_s: true,
+            win_e: true,
+            theme: crate::gui::theme::Choice::Dark,
         };
         assert_eq!(Config::parse(&c.format()), c);
         assert_eq!(Config::parse(&Config::default().format()), Config::default());

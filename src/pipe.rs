@@ -26,7 +26,7 @@ use crate::state::Shared;
 
 pub const PIPE: &str = r"\\.\pipe\issai";
 
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 const OP_SEARCH: u8 = 1;
 const OP_ROWS: u8 = 2;
 const OP_STATUS: u8 = 3;
@@ -37,6 +37,7 @@ const OP_MAP: u8 = 7;
 const OP_TYPES: u8 = 8;
 const OP_MATCHES: u8 = 9;
 const OP_STAMP: u8 = 10;
+const OP_SIZES: u8 = 11;
 /// Most items of a listing, nodes of a map, and so on, which keeps replies within bounds.
 pub const MAX_ITEMS: u32 = 100_000;
 
@@ -463,6 +464,17 @@ impl Session {
                     put_item(&mut out, item);
                 }
             }
+            OP_SIZES => {
+                let folder = r.text()?;
+                let count = r.u32()?.min(MAX_ITEMS) as usize;
+                let names = (0..count).map(|_| r.bytes().map(<[u8]>::to_vec)).collect::<io::Result<Vec<_>>>()?;
+                let sizes = space::sizes(&catalog.volumes(), &folder, &names).map_err(io::Error::other)?;
+                put_count(&mut out, sizes.len());
+                for size in &sizes {
+                    out.push(size.is_some() as u8);
+                    put_sum(&mut out, &size.unwrap_or_default());
+                }
+            }
             _ => return Err(malformed()),
         }
         Ok(out)
@@ -631,6 +643,39 @@ impl Client {
         Ok((drives, r.text()?))
     }
 
+    /// Totals of the folders with these names directly in `folder`; `None` for names that are not
+    /// folders or not known yet. Asks in parts, so any number of names fits.
+    pub fn sizes(&mut self, folder: &str, names: &[Vec<u8>]) -> io::Result<Vec<Option<Sum>>> {
+        let mut all = Vec::with_capacity(names.len());
+        let mut rest = names;
+        while !rest.is_empty() {
+            let mut body = Vec::new();
+            put_bytes(&mut body, folder.as_bytes());
+            let mut fits = 0;
+            let mut size = body.len() + 4;
+            while fits < rest.len() && size + 4 + rest[fits].len() <= MAX_REQUEST - 64 {
+                size += 4 + rest[fits].len();
+                fits += 1;
+            }
+            // A single name longer than a request would be no name at all.
+            let fits = fits.max(1);
+            put_count(&mut body, fits);
+            rest[..fits].iter().for_each(|n| put_bytes(&mut body, n));
+            let reply = self.request(OP_SIZES, &body)?;
+            let mut r = Reader(&reply);
+            for _ in 0..r.u32()? {
+                let known = r.u8()? != 0;
+                let sum = r.sum()?;
+                all.push(known.then_some(sum));
+            }
+            rest = &rest[fits..];
+        }
+        if all.len() != names.len() {
+            return Err(malformed());
+        }
+        Ok(all)
+    }
+
     /// What is directly in a folder, biggest first.
     pub fn list(&mut self, path: &str, measure: Measure, limit: u32) -> io::Result<Listing> {
         let mut body = vec![measure as u8];
@@ -737,6 +782,23 @@ mod tests {
         assert_ne!(c.stamp().unwrap(), second);
         volumes.lock().unwrap().push(gone);
         assert_eq!(c.stamp().unwrap(), second);
+    }
+
+    #[test]
+    fn looks_up_folder_sizes_in_parts() {
+        let (name, _server, _volumes) = start("sizes");
+        let mut c = Client::connect(&name).unwrap();
+        // Many more names than fit in one request, so that it takes several.
+        let mut names: Vec<Vec<u8>> = (0..3000).map(|i| format!("missing folder {i:05}").into_bytes()).collect();
+        names[1234] = b"DIR".to_vec();
+        let sizes = c.sizes("K:\\", &names).unwrap();
+        assert_eq!(sizes.len(), 3000);
+        let dir = sizes[1234].unwrap();
+        assert_eq!((dir.files, dir.size), (500, (100..600).sum::<u64>()));
+        assert_eq!(sizes.iter().filter(|s| s.is_some()).count(), 1);
+        assert_eq!(c.sizes("K:\\dir", &[b"\xD0\x9F".to_vec()]).unwrap(), [None]);
+        assert!(c.sizes("Q:\\", &[b"x".to_vec()]).is_err());
+        assert_eq!(c.sizes("K:\\", &[]).unwrap(), []);
     }
 
     #[test]

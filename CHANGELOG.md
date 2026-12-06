@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+- The file browser's Quick access shows the folders pinned there, as Explorer does, and changes
+  as soon as a folder is pinned or unpinned, in issai or in Explorer.
+- Dark mode: issai follows Windows' light or dark setting for apps, and switches when it does.
+  Options has a Theme choice: Same as Windows, Light or Dark. High contrast always wins.
+- Right-click a column header in the file browser to choose columns, as in Explorer: Date
+  created, Date accessed, Attributes, and values read from inside files: Length, Dimensions, Date
+  taken, Title, Artists, Album, Bit rate, Camera model, File version and more. They are read on
+  several threads, the rows on screen first, and kept while issai runs, so sorting by them does
+  not stall the window. Files only in the cloud are not downloaded to read them.
+- Optionally, Win+S opens the search and Win+E the file browser (Options).
+- Ctrl+L, F4 or a click on the address bar shows the full path, all selected, as in Explorer.
+  It understands %VARIABLES%, shell: folders, relative paths and program names.
+- `issai find` has options: `--limit N`, `--all`, `--sort name|size|modified|path`, `--desc`
+  and `--json`, and `issai find --help`. Each line now has the date modified, folders end in \,
+  and it says when more results are left out. Fixed "1 results".
+- `issai space` has options too: `--limit N`, `--all`, `--types N` (`--no-types` to skip, which is
+  much faster), `--data`, `--json` and `--help`. Every other command answers `--help` instead of taking it as input.
+- Updating restarts issai's tray icon and hotkeys if they were running, as you rather than with
+  administrator rights.
+- Fixed a crash when a second file browser window opened.
+- Updating issai no longer fails when a program it replaces is in use.
+
 ## 0.2.0
 
 - Disk Usage (View > Disk Usage, Ctrl+U) shows what takes up space: folders biggest first, space

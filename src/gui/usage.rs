@@ -345,6 +345,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             dragging: Cell::new(0),
         };
         USAGE.with(|u| u.set(usage).ok().expect("set once"));
+        super::theme::apply(window);
         with_usage(|u| u.apply_dpi());
         true
     }
@@ -1368,7 +1369,8 @@ impl Usage {
             let edge = self.scaled(3);
             let old_font = SelectObject(dc, self.font.get());
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let p = super::theme::palette();
+            SetTextColor(dc, p.text);
             if column == NAME {
                 let saved = SaveDC(dc);
                 IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
@@ -1400,7 +1402,7 @@ impl Usage {
                     name.extend("  \u{2026}".encode_utf16().chain([0]));
                 }
                 if row.kind == Kind::More {
-                    SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+                    SetTextColor(dc, p.gray);
                 }
                 DrawTextW(
                     dc,
@@ -1414,9 +1416,7 @@ impl Usage {
                 let bar =
                     RECT { left: r.left + edge, top: r.top + edge, right: r.right - edge, bottom: r.bottom - edge };
                 if bar.right > bar.left {
-                    let frame = CreateSolidBrush(rgb(200, 205, 215));
-                    FrameRect(dc, &bar, frame);
-                    DeleteObject(frame);
+                    FrameRect(dc, &bar, super::theme::brush(p.bar_frame));
                     let width = ((bar.right - bar.left - 2) as f64 * row.share.clamp(0.0, 1.0)).round() as i32;
                     let fill = RECT {
                         left: bar.left + 1,
@@ -1459,7 +1459,7 @@ impl Usage {
             DeleteObject(frame);
             let old_font = SelectObject(dc, self.font.get());
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            SetTextColor(dc, super::theme::palette().text);
             let mut t = RECT { left: swatch.right + edge * 2, ..r };
             let label = wide(&self.type_cell(index, 0));
             DrawTextW(
@@ -1926,12 +1926,13 @@ impl Usage {
             let (w, h) = (r.right, r.bottom);
             let empty = self.map.borrow().nodes.is_empty();
             if empty || w <= 0 || h <= 0 {
-                FillRect(dc, &r, GetSysColorBrush(COLOR_APPWORKSPACE));
+                let p = super::theme::palette();
+                FillRect(dc, &r, super::theme::brush(p.empty));
                 let loading = self.rows.borrow().first().is_some_and(|r| r.loading) || self.map.borrow().asked_area > 0;
                 let message = if self.root.borrow().is_empty() || loading { "" } else { "Nothing to show" };
                 let old_font = SelectObject(dc, self.font.get());
                 SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, GetSysColor(COLOR_WINDOW));
+                SetTextColor(dc, p.empty_text);
                 let mut t = r;
                 DrawTextW(dc, wide(message).as_ptr(), -1, &mut t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old_font);
@@ -2081,6 +2082,12 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = super::theme::control_color(message, wparam) {
+            return r;
+        }
+        if message == WM_SETTINGCHANGE {
+            super::theme::setting_changed(lparam);
+        }
         match message {
             WM_USAGE => {
                 let event = Box::from_raw(lparam as *mut Event);

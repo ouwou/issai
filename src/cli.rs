@@ -12,8 +12,9 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 use crate::engine::Engine;
-use crate::gui::text::full_path;
+use crate::gui::text::{full_path, local_time};
 use crate::index::ROOT_RECORD;
+use crate::json::{Value, object};
 use crate::pipe::{Client, Fixed, PIPE, Server};
 use crate::policy::{Mode, Settings};
 use crate::query::{HELP, Query};
@@ -34,11 +35,12 @@ issai bench  [C: H: ...]         scan, then time a fixed set of searches
 issai search [C: H: ...]         scan, then search interactively
 issai install                    install or update issai (asks for admin rights)
 issai uninstall                  remove issai and its saved indexes (asks for admin rights)
-issai find TEXT                  search through the service
+issai find   [OPTIONS] TEXT      search through the service (see issai find --help)
 issai syntax                     how to write searches
 issai version
 issai status                     what the service has indexed
-issai space  [FOLDER]            what takes room: drives, or the biggest things in a folder
+issai space  [OPTIONS] [FOLDER]  what takes room: drives, or the biggest things in a folder
+                                   (see issai space --help)
 issai mcp                        answer searches from Claude (Claude starts this by itself)
 issai drive X: MODE              set how a drive is indexed (needs admin):
                                    auto, save, ram (never saved) or skip (not indexed)
@@ -52,7 +54,24 @@ their index on themselves ($issai, or ProgramData on the Windows drive); all oth
 selftest works in a temporary folder and cleans up. Other commands write nothing.";
 
 const SHOWN: usize = 10;
-const FIND_ROWS: u32 = 50;
+/// Shown by `find` unless asked for more.
+const FIND_ROWS: u64 = 50;
+/// Most rows the service sends in one reply.
+const PAGE: u64 = 2000;
+const FIND_USAGE: &str = "\
+issai find [OPTIONS] TEXT        search through the service
+
+  -n, --limit N      show the first N results (50 unless given)
+  -a, --all          show every result
+  -s, --sort KEY     name, size, modified or path (name unless given)
+  -d, --desc         largest, newest or last first
+      --json         one JSON object: count, and each result's path, size and date modified
+  -h, --help         this help
+      --             what follows is search text, even if it starts with -
+
+Each line is the size in bytes (- for folders), the date modified in local time, and the path;
+folders end in \\. Without TEXT, everything matches: issai find --sort size --desc lists the
+biggest files on the computer. For how to write searches, see issai syntax.";
 const BENCH_RUNS: usize = 25;
 const BENCH_QUERIES: [&str; 19] = [
     "e",
@@ -83,11 +102,16 @@ pub fn run() -> ExitCode {
         keep_open();
         return code;
     };
+    let help = args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "/?"));
+    if help && !["find", "space"].contains(&command.as_str()) {
+        println!("{VERSION}\n\n{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     match command.as_str() {
         "volumes" => return volumes(),
         "selftest" => return selftest::run(),
         "service" => return service::run(),
-        "install" => return as_admin(&args, install),
+        "install" => return install_and_restart(&args),
         "uninstall" => return uninstall(&args),
         "mcp" => {
             let pipe = match &args[1..] {
@@ -109,10 +133,10 @@ pub fn run() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "serve" => return done(serve(&args[1..])),
-        "find" => return done(find(&args[1..].join(" "))),
+        "find" => return find(&args[1..]),
         "drive" => return done(set_drive(&args[1..])),
         "status" => return done(Client::connect(PIPE).and_then(|mut c| c.status()).map(|s| print!("{s}"))),
-        "space" => return done(space(&args[1..])),
+        "space" => return space(&args[1..]),
         _ => {}
     }
     if !["scan", "bench", "search", "run"].contains(&command.as_str()) {
@@ -135,6 +159,28 @@ pub fn run() -> ExitCode {
         _ => {}
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Only installs, as asked for by an `install` without administrator rights.
+const ELEVATED: &str = "--elevated";
+
+/// Installing closes the window program; whoever asked brings it back, as the user.
+fn install_and_restart(args: &[String]) -> ExitCode {
+    let inner = args.iter().any(|a| a == ELEVATED);
+    let was_running = !inner && service::window_running();
+    let mut asked = args.to_vec();
+    if !inner {
+        asked.push(ELEVATED.into());
+    }
+    let code = as_admin(&asked, install);
+    if code == ExitCode::SUCCESS
+        && was_running
+        && !service::window_running()
+        && let Err(e) = service::start_window(true)
+    {
+        eprintln!("issai's tray icon and hotkeys did not start again: {e}");
+    }
+    code
 }
 
 fn install() -> io::Result<()> {
@@ -174,7 +220,10 @@ fn as_admin(args: &[String], command: fn() -> io::Result<()>) -> ExitCode {
         };
     }
     let code = done(command());
-    keep_open();
+    // A window of its own closes when done; kept open only so that a problem can be read.
+    if code != ExitCode::SUCCESS {
+        keep_open();
+    }
     code
 }
 
@@ -227,90 +276,461 @@ fn serve(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn find(text: &str) -> io::Result<()> {
-    let mut client = Client::connect(PIPE)?;
-    let found = client.search(text)?;
-    for row in client.rows(0, FIND_ROWS)? {
-        print_row(&row);
-    }
-    if let Some(problem) = &found.problem {
-        println!("{problem}");
-    }
-    println!("{} results in {:.1} ms", found.count, found.seconds * 1e3);
-    Ok(())
+#[derive(Debug, PartialEq)]
+struct Find {
+    text: String,
+    /// `None` for all.
+    limit: Option<u64>,
+    sort: Sort,
+    descending: bool,
+    json: bool,
+    help: bool,
 }
 
-/// Prints what takes room. `--pipe NAME` talks to a test server.
-fn space(args: &[String]) -> io::Result<()> {
-    use crate::space::{Measure, human};
-    let (pipe, rest) = match args {
-        [flag, pipe, rest @ ..] if flag == "--pipe" => (pipe.as_str(), rest),
-        _ => (PIPE, args),
+impl Find {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut f = Find {
+            text: String::new(),
+            limit: Some(FIND_ROWS),
+            sort: Sort::Name,
+            descending: false,
+            json: false,
+            help: false,
+        };
+        let mut words: Vec<&str> = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            // Both --limit 5 and --limit=5.
+            let (name, inline) = match arg.split_once('=') {
+                Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = |what: &str| -> Result<String, String> {
+                inline.clone().or_else(|| args.next().cloned()).ok_or(format!("{name} needs {what}"))
+            };
+            match name {
+                "--" => {
+                    words.extend(args.by_ref().map(String::as_str));
+                    break;
+                }
+                "-h" | "--help" | "/?" => f.help = true,
+                "-a" | "--all" => f.limit = None,
+                "-d" | "--desc" | "--descending" => f.descending = true,
+                "--asc" | "--ascending" => f.descending = false,
+                "--json" => f.json = true,
+                "-n" | "--limit" => {
+                    let v = value("a number")?;
+                    let n = v.parse::<u64>().ok().filter(|&n| n > 0);
+                    f.limit = Some(n.ok_or(format!("{name} must be a whole number above 0, not {v} (or use --all)"))?);
+                }
+                "-s" | "--sort" => {
+                    let v = value("name, size, modified or path")?;
+                    f.sort = match v.to_lowercase().as_str() {
+                        "name" => Sort::Name,
+                        "size" => Sort::Size,
+                        "modified" | "date" | "dm" => Sort::Modified,
+                        "path" => Sort::Path,
+                        _ => return Err(format!("{name} must be name, size, modified or path, not {v}")),
+                    };
+                }
+                _ if arg.starts_with('-') && arg.len() > 1 => {
+                    return Err(format!(
+                        "unknown option {arg}; to search for text that starts with -, put -- before it"
+                    ));
+                }
+                _ => words.push(arg),
+            }
+        }
+        f.text = words.join(" ");
+        Ok(f)
+    }
+}
+
+fn find(args: &[String]) -> ExitCode {
+    let f = match Find::parse(args) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}\n\n{FIND_USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    let path = rest.join(" ");
-    let mut client = Client::connect(pipe)?;
+    if f.help {
+        println!("{FIND_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let out = io::stdout().lock();
+    let mut out = io::BufWriter::new(out);
+    match search_and_print(&f, &mut out).and_then(|ok| out.flush().map(|_| ok)) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        // As when piped into something that stops reading, such as head.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            drop(out);
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether the search was understood.
+fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
+    let mut client = Client::connect(PIPE)?;
+    let found = client.search_sorted(&f.text, f.sort, f.descending, &[])?;
+    let wanted = f.limit.map_or(found.count, |l| l.min(found.count));
+    let mut rows = Vec::new();
+    while (rows.len() as u64) < wanted {
+        let count = (wanted - rows.len() as u64).min(PAGE) as u32;
+        let page = client.rows(rows.len() as u64, count)?;
+        if page.is_empty() {
+            break;
+        }
+        if !f.json {
+            for row in &page {
+                writeln!(out, "{}", row_line(row))?;
+            }
+        }
+        rows.extend(page);
+    }
+    if f.json {
+        writeln!(out, "{}", json_report(f, &found, &rows).compact())?;
+        return Ok(found.problem.is_none());
+    }
+    if let Some(problem) = &found.problem {
+        writeln!(out, "issai did not understand the search: {problem}")?;
+    }
+    if !found.indexing.is_empty() {
+        writeln!(out, "Not searched yet, because they are still being indexed: {}", found.indexing.trim())?;
+    }
+    let more = (f.limit.is_some() && (rows.len() as u64) < found.count).then_some(" More with --limit N or --all.");
+    writeln!(out, "{}{}", summary(found.count, rows.len() as u64, found.seconds), more.unwrap_or(""))?;
+    Ok(found.problem.is_none())
+}
+
+/// Such as "Showing 50 of 88,259 results in 38.2 ms".
+fn summary(count: u64, shown: u64, seconds: f64) -> String {
+    let what = if count == 1 { "result" } else { "results" };
+    let ms = seconds * 1e3;
+    if shown < count {
+        format!("Showing {} of {} {what} in {ms:.1} ms.", grouped(shown), grouped(count))
+    } else {
+        format!("{} {what} in {ms:.1} ms.", grouped(count))
+    }
+}
+
+/// With commas between thousands.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn row_path(row: &Row) -> String {
+    let mut path = String::from_utf16_lossy(&full_path(&row.folder, &row.name));
+    if row.meta.is_dir && !path.ends_with('\\') {
+        path.push('\\');
+    }
+    path
+}
+
+/// In local time, such as 2026-12-06 14:03:27; None if unknown.
+fn modified(unix: u32) -> Option<String> {
+    local_time(unix).map(|t| {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    })
+}
+
+fn row_line(row: &Row) -> String {
+    let size = if row.meta.is_dir { "-".to_string() } else { row.meta.size.to_string() };
+    let date = modified(row.meta.modified).map_or("-".to_string(), |d| d[..16].to_string());
+    format!("{size:>15}  {date:<16}  {}", row_path(row))
+}
+
+fn json_report(f: &Find, found: &crate::pipe::Found, rows: &[Row]) -> Value {
+    let sort = match f.sort {
+        Sort::Name => "name",
+        Sort::Size => "size",
+        Sort::Modified => "modified",
+        Sort::Path => "path",
+    };
+    let text = |t: &str| if t.is_empty() { Value::Null } else { t.into() };
+    let results = rows
+        .iter()
+        .map(|row| {
+            let size = if row.meta.is_dir { Value::Null } else { row.meta.size.into() };
+            let date = modified(row.meta.modified).map_or(Value::Null, |d| d.replacen(' ', "T", 1).into());
+            let unix = if row.meta.modified == 0 { Value::Null } else { (row.meta.modified as u64).into() };
+            object([
+                ("path", row_path(row).into()),
+                ("folder", row.meta.is_dir.into()),
+                ("size", size),
+                ("modified", date),
+                ("modified_unix", unix),
+            ])
+        })
+        .collect();
+    object([
+        ("query", f.text.as_str().into()),
+        ("count", found.count.into()),
+        ("shown", (rows.len() as u64).into()),
+        ("ms", Value::Number(format!("{:.1}", found.seconds * 1e3))),
+        ("sort", sort.into()),
+        ("descending", f.descending.into()),
+        ("problem", text(found.problem.as_deref().unwrap_or(""))),
+        ("indexing", text(found.indexing.trim())),
+        ("results", Value::Array(results)),
+    ])
+}
+
+const SPACE_USAGE: &str = "\
+issai space [OPTIONS] [FOLDER]   what takes room
+
+Without FOLDER: each drive's size, free space, what its files take, and the rest (such as the
+system's own files). With FOLDER: what it holds, biggest first, and which types of files take
+the most.
+
+  -n, --limit N      list the N biggest things in the folder (30 unless given)
+  -a, --all          list everything in the folder
+  -t, --types N      list the N biggest types of files (8 unless given; 0 for none, which is faster)
+      --no-types     the same as --types 0
+      --data         by the size of the data, rather than what it takes on disk
+      --json         one JSON object, with every size in bytes
+  -h, --help         this help
+      --             what follows is the folder, even if it starts with -
+
+What a file takes on disk is what deleting it frees; it differs from its size for very small,
+compressed, sparse and cloud files. Folders end in \\.";
+
+#[derive(Debug, PartialEq)]
+struct Space {
+    path: String,
+    limit: u32,
+    types: u32,
+    measure: crate::space::Measure,
+    json: bool,
+    help: bool,
+    /// For a test server.
+    pipe: String,
+}
+
+impl Space {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        use crate::space::Measure;
+        let mut o = Space {
+            path: String::new(),
+            limit: 30,
+            types: 8,
+            measure: Measure::Allocated,
+            json: false,
+            help: false,
+            pipe: PIPE.into(),
+        };
+        let mut words: Vec<&str> = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (name, inline) = match arg.split_once('=') {
+                Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = || inline.clone().or_else(|| args.next().cloned()).ok_or(format!("{name} needs a value"));
+            let number = |v: String| {
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(format!("{name} must be a whole number above 0, not {v}"))
+            };
+            match name {
+                "--" => {
+                    words.extend(args.by_ref().map(String::as_str));
+                    break;
+                }
+                "-h" | "--help" | "/?" => o.help = true,
+                "-a" | "--all" => o.limit = crate::pipe::MAX_ITEMS,
+                "-n" | "--limit" => o.limit = number(value()?)?.min(crate::pipe::MAX_ITEMS),
+                "-t" | "--types" => {
+                    let v = value()?;
+                    o.types = match v.parse::<u32>() {
+                        Ok(n) => n.min(crate::pipe::MAX_ITEMS),
+                        Err(_) => return Err(format!("{name} must be a whole number, not {v}")),
+                    };
+                }
+                "--no-types" => o.types = 0,
+                "--data" => o.measure = Measure::Size,
+                "--json" => o.json = true,
+                "--pipe" => o.pipe = value()?,
+                _ if arg.starts_with('-') && arg.len() > 1 => {
+                    return Err(format!("unknown option {arg}; for a folder that starts with -, put -- before it"));
+                }
+                _ => words.push(arg),
+            }
+        }
+        o.path = words.join(" ");
+        Ok(o)
+    }
+}
+
+/// Prints what takes room.
+fn space(args: &[String]) -> ExitCode {
+    let o = match Space::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}\n\n{SPACE_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if o.help {
+        println!("{SPACE_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match print_space(&o, &mut out).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            drop(out);
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn sum_json(sum: &crate::space::Sum) -> [(&'static str, Value); 4] {
+    [
+        ("size", sum.size.into()),
+        ("on_disk", sum.allocated.into()),
+        ("files", (sum.files as u64).into()),
+        ("folders", (sum.folders as u64).into()),
+    ]
+}
+
+fn with(mut members: Vec<(String, Value)>, more: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    members.extend(more.into_iter().map(|(k, v)| (k.to_string(), v)));
+    Value::Object(members)
+}
+
+fn print_space(o: &Space, out: &mut impl Write) -> io::Result<()> {
+    use crate::space::{Measure, human};
+    let mut client = Client::connect(&o.pipe)?;
     let start = Instant::now();
-    if path.is_empty() {
+    let by = |sum: &crate::space::Sum| o.measure.of(sum);
+    let measure = if o.measure == Measure::Size { "data" } else { "on disk" };
+    if o.path.is_empty() {
         let (drives, indexing) = client.drives()?;
-        println!("{:<8} {:>10} {:>10} {:>10} {:>10}", "", "size", "free", "in files", "other");
+        if o.json {
+            let drives = drives
+                .iter()
+                .map(|d| {
+                    let used = d.capacity.saturating_sub(d.free);
+                    with(
+                        vec![("drive".into(), d.prefix.as_str().into())],
+                        [
+                            ("capacity", d.capacity.into()),
+                            ("free", d.free.into()),
+                            ("in_files", d.sum.allocated.into()),
+                            ("other", used.saturating_sub(d.sum.allocated).into()),
+                            ("files", (d.sum.files as u64).into()),
+                            ("folders", (d.sum.folders as u64).into()),
+                        ],
+                    )
+                })
+                .collect();
+            let indexing = if indexing.trim().is_empty() { Value::Null } else { indexing.trim().into() };
+            let report = object([("drives", Value::Array(drives)), ("indexing", indexing)]);
+            return writeln!(out, "{}", report.compact());
+        }
+        writeln!(out, "{:<8} {:>10} {:>10} {:>10} {:>10}", "", "size", "free", "in files", "other")?;
         for d in drives {
             let used = d.capacity.saturating_sub(d.free);
             let other = used.saturating_sub(d.sum.allocated);
             let row = [d.capacity, d.free, d.sum.allocated, other].map(human);
-            println!("{:<8} {:>10} {:>10} {:>10} {:>10}", d.prefix, row[0], row[1], row[2], row[3]);
+            writeln!(out, "{:<8} {:>10} {:>10} {:>10} {:>10}", d.prefix, row[0], row[1], row[2], row[3])?;
         }
         if !indexing.is_empty() {
-            println!("still being indexed: {indexing}");
+            writeln!(out, "still being indexed: {indexing}")?;
         }
-        println!("in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
-        return Ok(());
+        return writeln!(out, "in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     }
-    let listing = client.list(&path, Measure::Allocated, 30)?;
+    let listing = client.list(&o.path, o.measure, o.limit)?;
     let took = start.elapsed();
+    let start_types = Instant::now();
+    // Most of the time taken, so not asked for unless wanted.
+    let types = if o.types == 0 { Vec::new() } else { client.types(&o.path, o.measure, o.types)?.0 };
+    let types_took = start_types.elapsed();
+    let extension = |t: &crate::space::Type| String::from_utf8_lossy(&t.extension).into_owned();
+    if o.json {
+        let items = listing
+            .items
+            .iter()
+            .map(|item| {
+                let modified = modified(item.modified).map_or(Value::Null, |d| d.replacen(' ', "T", 1).into());
+                with(
+                    vec![
+                        ("name".into(), String::from_utf8_lossy(&item.name).into_owned().into()),
+                        ("folder".into(), item.is_dir.into()),
+                    ],
+                    sum_json(&item.sum).into_iter().chain([("modified", modified)]),
+                )
+            })
+            .collect();
+        let types = if o.types == 0 {
+            Value::Null
+        } else {
+            Value::Array(
+                types.iter().map(|t| with(vec![("extension".into(), extension(t).into())], sum_json(&t.sum))).collect(),
+            )
+        };
+        let report = with(
+            vec![("path".into(), listing.path.as_str().into()), ("by".into(), measure.into())],
+            sum_json(&listing.sum).into_iter().chain([
+                ("items", Value::Array(items)),
+                ("more", (listing.more as u64).into()),
+                ("more_size", listing.rest.size.into()),
+                ("more_on_disk", listing.rest.allocated.into()),
+                ("types", types),
+            ]),
+        );
+        return writeln!(out, "{}", report.compact());
+    }
     let s = &listing.sum;
-    println!(
+    writeln!(
+        out,
         "{}: {} on disk, {} of data, {} files, {} folders",
         listing.path,
         human(s.allocated),
         human(s.size),
-        s.files,
-        s.folders
-    );
+        grouped(s.files as u64),
+        grouped(s.folders as u64)
+    )?;
     for item in &listing.items {
         let mark = if item.is_dir { "\\" } else { "" };
-        println!("{:>10}  {}{mark}", human(item.sum.allocated), String::from_utf8_lossy(&item.name));
+        writeln!(out, "{:>10}  {}{mark}", human(by(&item.sum)), String::from_utf8_lossy(&item.name))?;
     }
     if listing.more > 0 {
-        println!("{:>10}  ({} more)", human(listing.rest.allocated), listing.more);
+        let hint = if o.limit < crate::pipe::MAX_ITEMS { "; see them with --limit N or --all" } else { "" };
+        writeln!(out, "{:>10}  ({} more{hint})", human(by(&listing.rest)), grouped(listing.more as u64))?;
     }
-    let start_types = Instant::now();
-    let (types, _) = client.types(&path, Measure::Allocated, 8)?;
     let types: Vec<String> = types
         .iter()
         .map(|t| {
-            format!(
-                "{} {}",
-                if t.extension.is_empty() {
-                    "(none)".into()
-                } else {
-                    String::from_utf8_lossy(&t.extension).into_owned()
-                },
-                human(t.sum.allocated)
-            )
+            let name = if t.extension.is_empty() { "(none)".into() } else { extension(t) };
+            format!("{name} {}", human(by(&t.sum)))
         })
         .collect();
-    println!("by type: {}", types.join(", "));
-    println!(
-        "listed in {:.0} ms, types in {:.0} ms",
-        took.as_secs_f64() * 1e3,
-        start_types.elapsed().as_secs_f64() * 1e3
-    );
-    Ok(())
+    if o.types == 0 {
+        return writeln!(out, "listed in {:.0} ms", took.as_secs_f64() * 1e3);
+    }
+    writeln!(out, "by type ({measure}): {}", types.join(", "))?;
+    writeln!(out, "listed in {:.0} ms, types in {:.0} ms", took.as_secs_f64() * 1e3, types_took.as_secs_f64() * 1e3)
 }
 
 fn print_row(row: &Row) {
-    let path = String::from_utf16_lossy(&full_path(&row.folder, &row.name));
-    println!("{:>15}  {path}", row.meta.size);
+    println!("{}", row_line(row));
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -542,7 +962,8 @@ fn show(volumes: &[Arc<Shared>], text: &str) -> bool {
     if let Some(problem) = results.problem() {
         println!("{problem}");
     }
-    println!("{} results in {:.1} ms", results.len(), elapsed.as_secs_f64() * 1e3);
+    let shown = (results.len() as u64).min(SHOWN as u64);
+    println!("{}", summary(results.len() as u64, shown, elapsed.as_secs_f64()));
     true
 }
 
@@ -613,5 +1034,99 @@ pub fn usage() -> Usage {
             working_set: m.WorkingSetSize as u64,
             peak_working_set: m.PeakWorkingSetSize as u64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Meta;
+
+    fn parse(line: &str) -> Result<Find, String> {
+        Find::parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn reads_find_options() {
+        let f = parse("report 2024 --limit 5 --sort size --desc --json").unwrap();
+        assert_eq!(
+            (f.text.as_str(), f.limit, f.sort, f.descending, f.json),
+            ("report 2024", Some(5), Sort::Size, true, true)
+        );
+        let f = parse("-n 3 -s modified -d foo").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((f.limit, f.sort, f.text.as_str()), (Some(3), Sort::Modified, "foo"));
+        let f = parse("--limit=7 --sort=date x").unwrap();
+        assert_eq!((f.limit, f.sort), (Some(7), Sort::Modified));
+        assert_eq!(parse("x --all").unwrap().limit, None);
+        assert_eq!(parse("x").unwrap().limit, Some(FIND_ROWS));
+        assert!(parse("--help").unwrap().help);
+        assert!(parse("-h").unwrap().help);
+        assert_eq!(parse("-- --help -x").unwrap().text, "--help -x");
+        assert!(!parse("-- --help").unwrap().help);
+        assert!(parse("x --limit 0").is_err());
+        assert!(parse("x --limit").is_err());
+        assert!(parse("x --sort colour").is_err());
+        assert!(parse("--helper").unwrap_err().contains("--"));
+        assert_eq!(parse("").unwrap().text, "");
+        assert_eq!(parse("!dll -").unwrap().text, "!dll -");
+    }
+
+    #[test]
+    fn reads_space_options() {
+        let parse = |line: &str| Space::parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert!(parse("--help").unwrap().help);
+        assert!(parse("C:\\x -h").unwrap().help);
+        let o = parse("C:\\Program Files --limit 5 -t 3 --data --json").unwrap();
+        assert_eq!((o.path.as_str(), o.limit, o.types, o.json), ("C:\\Program Files", 5, 3, true));
+        assert_eq!(o.measure, crate::space::Measure::Size);
+        assert_eq!(parse("x --all").unwrap().limit, crate::pipe::MAX_ITEMS);
+        assert_eq!(parse("").unwrap(), parse("").unwrap());
+        assert_eq!(parse("-- --help").unwrap().path, "--help");
+        assert!(parse("--helper").is_err());
+        assert!(parse("x --limit 0").is_err());
+        assert_eq!(parse("--pipe p").unwrap().pipe, "p");
+        assert_eq!(parse("x -t 0").unwrap().types, 0);
+        assert_eq!(parse("x --no-types").unwrap().types, 0);
+        assert!(parse("x -t many").is_err());
+    }
+
+    #[test]
+    fn counts_in_plain_english() {
+        assert_eq!(summary(1, 1, 0.0062), "1 result in 6.2 ms.");
+        assert_eq!(summary(0, 0, 0.001), "0 results in 1.0 ms.");
+        assert_eq!(summary(88_259, 50, 0.0382), "Showing 50 of 88,259 results in 38.2 ms.");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn shows_each_result_with_its_date() {
+        let file = Row {
+            meta: Meta { modified: 1_700_000_000, size: 1234, allocated: 0, is_dir: false },
+            folder: b"C:\\dir".to_vec(),
+            name: b"a.txt".to_vec(),
+        };
+        let folder = Row {
+            meta: Meta { modified: 0, size: 0, allocated: 0, is_dir: true },
+            folder: b"C:\\".to_vec(),
+            name: b"dir".to_vec(),
+        };
+        let line = row_line(&file);
+        assert!(line.trim_start().starts_with("1234  20"), "{line}");
+        assert!(line.ends_with("  C:\\dir\\a.txt"), "{line}");
+        assert_eq!(row_line(&folder).trim_start(), "-  -                 C:\\dir\\");
+        let f = Find::parse(&["x".to_string()]).unwrap();
+        let found =
+            crate::pipe::Found { count: 2, seconds: 0.001, problem: None, indexing: String::new(), moved: Vec::new() };
+        let json = json_report(&f, &found, &[file, folder]).compact();
+        let parsed = Value::parse(&json).unwrap();
+        assert_eq!(parsed.get("count").and_then(Value::as_u64), Some(2));
+        let Some(Value::Array(results)) = parsed.get("results") else { panic!("{json}") };
+        assert_eq!(results[0].get("path").and_then(Value::as_str), Some("C:\\dir\\a.txt"));
+        assert_eq!(results[0].get("size").and_then(Value::as_u64), Some(1234));
+        assert!(results[0].get("modified").and_then(Value::as_str).is_some_and(|d| d.contains('T')));
+        assert_eq!(results[1].get("size"), Some(&Value::Null));
+        assert_eq!(results[1].get("folder").and_then(Value::as_bool), Some(true));
     }
 }

@@ -19,6 +19,7 @@ const IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_0000000000
 
 // Positions of the methods used in each interface's table.
 const LINK_SET_DESCRIPTION: usize = 7;
+const LINK_SET_ARGUMENTS: usize = 11;
 const LINK_SET_PATH: usize = 20;
 const FILE_SAVE: usize = 6;
 
@@ -40,6 +41,10 @@ pub fn start_menu_path() -> io::Result<PathBuf> {
 }
 
 pub fn create(link: &Path, target: &Path, description: &str) -> io::Result<()> {
+    create_with(link, target, "", description)
+}
+
+pub fn create_with(link: &Path, target: &Path, arguments: &str, description: &str) -> io::Result<()> {
     unsafe {
         // Already initialised differently is fine too.
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
@@ -48,6 +53,9 @@ pub fn create(link: &Path, target: &Path, description: &str) -> io::Result<()> {
         })?;
         set(&shell_link, LINK_SET_PATH, &wide(target))?;
         set(&shell_link, LINK_SET_DESCRIPTION, &wide(Path::new(description)))?;
+        if !arguments.is_empty() {
+            set(&shell_link, LINK_SET_ARGUMENTS, &wide(Path::new(arguments)))?;
+        }
         let file = shell_link.query(&IPERSIST_FILE)?;
         type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
         let save: Save = std::mem::transmute(file.method(FILE_SAVE));
@@ -63,13 +71,15 @@ mod tests {
     fn writes_a_shortcut() {
         let link = std::env::temp_dir().join(format!("issai-test-{}.lnk", std::process::id()));
         let target = Path::new(r"C:\Windows\notepad.exe");
-        create(&link, target, "Описание").unwrap();
+        create_with(&link, target, "--background", "Описание").unwrap();
         let bytes = std::fs::read(&link).unwrap();
         std::fs::remove_file(&link).unwrap();
         let text: Vec<u8> = "Описание".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(bytes[..4], [0x4C, 0, 0, 0]);
         assert!(bytes.windows(text.len()).any(|w| w == text));
         assert!(bytes.windows(11).any(|w| w.eq_ignore_ascii_case(b"notepad.exe")));
+        let arguments: Vec<u8> = "--background".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(bytes.windows(arguments.len()).any(|w| w == arguments));
     }
 
     #[test]

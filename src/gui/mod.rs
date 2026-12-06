@@ -4,15 +4,18 @@
 //! held across a call that sends messages.
 
 mod bookmarks;
+mod browse;
 pub mod config;
 mod explorer;
 mod highlight;
 mod modal;
 mod options;
 pub(crate) mod text;
+pub mod theme;
 pub mod tray;
 mod treemap;
 mod usage;
+mod winkeys;
 mod worker;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -108,6 +111,10 @@ const ID_DELETE: u16 = 119;
 const ID_RENAME: u16 = 120;
 const ID_USAGE: u16 = 121;
 const ID_SHOW_USAGE: u16 = 122;
+const ID_BROWSE: u16 = 123;
+const ID_SHOW_BROWSE: u16 = 124;
+/// Sent by a second instance with a folder to open, in `COPYDATASTRUCT`.
+const COPY_BROWSE: usize = 0x6272;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -170,12 +177,39 @@ fn with_app<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
     APP.with(|a| a.get().map(f))
 }
 
+/// A window program has nowhere to say why it stopped, so it is written down instead, for
+/// whoever looks into it. Only the place in issai's code and the reason, never a file name.
+fn keep_crash_reports() {
+    std::panic::set_hook(Box::new(|info| {
+        let Some(dir) = config::folder() else { return };
+        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let reason = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let report = format!(
+            "issai {} stopped at {place}: {reason}
+{}
+",
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("crash.txt"), report);
+    }));
+}
+
 pub fn run() {
+    keep_crash_reports();
     let mut pipe = PIPE.to_string();
     let mut query = String::new();
     let mut shot = None;
     let mut usage: Option<String> = None;
+    let mut browse: Option<String> = None;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
+    let mut theme_arg = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -189,6 +223,10 @@ pub fn run() {
             "--shot" => shot = args.next(),
             // Opens Disk Usage at a folder, or at the system drive for "".
             "--usage" => usage = Some(args.next().unwrap_or_default()),
+            // Opens a folder window, at This PC for "".
+            "--browse" => browse = Some(args.next().unwrap_or_default()),
+            // For development: light or dark, whatever Windows is set to.
+            "--theme" => theme_arg = args.next().and_then(|t| theme::Choice::from_code(&t)),
             text => query = text.to_string(),
         }
     }
@@ -196,9 +234,13 @@ pub fn run() {
     dev |= offscreen;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if !dev && already_running(!background) {
+        if !dev && already_running(!background && browse.is_none()) {
+            if let Some(path) = &browse {
+                forward_browse(path);
+            }
             return;
         }
+        theme::init(theme_arg.unwrap_or_else(|| if dev { theme::Choice::System } else { Config::load().theme }));
         // Copying files to the clipboard needs more than plain COM.
         OleInitialize(null());
         let classes = INITCOMMONCONTROLSEX {
@@ -290,7 +332,24 @@ pub fn run() {
         APP.with(|a| a.set(app).ok().expect("set once"));
         with_app(|a| {
             a.create_controls(&query);
+            theme::apply(window);
             a.show_bookmarks();
+            if let Some(path) = &browse {
+                let path = Some(path.as_str()).filter(|p| !p.is_empty());
+                browse::open(&a.pipe, dev, window, path, offscreen);
+                if offscreen {
+                    if a.shot.is_some() {
+                        SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS * 2, None);
+                    }
+                    return;
+                }
+                if !dev {
+                    a.restore_place();
+                    tray::add(window);
+                    a.register_hotkey();
+                }
+                return;
+            }
             if let Some(path) = &usage {
                 let path = Some(path.as_str()).filter(|p| !p.is_empty());
                 usage::open(&a.pipe, path, None, dev, offscreen);
@@ -312,6 +371,7 @@ pub fn run() {
             if !dev {
                 a.restore_place();
                 tray::add(window);
+                a.take_windows_keys();
                 if !a.register_hotkey() && !background {
                     tray::notify(window, "The hotkey is used by another program. Choose one in Tools, Options.");
                 }
@@ -324,6 +384,9 @@ pub fn run() {
         let keys = accelerators();
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if browse::translate(&message) {
+                continue;
+            }
             // The keys are for the main window only, not for Disk Usage.
             let for_main = GetAncestor(message.hwnd, GA_ROOT) == window;
             if !for_main || TranslateAcceleratorW(window, keys, &message) == 0 {
@@ -359,6 +422,24 @@ unsafe fn already_running(show: bool) -> bool {
             PostMessageW(other, WM_SHOW, 0, 0);
         }
         true
+    }
+}
+
+/// Hands a folder to open to the instance that runs already.
+unsafe fn forward_browse(path: &str) {
+    unsafe {
+        let other = FindWindowW(wide(TITLE).as_ptr(), null());
+        if other.is_null() {
+            return;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(other, &mut process);
+        AllowSetForegroundWindow(process);
+        let text: Vec<u16> = path.encode_utf16().collect();
+        let data =
+            COPYDATASTRUCT { dwData: COPY_BROWSE, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+        let mut result = 0;
+        SendMessageTimeoutW(other, WM_COPYDATA, 0, &data as *const _ as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut result);
     }
 }
 
@@ -404,6 +485,7 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (ID_REFRESH, "&Refresh\tF5"),
                 (0, ""),
                 (ID_USAGE, "Disk &Usage\tCtrl+U"),
+                (ID_BROWSE, "File &Browser\tCtrl+E"),
             ],
         );
         let search =
@@ -447,6 +529,7 @@ unsafe fn accelerators() -> HACCEL {
         key(FCONTROL, b'F' as u16, ID_FOCUS),
         key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
         key(FCONTROL, b'U' as u16, ID_USAGE),
+        key(FCONTROL, b'E' as u16, ID_BROWSE),
         key(0, VK_F2, ID_RENAME),
         key(0, VK_F3, ID_FOCUS),
         key(0, VK_F5, ID_REFRESH),
@@ -630,8 +713,8 @@ impl App {
     unsafe fn close(&self) {
         unsafe {
             if self.dev || !self.config.borrow().background {
-                // Disk Usage keeps the program running while it is open.
-                if usage::is_visible() {
+                // Disk Usage and folder windows keep the program running while open.
+                if usage::is_visible() || browse::is_open() {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -644,6 +727,14 @@ impl App {
                 tray::notify(self.window.get(), "Still running here. Right-click this icon to exit.");
                 self.save();
             }
+        }
+    }
+
+    /// Win+S and Win+E, as chosen. A test window leaves them alone.
+    fn take_windows_keys(&self) {
+        let c = self.config.borrow();
+        if !self.dev {
+            winkeys::set(self.window.get(), c.win_s, c.win_e);
         }
     }
 
@@ -673,6 +764,9 @@ impl App {
                     startup: tray::starts_with_windows(),
                     claude: c.claude,
                     claude_everywhere: c.claude_everywhere,
+                    win_s: c.win_s,
+                    win_e: c.win_e,
+                    theme: c.theme,
                 }
             };
             // Otherwise pressing the current hotkey would hide the window instead.
@@ -689,7 +783,12 @@ impl App {
                     config.background = c.background;
                     config.claude = c.claude;
                     config.claude_everywhere = c.claude_everywhere;
+                    config.win_s = c.win_s;
+                    config.win_e = c.win_e;
+                    config.theme = c.theme;
                 }
+                theme::choose(c.theme);
+                self.take_windows_keys();
                 if c.claude != now.claude {
                     connect_claude(c.claude);
                 }
@@ -777,6 +876,7 @@ impl App {
             GetCursorPos(&mut p);
             let menu = popup(&[
                 (ID_SHOW, "&Show issai"),
+                (ID_BROWSE, "File &Browser"),
                 (ID_USAGE, "Disk &Usage"),
                 (ID_OPTIONS, "&Options..."),
                 (0, ""),
@@ -1045,7 +1145,7 @@ impl App {
                 ImageList_Draw(images, self.icon(index), dc, r.left, y, ILD_TRANSPARENT);
             }
             let area = self.text_area(index, column);
-            let old = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let old = SetTextColor(dc, theme::palette().text);
             line.draw(dc, self.fonts(), &area);
             SetTextColor(dc, old);
         }
@@ -1335,6 +1435,8 @@ impl App {
             ID_REFRESH => self.search(true),
             ID_USAGE => usage::open(&self.pipe, None, None, self.dev, false),
             ID_SHOW_USAGE => unsafe { self.show_usage() },
+            ID_BROWSE => browse::open(&self.pipe, self.dev, self.window.get(), None, false),
+            ID_SHOW_BROWSE => unsafe { self.show_browse() },
             ID_SHOW => unsafe { self.show() },
             ID_OPTIONS => unsafe { self.options() },
             ID_SYNTAX => unsafe {
@@ -1515,6 +1617,7 @@ impl App {
                 (ID_OPEN_FOLDER, "Open Folder\tCtrl+Enter"),
                 (ID_COPY_NAME, "Copy Name"),
                 (ID_COPY_PATH, "Copy Full Path\tCtrl+Shift+C"),
+                (ID_SHOW_BROWSE, "Show in File &Browser"),
                 (ID_SHOW_USAGE, "Show in Disk &Usage"),
                 (0, ""),
             ];
@@ -1678,6 +1781,14 @@ impl App {
             true => usage::open(&self.pipe, Some(&path), None, self.dev, false),
             false => usage::open(&self.pipe, Some(&folder), Some(&path), self.dev, false),
         }
+    }
+
+    /// Opens a folder window with the selected file in it.
+    unsafe fn show_browse(&self) {
+        let Some(index) = self.selected() else { return };
+        let Some((folder, name)) = self.row(index, |r| (r.folder.clone(), r.name.clone())) else { return };
+        let path = String::from_utf16_lossy(&full_path(&folder, &name));
+        browse::open(&self.pipe, self.dev, self.window.get(), Some(&path), false);
     }
 
     /// Shows the search box with this text and its results.
@@ -1878,6 +1989,14 @@ unsafe extern "system" fn edit_proc(
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) =
+            theme::menu_bar(window, message, wparam, lparam).or_else(|| theme::control_color(message, wparam))
+        {
+            return r;
+        }
+        if message == WM_SETTINGCHANGE {
+            theme::setting_changed(lparam);
+        }
         match message {
             WM_EVENT => {
                 let event = Box::from_raw(lparam as *mut Event);
@@ -1915,7 +2034,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_TIMER if wparam == SHOT_TIMER => {
                 with_app(|a| {
                     if let Some(file) = &a.shot {
-                        if usage::is_visible() { usage::shoot(file) } else { shoot(window, file) }
+                        if browse::is_open() {
+                            browse::shoot(file)
+                        } else if usage::is_visible() {
+                            usage::shoot(file)
+                        } else {
+                            shoot(window, file)
+                        }
                     }
                 });
                 DestroyWindow(window);
@@ -1976,6 +2101,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| a.toggle());
                 return 0;
             }
+            winkeys::WM_WIN_KEY => {
+                with_app(|a| {
+                    if wparam == b'S' as usize {
+                        a.toggle();
+                    } else {
+                        browse::open(&a.pipe, a.dev, window, None, false);
+                    }
+                });
+                return 0;
+            }
             tray::WM_TRAY => {
                 match lparam as u32 {
                     WM_LBUTTONUP => with_app(|a| a.show()),
@@ -1988,9 +2123,21 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| a.close());
                 return 0;
             }
+            WM_COPYDATA => {
+                let data = &*(lparam as *const COPYDATASTRUCT);
+                if data.dwData == COPY_BROWSE {
+                    let units = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                    let path = String::from_utf16_lossy(units);
+                    with_app(|a| {
+                        let path = Some(path.as_str()).filter(|p| !p.is_empty());
+                        browse::open(&a.pipe, a.dev, window, path, false);
+                    });
+                    return 1;
+                }
+            }
             WM_USAGE_CLOSED => {
                 with_app(|a| {
-                    let gone = IsWindowVisible(window) == 0;
+                    let gone = IsWindowVisible(window) == 0 && !usage::is_visible() && !browse::is_open();
                     if gone && (a.dev || !a.config.borrow().background) {
                         DestroyWindow(window);
                     }

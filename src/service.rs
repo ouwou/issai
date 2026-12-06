@@ -284,15 +284,56 @@ impl Program {
         }
     }
 
-    /// The old program can stay locked for a moment after it was stopped.
+    /// The old program can stay locked for a moment after it was stopped, or for good while
+    /// something else runs it, such as Claude's search helper. A running program can still be
+    /// renamed, so it is moved aside and goes once nothing uses it.
     fn write_when_free(&self, target: &Path) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match self.write(target) {
                 Ok(()) => return Ok(()),
                 Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
-                Err(e) => return Err(explain(e)),
+                Err(e) => {
+                    let Some(aside) = move_aside(target) else { return Err(explain(e)) };
+                    return match self.write(target) {
+                        Ok(()) => {
+                            remove_later(&aside);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = fs::rename(&aside, target);
+                            Err(explain(e))
+                        }
+                    };
+                }
             }
+        }
+    }
+}
+
+/// Renames a program in use, to a name not taken yet. Where it went, if it could.
+fn move_aside(target: &Path) -> Option<PathBuf> {
+    (1..100).find_map(|n| {
+        let aside = target.with_extension(format!("exe.old{n}"));
+        (!aside.exists() && fs::rename(target, &aside).is_ok()).then_some(aside)
+    })
+}
+
+/// Deletes it at once if it is free by now, otherwise when Windows next starts.
+fn remove_later(path: &Path) {
+    if fs::remove_file(path).is_err() {
+        let path = wide(path.as_os_str());
+        unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+    }
+}
+
+/// Programs moved aside by an earlier update, which may be free by now.
+fn remove_moved_aside(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.contains(".exe.old") {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -309,7 +350,14 @@ pub fn install(console: &Program, window: Option<&Program>) -> io::Result<Vec<St
     let dir = program_dir()?;
     let target = dir.join("issai.exe");
     fs::create_dir_all(&dir).map_err(explain)?;
-    console.write_when_free(&target)?;
+    remove_moved_aside(&dir);
+    if let Err(e) = console.write_when_free(&target) {
+        // The old one keeps working rather than nothing at all.
+        if let Some(s) = &service {
+            let _ = start(s);
+        }
+        return Err(e);
+    }
 
     let installed = dir.join("issai-gui.exe");
     if let Some(window) = window {
@@ -397,6 +445,42 @@ fn list_in_settings(dir: &Path) -> io::Result<()> {
     text("UninstallString", &format!("\"{}\" uninstall", program.display()))?;
     set("NoModify", REG_DWORD, &1u32.to_le_bytes())?;
     set("NoRepair", REG_DWORD, &1u32.to_le_bytes())
+}
+
+/// Whether issai's window program runs, with its tray icon and hotkeys.
+pub fn window_running() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    !unsafe { FindWindowW(wide(gui::TITLE).as_ptr(), null()) }.is_null()
+}
+
+/// Starts the installed window program as the user, never with administrator rights: in the
+/// background, as at sign-in, or showing its window.
+pub fn start_window(background: bool) -> io::Result<()> {
+    let window = program_dir()?.join("issai-gui.exe");
+    let argument = if background { "--background" } else { "" };
+    if !crate::admin::is_elevated() {
+        let mut command = std::process::Command::new(&window);
+        if background {
+            command.arg(argument);
+        }
+        return command.spawn().map(|_| ());
+    }
+    // Explorer opens things with its own rights, normally not those of an administrator. It takes
+    // no arguments for a program, but a shortcut has them.
+    let explorer = crate::admin::windows_dir().join("explorer.exe");
+    if !background {
+        return std::process::Command::new(explorer).arg(&window).spawn().map(|_| ());
+    }
+    let link = program_dir()?.join("issai-start.lnk");
+    shortcut::create_with(&link, &window, argument, DISPLAY)?;
+    std::process::Command::new(explorer).arg(&link).spawn()?;
+    // Read by then.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !window_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = fs::remove_file(&link);
+    Ok(())
 }
 
 /// Asks a running window to exit.
@@ -524,6 +608,25 @@ fn delete_on_restart(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaces_a_program_that_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("issai-aside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("issai.exe");
+        fs::write(&target, b"old").unwrap();
+        // As a running program holds it: no writing, but renaming is allowed.
+        let running = OpenOptions::new().read(true).share_mode(0x1 | 0x4).open(&target).unwrap();
+        Program::Bytes(b"new").write_when_free(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        drop(running);
+        remove_moved_aside(&dir);
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![OsStr::new("issai.exe").to_owned()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn finds_the_service_without_special_rights() {

@@ -120,6 +120,7 @@ pub unsafe fn show(
         }
         let dialog = Dialog { window, font, dpi };
         let focus = build(&dialog);
+        super::theme::apply(window);
         let on_command: OnCommand = Rc::new(on_command);
         CURRENT.with(|c| *c.borrow_mut() = Some((dialog, on_command)));
         EnableWindow(owner, 0);
@@ -152,6 +153,9 @@ unsafe fn close(window: HWND) {
 
 unsafe extern "system" fn proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = super::theme::control_color(message, wparam) {
+            return r;
+        }
         match message {
             WM_COMMAND => {
                 let (id, code) = (wparam as u16 as i32, (wparam >> 16) as u32);

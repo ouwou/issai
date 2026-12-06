@@ -62,8 +62,8 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 | `exact:` `startwith:` `endwith:` `noext:` | whole or part of the name |
 
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
-`C:\Program Files\issai`: `issai find TEXT`, `issai space [FOLDER]`, `issai status`, and
-`issai help` for everything else.
+`C:\Program Files\issai`: `issai find TEXT` (with `--sort size --desc`, `--limit N`, `--json`; see
+`issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`), `issai status`, and `issai help` for everything else.
 
 ## Disk Usage
 

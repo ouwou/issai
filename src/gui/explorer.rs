@@ -93,7 +93,7 @@ impl Files {
         }
     }
 
-    unsafe fn bind(&self, handler: &GUID, interface: &GUID) -> io::Result<Object> {
+    pub unsafe fn bind(&self, handler: &GUID, interface: &GUID) -> io::Result<Object> {
         type Bind =
             unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
         unsafe {
@@ -108,7 +108,7 @@ impl Files {
         unsafe { Ok(Menu { object: self.bind(&BHID_SFUIObject, &ICONTEXT_MENU)?, folder: self.folder.clone() }) }
     }
 
-    unsafe fn data(&self) -> io::Result<Object> {
+    pub unsafe fn data(&self) -> io::Result<Object> {
         unsafe { self.bind(&BHID_DataObject, &IDATA_OBJECT) }
     }
 
@@ -123,14 +123,18 @@ impl Files {
 
     /// Moves the files to the recycle bin, asking as Explorer would.
     pub unsafe fn delete(&self, owner: HWND) -> io::Result<()> {
+        unsafe { self.delete_with(owner, FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE) }
+    }
+
+    /// Deletes the files without the recycle bin, after asking.
+    pub unsafe fn delete_for_good(&self, owner: HWND) -> io::Result<()> {
         unsafe { self.delete_with(owner, 0) }
     }
 
-    unsafe fn delete_with(&self, owner: HWND, more_flags: u32) -> io::Result<()> {
+    unsafe fn delete_with(&self, owner: HWND, flags: u32) -> io::Result<()> {
         type DeleteItems = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
         unsafe {
-            // Warns before anything would be deleted for good.
-            let op = Operation::new(owner, FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | more_flags)?;
+            let op = Operation::new(owner, flags)?;
             let delete: DeleteItems = std::mem::transmute(op.0.method(OPERATION_DELETE_ITEMS));
             check(delete(op.0.0, self.array.0))?;
             op.perform().map(|_| ())
@@ -150,6 +154,14 @@ impl Files {
             let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
             check(SHDoDragDrop(owner, data.0, null_mut(), effects, &mut effect))
         }
+    }
+}
+
+/// The menu for the empty space in a folder, NUL-terminated: New, Paste and Properties.
+pub unsafe fn background(folder: &[u16]) -> io::Result<Menu> {
+    unsafe {
+        let files = Files::new(&[folder.to_vec()])?;
+        Ok(Menu { object: files.bind(&BHID_SFViewObject, &ICONTEXT_MENU)?, folder: folder.to_vec() })
     }
 }
 
@@ -238,13 +250,35 @@ impl Menu {
 
     /// Whether the entry with this id is the one for renaming, which is up to whoever shows it.
     pub unsafe fn is_rename(&self, id: u32) -> bool {
+        unsafe { self.verb(id) == "rename" }
+    }
+
+    /// The name of what the entry with this id does, such as "open", if it has one.
+    pub unsafe fn verb(&self, id: u32) -> String {
         type GetString = unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32, *mut u16, u32) -> HRESULT;
         let mut verb = [0u16; 64];
         unsafe {
             let f: GetString = std::mem::transmute(self.object.method(MENU_GET_STRING));
             let entry = (id - FIRST) as usize;
-            let found = f(self.object.0, entry, GCS_VERBW, null_mut(), verb.as_mut_ptr(), verb.len() as u32) >= 0;
-            found && verb.starts_with(&super::wide("rename"))
+            if f(self.object.0, entry, GCS_VERBW, null_mut(), verb.as_mut_ptr(), verb.len() as u32) < 0 {
+                return String::new();
+            }
+        }
+        let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+        String::from_utf16_lossy(&verb[..end]).to_lowercase()
+    }
+
+    /// Runs what has this name, such as "copy", without showing the menu.
+    pub unsafe fn run_verb(&self, owner: HWND, verb: &str) -> io::Result<()> {
+        let narrow: Vec<u8> = verb.bytes().chain([0]).collect();
+        let wide: Vec<u16> = verb.encode_utf16().chain([0]).collect();
+        unsafe {
+            // Some menus only know their entries once asked for them.
+            let popup = CreatePopupMenu();
+            let filled = self.fill(popup, 0, false);
+            let outcome = filled.and_then(|_| self.invoke(owner, narrow.as_ptr(), wide.as_ptr()));
+            DestroyMenu(popup);
+            outcome
         }
     }
 
@@ -501,7 +535,8 @@ mod tests {
             for second in ["a", "b"] {
                 let (base, paths) = sample("delete", second);
                 let silent = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-                let outcome = Files::new(&paths).unwrap().delete_with(null_mut(), silent);
+                let flags = silent | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE;
+                let outcome = Files::new(&paths).unwrap().delete_with(null_mut(), flags);
                 let names = [
                     "a/один.txt".to_string(),
                     format!("{second}/two.txt"),

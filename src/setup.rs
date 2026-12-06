@@ -1,7 +1,6 @@
 //! The program people download. It holds the other two and installs them.
 
-use std::io;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::ERROR_CANCELLED;
@@ -21,6 +20,8 @@ pub fn run(console: &Program, window: &Program) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let given = |name: &str| args.iter().any(|a| a == name);
     let (quiet, elevated) = (given(QUIET), given(ELEVATED));
+    // Updating closes it; it comes back even when nothing is shown.
+    let was_running = !elevated && service::window_running();
     if elevated || admin::is_elevated() {
         match service::install(console, Some(window)) {
             Ok(problems) if problems.is_empty() => {}
@@ -58,23 +59,17 @@ pub fn run(console: &Program, window: &Program) -> ExitCode {
             );
         }
     }
-    if !quiet && let Err(e) = open_window() {
+    let started = if !quiet {
+        service::start_window(false)
+    } else if was_running && !service::window_running() {
+        service::start_window(true)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = started {
         say(&format!("issai was installed, but did not open: {e}"), quiet);
     }
     ExitCode::SUCCESS
-}
-
-fn open_window() -> io::Result<()> {
-    let window = service::program_dir()?.join("issai-gui.exe");
-    let mut command = if admin::is_elevated() {
-        // Explorer starts it with its own rights, normally not those of an administrator.
-        let mut explorer = Command::new(admin::windows_dir().join("explorer.exe"));
-        explorer.arg(window);
-        explorer
-    } else {
-        Command::new(window)
-    };
-    command.spawn().map(|_| ())
 }
 
 fn say(text: &str, quiet: bool) {

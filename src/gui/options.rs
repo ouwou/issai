@@ -16,6 +16,9 @@ const ID_BACKGROUND: i32 = 11;
 const ID_STARTUP: i32 = 12;
 const ID_CLAUDE: i32 = 13;
 const ID_EVERYWHERE: i32 = 14;
+const ID_WIN_S: i32 = 15;
+const ID_WIN_E: i32 = 16;
+const ID_THEME: i32 = 17;
 
 #[derive(Clone, Copy)]
 pub struct Choices {
@@ -24,6 +27,9 @@ pub struct Choices {
     pub startup: bool,
     pub claude: bool,
     pub claude_everywhere: bool,
+    pub win_s: bool,
+    pub win_e: bool,
+    pub theme: super::theme::Choice,
 }
 
 /// Shows the window and waits. `None` if cancelled.
@@ -36,7 +42,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
             font,
             dpi,
             "Options - issai",
-            (388, 210),
+            (388, 298),
             |d| {
                 let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
                 d.add("STATIC", "Show or hide &hotkey:", 0, -1, [16, 19, 150, 20]);
@@ -59,8 +65,22 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                 let everywhere = d.add("BUTTON", text, check, ID_EVERYWHERE, [36, 130, 340, 22]);
                 d.send(ID_EVERYWHERE, BM_SETCHECK, now.claude_everywhere as usize, 0);
                 EnableWindow(everywhere, now.claude as i32);
-                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 172, 80, 26]);
-                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 172, 80, 26]);
+                let text = "Windows+&S opens issai instead of Windows search";
+                d.add("BUTTON", text, check, ID_WIN_S, [16, 156, 360, 22]);
+                d.send(ID_WIN_S, BM_SETCHECK, now.win_s as usize, 0);
+                let text = "Windows+&E opens issai's File Browser instead of File Explorer";
+                d.add("BUTTON", text, check, ID_WIN_E, [16, 182, 360, 22]);
+                d.send(ID_WIN_E, BM_SETCHECK, now.win_e as usize, 0);
+                d.add("STATIC", "&Theme:", 0, -1, [16, 219, 150, 20]);
+                let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
+                d.add("COMBOBOX", "", list, ID_THEME, [172, 215, 200, 200]);
+                for c in super::theme::Choice::ALL {
+                    d.send(ID_THEME, CB_ADDSTRING, 0, super::wide(c.title()).as_ptr() as isize);
+                }
+                let at = super::theme::Choice::ALL.iter().position(|&c| c == now.theme).unwrap_or(0);
+                d.send(ID_THEME, CB_SETCURSEL, at, 0);
+                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 260, 80, 26]);
+                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 260, 80, 26]);
                 hotkey
             },
             move |d, id, _| {
@@ -75,6 +95,12 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                         startup: d.send(ID_STARTUP, BM_GETCHECK, 0, 0) != 0,
                         claude: d.send(ID_CLAUDE, BM_GETCHECK, 0, 0) != 0,
                         claude_everywhere: d.send(ID_EVERYWHERE, BM_GETCHECK, 0, 0) != 0,
+                        win_s: d.send(ID_WIN_S, BM_GETCHECK, 0, 0) != 0,
+                        win_e: d.send(ID_WIN_E, BM_GETCHECK, 0, 0) != 0,
+                        theme: {
+                            let at = d.send(ID_THEME, CB_GETCURSEL, 0, 0).max(0) as usize;
+                            super::theme::Choice::ALL.get(at).copied().unwrap_or_default()
+                        },
                     }));
                 }
                 id == IDOK
