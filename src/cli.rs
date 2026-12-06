@@ -23,7 +23,7 @@ use crate::service::Program;
 use crate::state::Shared;
 use crate::state::State;
 use crate::volume::{self, Kind};
-use crate::{admin, appdata, scan, selftest, service, verify, walk};
+use crate::{admin, appdata, mcp, scan, selftest, service, verify, walk};
 
 const VERSION: &str = concat!("issai ", env!("CARGO_PKG_VERSION"));
 const USAGE: &str = "\
@@ -38,6 +38,7 @@ issai find TEXT                  search through the service
 issai syntax                     how to write searches
 issai version
 issai status                     what the service has indexed
+issai mcp                        answer searches from Claude (Claude starts this by itself)
 issai drive X: MODE              set how a drive is indexed (needs admin):
                                    auto, save, ram (never saved) or skip (not indexed)
 
@@ -86,7 +87,14 @@ pub fn run() -> ExitCode {
         "selftest" => return selftest::run(),
         "service" => return service::run(),
         "install" => return as_admin(&args, install),
-        "uninstall" => return as_admin(&args, service::uninstall),
+        "uninstall" => return uninstall(&args),
+        "mcp" => {
+            let pipe = match &args[1..] {
+                [flag, pipe] if flag == "--pipe" => Some(pipe.as_str()),
+                _ => None,
+            };
+            return done(mcp::run(pipe));
+        }
         "version" | "--version" | "-V" => {
             println!("{VERSION}");
             return ExitCode::SUCCESS;
@@ -136,6 +144,21 @@ fn install() -> io::Result<()> {
     }
     println!("installed and running from {}", service::program_dir()?.display());
     service::wait_until_indexed()
+}
+
+/// Takes issai out of Claude as the user, once it is gone: the part with administrator rights
+/// must not start programs that the user alone can replace.
+fn uninstall(args: &[String]) -> ExitCode {
+    let elevated = admin::is_elevated();
+    let code = as_admin(args, service::uninstall);
+    if code == ExitCode::SUCCESS {
+        if elevated {
+            println!("if issai was added to Claude Code, remove it there with: claude mcp remove --scope user issai");
+        } else {
+            mcp::connect(false);
+        }
+    }
+    code
 }
 
 /// Runs a command that needs administrator rights, asking for them if necessary.

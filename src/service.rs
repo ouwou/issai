@@ -478,6 +478,13 @@ pub fn uninstall() -> io::Result<()> {
         }
     }
     close_window();
+    let outcome = crate::mcp::connect(false);
+    for app in outcome.changed {
+        println!("removed from {app}");
+    }
+    for problem in outcome.problems {
+        println!("{problem}");
+    }
     gui::tray::start_with_windows(false);
     if let Some(dir) = gui::config::folder().filter(|d| d.exists()) {
         remove(&dir);

@@ -14,6 +14,7 @@ directly instead of walking folders, then follows Windows' change journal to sta
   [Everything](https://www.voidtools.com/), which inspired it.
 - **Private.** No network access and no telemetry. A drive's file names are never written to
   another drive.
+- **Useful to Claude.** Claude Code and Claude Desktop can search with it too, if you let them.
 
 ## Install
 
@@ -39,13 +40,16 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 | Search | Finds |
 |---|---|
 | `abc def` | both |
-| `abc\|def` | either |
-| `!abc` | not |
+| `abc\|def`, `abc OR def` | either |
+| `!abc`, `NOT abc` | not |
 | `"a b"` | an exact phrase |
 | `<a\|b> c` | grouping |
 | `*.txt`, `a?c` | wildcards, for the whole name |
-| `C:\Users\` | text with `\` searches the full path |
+| `*.{jpg,png}` | choices |
+| `C:\Users\`, `src\**\*.rs` | text with `\` searches the full path |
 | `path:abc` | anywhere in the full path |
+| `parent:C:\dir`, `in:C:\dir` | directly in a folder, anywhere under it |
+| `regex:^a.*z$` | regular expression on the name; `path:regex:` for the full path |
 | `ext:jpg;png` | extensions |
 | `audio:` `video:` `pic:` `doc:` `exe:` `zip:` | kinds of files |
 | `file:` `folder:` | only files, only folders |
@@ -56,6 +60,19 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
 `C:\Program Files\issai`: `issai find TEXT`, `issai status`, and `issai help` for everything else.
+
+## Claude
+
+If Claude Code or Claude Desktop is installed, setup adds issai to them as an MCP server, so that
+Claude can find files anywhere on your computer in milliseconds instead of walking folders. Claude
+Code picks it up in new conversations, Claude Desktop once it is restarted.
+
+The paths that Claude finds go into your conversations, and so to Anthropic. issai itself still
+sends nothing anywhere. Tools > Options turns this off, or leaves out drives that may be encrypted
+or removed (USB, VeraCrypt, virtual disks; BitLocker on an internal disk is not recognised there).
+Turning it off takes issai out of Claude's settings again, and later updates leave it out.
+
+By hand: `claude mcp add --scope user issai -- "C:\Program Files\issai\issai.exe" mcp`.
 
 ## Which drives are indexed, and where the index is kept
 

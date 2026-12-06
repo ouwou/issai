@@ -22,6 +22,10 @@ pub struct Config {
     pub hotkey: u16,
     /// Whether the user was told that closing only hides the window.
     pub told: bool,
+    /// Whether Claude may search through issai. Setup adds issai to Claude only if so.
+    pub claude: bool,
+    /// Whether that includes drives that may be encrypted or removed.
+    pub claude_everywhere: bool,
 }
 
 const CONTROL_ALT: u16 = 6 << 8;
@@ -38,6 +42,8 @@ impl Default for Config {
             background: true,
             hotkey: CONTROL_ALT | b'F' as u16,
             told: false,
+            claude: true,
+            claude_everywhere: true,
         }
     }
 }
@@ -88,6 +94,8 @@ impl Config {
                 "background" => c.background = yes,
                 "hotkey" => c.hotkey = value.trim().parse().unwrap_or(c.hotkey),
                 "told" => c.told = yes,
+                "claude" => c.claude = yes,
+                "claude_everywhere" => c.claude_everywhere = yes,
                 _ => {}
             }
         }
@@ -110,6 +118,8 @@ impl Config {
             ("descending", self.descending),
             ("background", self.background),
             ("told", self.told),
+            ("claude", self.claude),
+            ("claude_everywhere", self.claude_everywhere),
         ] {
             out += &format!("{key}={}\n", value as u8);
         }
@@ -133,6 +143,8 @@ mod tests {
             background: false,
             hotkey: 0,
             told: true,
+            claude: false,
+            claude_everywhere: false,
         };
         assert_eq!(Config::parse(&c.format()), c);
         assert_eq!(Config::parse(&Config::default().format()), Config::default());

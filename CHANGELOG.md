@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+- Claude can search with issai: setup adds it to Claude Code and Claude Desktop as an MCP server
+  (`issai mcp`). Tools > Options turns this off, or leaves out drives that may be encrypted or
+  removed.
+- Searches also understand `regex:`, `parent:` and `in:`, `{a,b}` choices, `src\**\*.rs`, the words
+  OR, AND and NOT, and names from other tools such as `dir:`, `type:` and `modified:`.
+- Patterns with a folder in them, such as `C:\Users\*.pdf`, are much faster.
+
 ## 0.1.2
 
 - New files show up within about a second, also while something is selected. The selection stays

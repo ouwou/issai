@@ -1,0 +1,727 @@
+//! Lets Claude search through issai: an MCP server on standard input and output, which Claude
+//! starts by itself once issai is added to its settings.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use crate::admin;
+use crate::gui::config::Config;
+use crate::gui::text::{full_path, local_time};
+use crate::json::{Value, object};
+use crate::pipe::{Client, Found, PIPE};
+use crate::query::HELP;
+use crate::results::{Row, Sort};
+use crate::service;
+use crate::volume;
+
+/// What Claude knows issai by.
+const NAME: &str = "issai";
+const DEFAULT_LIMIT: u64 = 50;
+const MAX_LIMIT: u64 = 500;
+const COMMAND: &str = "mcp";
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const NO_SUCH_METHOD: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// Answers until input ends. Writes nothing to standard output but messages. `pipe` is for
+/// trying it out with a test server.
+pub fn run(pipe: Option<&str>) -> io::Result<()> {
+    let mut server = Server { pipe: pipe.unwrap_or(PIPE).into(), client: None };
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        // Some programs start what they write with a byte order mark.
+        let line = line.trim_start_matches('\u{feff}');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match Value::parse(line) {
+            Ok(message) => server.answer(&message),
+            Err(e) => Some(failure(Value::Null, PARSE_ERROR, &e)),
+        };
+        if let Some(reply) = reply {
+            writeln!(out, "{}", reply.compact())?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+struct Server {
+    pipe: String,
+    /// Kept between searches, and made again if the service was restarted.
+    client: Option<Client>,
+}
+
+fn success(id: Value, result: Value) -> Value {
+    object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)])
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Value {
+    let error = object([("code", Value::Number(code.to_string())), ("message", message.into())]);
+    object([("jsonrpc", "2.0".into()), ("id", id), ("error", error)])
+}
+
+impl Server {
+    /// `None` for notifications, and for replies to requests this never makes.
+    fn answer(&mut self, message: &Value) -> Option<Value> {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            let is_reply = message.get("result").is_some() || message.get("error").is_some();
+            return (!is_reply).then(|| failure(Value::Null, INVALID_REQUEST, "not a request"));
+        };
+        let id = message.get("id")?.clone();
+        let params = message.get("params").cloned().unwrap_or(Value::Object(Vec::new()));
+        Some(match method {
+            "initialize" => success(id, initialized(&params)),
+            "ping" => success(id, Value::Object(Vec::new())),
+            "tools/list" => success(id, object([("tools", Value::Array(vec![search_tool()]))])),
+            "tools/call" => match params.get("name").and_then(Value::as_str) {
+                Some("search") => {
+                    let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
+                    success(id, self.search(&arguments))
+                }
+                _ => failure(id, INVALID_PARAMS, "there is no such tool"),
+            },
+            _ => failure(id, NO_SUCH_METHOD, "unknown method"),
+        })
+    }
+
+    fn search(&mut self, arguments: &Value) -> Value {
+        let text = |text: String, error: bool| {
+            let content = object([("type", "text".into()), ("text", text.into())]);
+            object([("content", Value::Array(vec![content])), ("isError", error.into())])
+        };
+        let request = match Request::parse(arguments) {
+            Ok(r) => r,
+            Err(e) => return text(e, true),
+        };
+        let hidden = if Config::load().claude_everywhere { Vec::new() } else { hidden_drives() };
+        let query = request.query_without(&hidden);
+        let mut result = self.ask(&query, &request);
+        // The service may have been restarted since the last search.
+        if result.is_err() && self.client.is_none() {
+            result = self.ask(&query, &request);
+        }
+        match result {
+            Ok((found, rows)) => text(describe(&request, &found, &rows, &hidden), found.problem.is_some()),
+            Err(e) => text(format!("issai could not search: {e}"), true),
+        }
+    }
+
+    fn ask(&mut self, query: &str, request: &Request) -> io::Result<(Found, Vec<Row>)> {
+        let client = match &mut self.client {
+            Some(c) => c,
+            None => self.client.insert(Client::connect(&self.pipe)?),
+        };
+        let answer = client.search_sorted(query, request.sort, request.descending, &[]).and_then(|found| {
+            let rows = if found.problem.is_some() { Vec::new() } else { client.rows(0, request.limit as u32)? };
+            Ok((found, rows))
+        });
+        if answer.is_err() {
+            self.client = None;
+        }
+        answer
+    }
+}
+
+fn initialized(params: &Value) -> Value {
+    // Only tools are offered, and those have not changed since the first version: whichever the
+    // client speaks will do.
+    let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
+    let info = object([("name", NAME.into()), ("version", env!("CARGO_PKG_VERSION").into())]);
+    let instructions = "issai keeps an index of every file and folder name on this computer's NTFS drives, kept \
+        up to date, and its search tool answers in milliseconds. Use it first, instead of Glob, dir /s, \
+        Get-ChildItem -Recurse or find, whenever you need to locate files or folders by name, extension, size or \
+        date modified: anywhere on the computer, under a large folder, outside the current project, or when you do \
+        not know where something is. Examples: the largest files under a folder, files changed in the last week, \
+        where a project or file lives. It only lists names and never opens files, so it needs no access to the \
+        folders it searches.";
+    object([
+        ("protocolVersion", version.into()),
+        ("capabilities", object([("tools", object([("listChanged", false.into())]))])),
+        ("serverInfo", info),
+        ("instructions", instructions.into()),
+    ])
+}
+
+fn search_tool() -> Value {
+    // Continued lines are joined, so that every line is one item.
+    let syntax = HELP.replace("\n\t", " ").replace('\t', " = ");
+    let description = format!(
+        "Find files and folders anywhere on this computer by name, instantly, from an index of all NTFS drives \
+         that is kept up to date as files change. Use this instead of dir /s, Get-ChildItem -Recurse, find or \
+         globbing whenever you need to locate files outside the current folder or do not know where they are. \
+         Returns full paths with size and date modified, and how many matched in all. It only lists names and \
+         never opens files, so it is meant for looking anywhere, also outside the folders you work in.\n\n\
+         How searches work:\n\
+         - A plain word matches the file or folder's own NAME only, anywhere in it, ignoring case. Its folders do \
+         not count. Spaces mean every word must match: report .pdf finds names containing both.\n\
+         - To search inside a folder, add a separate term with a backslash: such terms match the full path. \
+         \\issai\\ changelog finds names containing changelog inside a folder named exactly issai; \
+         issai\\ changelog, inside any folder whose name ends in issai; C:\\Users\\ .pdf, anywhere under C:\\Users. \
+         Keep a space between the folder and the name (not issai\\changelog, which is much slower).\n\
+         - So never put a project or folder name in as a plain word: issai changelog finds nothing for \
+         H:\\repo\\issai\\CHANGELOG.md, but \\issai\\ changelog finds it.\n\
+         - parent:C:\\dir lists what is directly in a folder; in:C:\\dir, everything under it. \
+         %USERPROFILE%, other environment variables and ~ work in paths.\n\
+         - Wildcards: *.rs matches whole names; with a folder, src/**/*.rs or C:\\Users\\*\\Downloads\\*.pdf. \
+         Choices: *.{{jpg,png}}. Regular expressions only after regex:, on the name: regex:^report.*\\d{{4}}\\.pdf$ \
+         (path:regex: matches the full path, but is slow).\n\
+         - Exclude with ! (or NOT), not with -: a leading - is part of the name. OR and | mean either.\n\
+         - Only the date modified is known (dm:), not created or accessed. Sizes are in bytes in the results.\n\
+         - One search with part of the name plus a folder term is usually enough. With too many matches, add \
+         terms instead of asking for more results; with none, drop a word or turn it into a folder term.\n\n\
+         Full syntax:\n{syntax}"
+    );
+    let string = |text: &str| object([("type", "string".into()), ("description", text.into())]);
+    let limit = object([
+        ("type", "integer".into()),
+        ("minimum", 1u64.into()),
+        ("maximum", MAX_LIMIT.into()),
+        ("default", DEFAULT_LIMIT.into()),
+        ("description", "How many results to list.".into()),
+    ]);
+    let sorts = ["name", "size", "modified", "path"].map(Value::from).to_vec();
+    let sort = object([
+        ("type", "string".into()),
+        ("enum", Value::Array(sorts)),
+        ("default", "name".into()),
+        ("description", "What to sort by.".into()),
+    ]);
+    let descending = object([
+        ("type", "boolean".into()),
+        ("default", false.into()),
+        ("description", "Largest or newest first, for example with sort size or modified.".into()),
+    ]);
+    let properties = object([
+        (
+            "query",
+            string(
+                r"What to search for, such as: report .pdf, or: ext:png dm:today, or: \issai\ changelog, or: C:\Users\ budget",
+            ),
+        ),
+        ("limit", limit),
+        ("sort", sort),
+        ("descending", descending),
+    ]);
+    let schema = object([
+        ("type", "object".into()),
+        ("properties", properties),
+        ("required", Value::Array(vec!["query".into()])),
+        ("additionalProperties", false.into()),
+    ]);
+    let annotations = object([
+        ("title", "Search files by name".into()),
+        ("readOnlyHint", true.into()),
+        ("openWorldHint", false.into()),
+    ]);
+    object([
+        ("name", "search".into()),
+        ("title", "Search files by name".into()),
+        ("description", description.into()),
+        ("inputSchema", schema),
+        ("annotations", annotations),
+    ])
+}
+
+#[derive(Debug, PartialEq)]
+struct Request {
+    query: String,
+    limit: u64,
+    sort: Sort,
+    descending: bool,
+}
+
+impl Request {
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let query = arguments.get("query").and_then(Value::as_str).ok_or("query is missing")?;
+        let limit = match arguments.get("limit") {
+            None | Some(Value::Null) => DEFAULT_LIMIT,
+            // Also "50" and 50.0, which some clients send.
+            Some(n) => n
+                .as_str()
+                .map(str::trim)
+                .or(if let Value::Number(n) = n { Some(n.as_str()) } else { None })
+                .and_then(|n| n.parse::<f64>().ok())
+                .filter(|n| n.fract() == 0.0 && (1.0..=MAX_LIMIT as f64).contains(n))
+                .ok_or("limit must be a whole number from 1 to 500")? as u64,
+        };
+        let sort = match arguments.get("sort").and_then(Value::as_str) {
+            None | Some("name") => Sort::Name,
+            Some("size") => Sort::Size,
+            Some("modified") => Sort::Modified,
+            Some("path") => Sort::Path,
+            Some(_) => return Err("sort must be name, size, modified or path".into()),
+        };
+        let descending = arguments.get("descending").and_then(Value::as_bool).unwrap_or(false);
+        Ok(Self { query: expand(query), limit, sort, descending })
+    }
+
+    /// The search, but never on these drives.
+    fn query_without(&self, hidden: &[char]) -> String {
+        if hidden.is_empty() {
+            return self.query.clone();
+        }
+        let not: String = hidden.iter().map(|l| format!(r" !{l}:\")).collect();
+        // The space ends a regular expression, which would otherwise take in the bracket.
+        format!("<{} >{not}", self.query)
+    }
+}
+
+/// Drives that might be encrypted or removed. Encryption itself can only be detected with
+/// administrator rights, so this goes by the kind of drive, as the service does by default.
+fn hidden_drives() -> Vec<char> {
+    let system = admin::system_letter();
+    let drives = volume::drives().into_iter().filter(|d| d.kind == volume::Kind::Ntfs && d.letter != system);
+    drives.filter(|d| volume::check_internal(d).is_err()).map(|d| d.letter).collect()
+}
+
+/// Whether a search that found nothing may have named a folder as if it were part of the name.
+fn looks_like_folders(query: &str) -> bool {
+    let either = query.split_whitespace().any(|w| w == "OR");
+    let words = query.split_whitespace().filter(|w| !["AND", "NOT"].contains(w));
+    let plain = words.filter(|w| w.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)));
+    !either && plain.count() >= 2 && !query.contains(['\\', '/', ':', '|', '<', '!'])
+}
+
+/// Whether a search that found nothing looks like a regular expression written without regex:.
+fn looks_like_regex(query: &str) -> bool {
+    !query.contains("regex:")
+        && (query.contains(".*")
+            || query.contains("\\.")
+            || query.ends_with('$')
+            || query.contains("$ ")
+            || query.starts_with('^'))
+}
+
+/// What Claude may write for the user's folders: the service runs as another account, so it
+/// cannot know them. %NAME% for environment variables, and ~ at the start of a path.
+fn expand(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(start) = rest.find('%') {
+        out += &rest[..start];
+        let after = &rest[start + 1..];
+        let value = after.find('%').and_then(|end| Some((end, std::env::var(&after[..end]).ok()?)));
+        match value {
+            Some((end, value)) if end > 0 => {
+                out += value.trim_end_matches('\\');
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out += rest;
+    let Some(home) = std::env::var("USERPROFILE").ok() else { return out };
+    let mut expanded = String::with_capacity(out.len());
+    let mut previous = ' ';
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        let at_start = previous.is_whitespace() || "!<|\":".contains(previous);
+        if c == '~' && at_start && chars.peek().is_none_or(|n| *n == '\\' || *n == '/' || n.is_whitespace()) {
+            expanded += home.trim_end_matches('\\');
+        } else {
+            expanded.push(c);
+        }
+        previous = c;
+    }
+    expanded
+}
+
+fn describe(request: &Request, found: &Found, rows: &[Row], hidden: &[char]) -> String {
+    if let Some(problem) = &found.problem {
+        return format!("issai did not understand the search: {problem}");
+    }
+    let mut out = match found.count {
+        0 if looks_like_folders(&request.query) => "Nothing matches. Every plain word must be part of the file's \
+            own name; if one is the name of a folder, write it as a folder term, like \\name\\ ."
+            .to_string(),
+        0 if looks_like_regex(&request.query) => {
+            "Nothing matches. Regular expressions only work after regex:, as in regex:^report.*\\.pdf$ .".to_string()
+        }
+        0 => "Nothing matches.".to_string(),
+        1 => "1 match.".to_string(),
+        n if n as usize > rows.len() => format!("{n} matches; the first {} are listed.", rows.len()),
+        n => format!("{n} matches."),
+    };
+    if !found.indexing.is_empty() {
+        out += &format!(" Not searched yet, because they are still being indexed: {}.", found.indexing.trim());
+    }
+    if !hidden.is_empty() {
+        let drives: Vec<String> = hidden.iter().map(|l| format!("{l}:")).collect();
+        out += &format!(" Left out, as set in issai's options: {}.", drives.join(" "));
+    }
+    if rows.is_empty() {
+        return out;
+    }
+    let order = match request.sort {
+        Sort::Name => "name",
+        Sort::Size => "size",
+        Sort::Modified => "date modified",
+        Sort::Path => "path",
+    };
+    let direction = if request.descending { ", descending" } else { "" };
+    out += &format!(" By {order}{direction}. Folders end in \\.\nsize in bytes | modified (local time) | path\n");
+    for row in rows {
+        let mut path = String::from_utf16_lossy(&full_path(&row.folder, &row.name));
+        let size = if row.meta.is_dir {
+            path.push('\\');
+            "-".to_string()
+        } else {
+            row.meta.size.to_string()
+        };
+        let modified = local_time(row.meta.modified).map_or("-".to_string(), |t| {
+            format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+        });
+        out += &format!("{size} | {modified} | {path}\n");
+    }
+    out
+}
+
+// ---- adding issai to Claude, and taking it out again
+
+/// Where issai is now added or taken out, and what did not work.
+#[derive(Default)]
+pub struct Outcome {
+    pub changed: Vec<&'static str>,
+    pub problems: Vec<String>,
+}
+
+/// Adds the installed issai to Claude Code and Claude Desktop, or removes it, wherever they are
+/// installed for this user.
+pub fn connect(on: bool) -> Outcome {
+    let mut outcome = Outcome::default();
+    let program = match service::program_dir() {
+        Ok(dir) => dir.join("issai.exe"),
+        Err(e) => {
+            outcome.problems.push(e.to_string());
+            return outcome;
+        }
+    };
+    let mut note = |app: &'static str, result: io::Result<bool>| match result {
+        Ok(true) if !outcome.changed.contains(&app) => outcome.changed.push(app),
+        Ok(_) => {}
+        Err(e) => outcome.problems.push(format!("{app}: {e}")),
+    };
+    // With administrator rights, nothing that the user alone can replace should be started.
+    if !admin::is_elevated() {
+        note("Claude Code", claude_code(on, &program));
+    }
+    for settings in desktop_settings() {
+        note("Claude Desktop", claude_desktop(on, &program, &settings));
+    }
+    outcome
+}
+
+/// Whether Claude Code was found.
+fn claude_code(on: bool, program: &Path) -> io::Result<bool> {
+    let Some(claude) = find_claude() else { return Ok(false) };
+    // Fails harmlessly when it is not there; adding would fail if it were.
+    let _ = run_hidden(&claude, &["mcp", "remove", "--scope", "user", NAME].map(OsStr::new));
+    if on {
+        let add = ["mcp", "add", "--scope", "user", NAME, "--"].map(OsStr::new);
+        run_hidden(&claude, &[&add[..], &[program.as_os_str(), OsStr::new(COMMAND)]].concat())?;
+    }
+    Ok(true)
+}
+
+fn find_claude() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    // Where its own installer puts it, in case PATH has not caught up.
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        dirs.push(PathBuf::from(home).join(r".local\bin"));
+    }
+    ["claude.exe", "claude.cmd"]
+        .iter()
+        .find_map(|name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file() && p.is_absolute()))
+}
+
+fn run_hidden(program: &Path, args: &[&OsStr]) -> io::Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err(io::Error::other("claude did not answer"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut said = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut said);
+    }
+    Err(io::Error::other(Some(said.trim()).filter(|s| !s.is_empty()).unwrap_or("claude failed").to_string()))
+}
+
+/// Claude Desktop's settings files that exist, or would if it is installed but was never set up.
+fn desktop_settings() -> Vec<PathBuf> {
+    const FILE: &str = "claude_desktop_config.json";
+    let mut found = Vec::new();
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let dir = PathBuf::from(roaming).join("Claude");
+        if dir.is_dir() {
+            found.push(dir.join(FILE));
+        }
+    }
+    // The Microsoft Store version keeps its own copy of that folder.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let packages = fs::read_dir(PathBuf::from(local).join("Packages")).into_iter().flatten().flatten();
+        for package in packages.filter(|p| p.file_name().to_string_lossy().starts_with("Claude_")) {
+            let dir = package.path().join(r"LocalCache\Roaming\Claude");
+            if dir.is_dir() {
+                found.push(dir.join(FILE));
+            }
+        }
+    }
+    found
+}
+
+/// Whether issai is in Claude Desktop now, or was taken out. Only writes when something changes.
+fn claude_desktop(on: bool, program: &Path, settings: &Path) -> io::Result<bool> {
+    let text = match fs::read_to_string(settings) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && on => "{}".into(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // Some editors start the file with a byte order mark.
+    let mut all = Value::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| io::Error::other(format!("{} is not valid JSON ({e}); it was left alone", settings.display())))?;
+    if !matches!(all, Value::Object(_)) {
+        return Err(io::Error::other(format!("{} is not a JSON object; it was left alone", settings.display())));
+    }
+    let mut servers = all.get("mcpServers").cloned().unwrap_or(Value::Object(Vec::new()));
+    if !matches!(servers, Value::Object(_)) {
+        return Err(io::Error::other("its mcpServers is not a JSON object; it was left alone"));
+    }
+    let before = servers.clone();
+    if on {
+        let entry =
+            object([("command", program.display().to_string().into()), ("args", Value::Array(vec![COMMAND.into()]))]);
+        servers.set(NAME, entry);
+    } else {
+        servers.remove(NAME);
+    }
+    if servers == before {
+        // Taking out what was never there is no news.
+        return Ok(on);
+    }
+    all.set("mcpServers", servers);
+    let temp = settings.with_extension("json.issai");
+    fs::write(&temp, all.pretty() + "\n")?;
+    fs::rename(&temp, settings)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipe::{Fixed, Server as PipeServer};
+    use crate::results::tests::volume;
+    use crate::state::Shared;
+
+    fn call(server: &mut Server, line: &str) -> Value {
+        server.answer(&Value::parse(line).unwrap()).unwrap()
+    }
+
+    fn text_of(reply: &Value) -> (String, bool) {
+        let result = reply.get("result").unwrap();
+        let content = &result.get("content").unwrap();
+        let Value::Array(items) = content else { panic!() };
+        (items[0].get("text").unwrap().as_str().unwrap().into(), result.get("isError").unwrap().as_bool().unwrap())
+    }
+
+    #[test]
+    fn answers_claude() {
+        let pipe = format!(r"\\.\pipe\issai-test-{}-mcp", std::process::id());
+        let names: Vec<String> = (0..300).map(|i| format!("Файл {i:03}.txt")).collect();
+        let volumes: Vec<std::sync::Arc<Shared>> = vec![volume("C:", &names), volume("K:", &names)];
+        let _pipe = PipeServer::start(&pipe, Fixed(volumes)).unwrap();
+        let mut server = Server { pipe: pipe.clone(), client: None };
+
+        let hello = call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        );
+        let result = hello.get("result").unwrap();
+        assert_eq!(result.get("protocolVersion").unwrap().as_str(), Some("2025-11-25"));
+        assert!(result.get("capabilities").unwrap().get("tools").is_some());
+        assert_eq!(hello.get("id"), Some(&Value::Number("1".into())));
+        assert!(
+            server
+                .answer(&Value::parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap())
+                .is_none()
+        );
+
+        let tools = call(&mut server, r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#);
+        let listed = tools.get("result").unwrap().get("tools").unwrap().compact();
+        assert!(listed.contains(r#""name":"search""#) && listed.contains("ext:jpg;png"));
+
+        let (text, error) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"файл 00","limit":3,"sort":"size","descending":true}}}"#,
+        ));
+        assert!(!error);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].ends_with(" matches; the first 3 are listed. By size, descending. Folders end in \\."),
+            "{text}"
+        );
+        assert_eq!((lines.len(), lines[1]), (5, "size in bytes | modified (local time) | path"));
+        let sizes: Vec<u64> = lines[2..].iter().map(|l| l.split(" | ").next().unwrap().parse().unwrap()).collect();
+        assert!(sizes.is_sorted_by(|a, b| a >= b), "{text}");
+        assert!(lines[2].contains(r" | C:\dir\Файл ") && lines[3].contains(r" | K:\dir\Файл "), "{text}");
+
+        let (text, error) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"size:big"}}}"#,
+        ));
+        assert!(error && text.contains("did not understand"), "{text}");
+        let (text, error) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"limit":0,"query":"x"}}}"#,
+        ));
+        assert!(error && text.contains("limit"), "{text}");
+        let (text, _) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search","arguments":{"query":"zzz"}}}"#,
+        ));
+        assert_eq!(text, "Nothing matches.");
+        let (text, _) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search","arguments":{"query":"dir файл"}}}"#,
+        ));
+        assert!(text.starts_with("Nothing matches. Every plain word") && text.ends_with(r"\name\ ."), "{text}");
+        assert!(!looks_like_folders(r"\dir\ файл") && !looks_like_folders("ext:png x") && !looks_like_folders("x"));
+        let (text, _) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search","arguments":{"query":"\\dir\\ файл 001"}}}"#,
+        ));
+        assert!(text.starts_with("2 matches."), "{text}");
+
+        // Leaving drives out.
+        let request = Request::parse(&Value::parse(r#"{"query":"007|008"}"#).unwrap()).unwrap();
+        let query = request.query_without(&['K']);
+        assert_eq!(query, r"<007|008 > !K:\");
+        let mut client = Client::connect(&pipe).unwrap();
+        assert_eq!(client.search(&request.query).unwrap().count, 4);
+        assert_eq!(client.search(&query).unwrap().count, 2);
+        assert!(client.rows(0, 9).unwrap().iter().all(|r| r.folder.starts_with(b"C:")));
+
+        let unknown = call(&mut server, r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#);
+        assert_eq!(unknown.get("error").unwrap().get("code"), Some(&Value::Number("-32601".into())));
+        let wrong = call(&mut server, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm"}}"#);
+        assert!(wrong.get("error").is_some());
+        assert!(server.answer(&Value::parse(r#"{"jsonrpc":"2.0","id":8,"result":{}}"#).unwrap()).is_none());
+    }
+
+    #[test]
+    fn takes_what_claude_may_write() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        let windows = std::env::var("WINDIR").unwrap();
+        assert_eq!(expand(r"~\Downloads\ .pdf"), format!(r"{home}\Downloads\ .pdf"));
+        assert_eq!(expand("in:~/x !~ a~b ~"), format!("in:{home}/x !{home} a~b {home}"));
+        assert_eq!(
+            expand(r"%WINDIR%\ %windir% 100% %NOPE_NOT_SET% %"),
+            format!(r"{windows}\ {windows} 100% %NOPE_NOT_SET% %")
+        );
+        let parse = |json: &str| Request::parse(&Value::parse(json).unwrap());
+        assert_eq!(parse(r#"{"query":"x","limit":"7"}"#).unwrap().limit, 7);
+        assert_eq!(parse(r#"{"query":"x","limit":7.0}"#).unwrap().limit, 7);
+        assert!(parse(r#"{"query":"x","limit":7.5}"#).is_err());
+        assert!(parse(r#"{"query":"x","limit":"lots"}"#).is_err());
+        assert!(parse(r#"{"limit":3}"#).is_err());
+        assert!(looks_like_regex(r".*\.rs$") && looks_like_regex("^main") && !looks_like_regex(r"regex:^a\.b"));
+        assert!(!looks_like_folders("a OR b") && looks_like_folders("issai changelog"));
+        let request = parse(r#"{"query":"regex:a|b"}"#).unwrap();
+        assert_eq!(request.query_without(&['K']), r"<regex:a|b > !K:\");
+        assert!(crate::query::Query::new(&request.query_without(&['K'])).problem.is_none());
+    }
+
+    #[test]
+    fn says_when_the_service_is_missing() {
+        let mut server = Server { pipe: r"\\.\pipe\issai-test-nobody-here".into(), client: None };
+        let (text, error) = text_of(&call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}"#,
+        ));
+        assert!(error && text.contains("not running"), "{text}");
+    }
+
+    /// Needs Claude Code; uses a settings folder of its own.
+    #[test]
+    #[ignore]
+    fn adds_itself_to_claude_code() {
+        let dir = std::env::temp_dir().join(format!("issai-test-{}-claude", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &dir) };
+        let program = Path::new(r"C:\Program Files\issai\issai.exe");
+        let settings = || Value::parse(&fs::read_to_string(dir.join(".claude.json")).unwrap()).unwrap();
+        assert!(claude_code(true, program).unwrap());
+        assert!(claude_code(true, program).unwrap(), "again");
+        let entry = settings().get("mcpServers").unwrap().get(NAME).unwrap().clone();
+        assert_eq!(entry.get("command").unwrap().as_str(), Some(r"C:\Program Files\issai\issai.exe"));
+        assert_eq!(entry.get("args").unwrap().compact(), r#"["mcp"]"#);
+        assert!(claude_code(false, program).unwrap());
+        assert!(settings().get("mcpServers").unwrap().get(NAME).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edits_desktop_settings() {
+        let dir = std::env::temp_dir().join(format!("issai-test-{}-desktop", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude_desktop_config.json");
+        let program = Path::new(r"C:\Program Files\issai\issai.exe");
+        fs::write(
+            &file,
+            "\u{feff}{\n  \"mcpServers\": {\"other\": {\"command\": \"x\"}},\n  \"preferences\": {\"n\": 1.50}\n}",
+        )
+        .unwrap();
+        assert!(claude_desktop(true, program, &file).unwrap());
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(claude_desktop(true, program, &file).unwrap(), "already there");
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), written, "left alone");
+        let v = Value::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+        let entry = v.get("mcpServers").unwrap().get("issai").unwrap();
+        assert_eq!(entry.get("command").unwrap().as_str(), Some(r"C:\Program Files\issai\issai.exe"));
+        assert_eq!(v.get("preferences").unwrap().compact(), r#"{"n":1.50}"#);
+        assert!(claude_desktop(false, program, &file).unwrap());
+        let v = Value::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v.get("mcpServers").unwrap().compact(), r#"{"other":{"command":"x"}}"#);
+
+        fs::write(&file, "{ not json").unwrap();
+        assert!(claude_desktop(true, program, &file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+        fs::remove_file(&file).unwrap();
+        assert!(!claude_desktop(false, program, &file).unwrap());
+        assert!(!file.exists());
+        assert!(claude_desktop(true, program, &file).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

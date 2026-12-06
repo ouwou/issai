@@ -636,7 +636,13 @@ impl App {
         unsafe {
             let now = {
                 let c = self.config.borrow();
-                Choices { hotkey: c.hotkey, background: c.background, startup: tray::starts_with_windows() }
+                Choices {
+                    hotkey: c.hotkey,
+                    background: c.background,
+                    startup: tray::starts_with_windows(),
+                    claude: c.claude,
+                    claude_everywhere: c.claude_everywhere,
+                }
             };
             // Otherwise pressing the current hotkey would hide the window instead.
             UnregisterHotKey(self.window.get(), HOTKEY);
@@ -650,6 +656,11 @@ impl App {
                     let mut config = self.config.borrow_mut();
                     config.hotkey = c.hotkey;
                     config.background = c.background;
+                    config.claude = c.claude;
+                    config.claude_everywhere = c.claude_everywhere;
+                }
+                if c.claude != now.claude {
+                    connect_claude(c.claude);
                 }
                 if c.startup != now.startup {
                     tray::start_with_windows(c.startup);
@@ -1648,6 +1659,34 @@ impl App {
             ReleaseDC(null_mut(), screen);
         }
     }
+}
+
+/// Adds issai to Claude or takes it out, in the background because Claude Code takes a moment.
+fn connect_claude(on: bool) {
+    std::thread::spawn(move || {
+        let outcome = crate::mcp::connect(on);
+        let text = if !outcome.problems.is_empty() {
+            outcome.problems.join("\n")
+        } else if !on {
+            return;
+        } else if outcome.changed.is_empty() {
+            "Neither Claude Code nor Claude Desktop was found for this account. Once one of them is installed, \
+             turn this off and on again."
+                .into()
+        } else {
+            let when: Vec<&str> = [
+                ("Claude Code", "Claude Code in new conversations"),
+                ("Claude Desktop", "Claude Desktop once it is restarted"),
+            ]
+            .iter()
+            .filter(|(app, _)| outcome.changed.contains(app))
+            .map(|(_, when)| *when)
+            .collect();
+            format!("Claude can now search with issai: {}.", when.join(", and "))
+        };
+        let icon = if outcome.problems.is_empty() { MB_ICONINFORMATION } else { MB_ICONWARNING };
+        unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide(TITLE).as_ptr(), icon | MB_SETFOREGROUND) };
+    });
 }
 
 fn terminated(rows: Vec<(Vec<u16>, Vec<u16>)>) -> Vec<Vec<u16>> {

@@ -30,6 +30,9 @@ do {
     $found = & "$dir\issai.exe" find notepad.exe
 } until ("$found" -match 'System32\\notepad\.exe' -or (Get-Date) -gt $deadline)
 Confirm-That 'it finds a file' ("$found" -match 'System32\\notepad\.exe')
+$asked = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"notepad.exe"}}}'
+$answer = $asked | & "$dir\issai.exe" mcp
+Confirm-That 'Claude can search' ("$answer" -match 'System32\\\\notepad\.exe')
 
 # As Settings does it.
 Invoke-Expression "& $((Get-ItemProperty $app).UninstallString)"

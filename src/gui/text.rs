@@ -101,21 +101,26 @@ impl Formats {
     }
 }
 
-/// Short local date and time.
-pub fn date(unix: u32) -> String {
+/// In this computer's time zone. `None` for 0, which means unknown.
+pub fn local_time(unix: u32) -> Option<SYSTEMTIME> {
     if unix == 0 {
-        return String::new();
+        return None;
     }
     let ticks = (unix as u64 + 11_644_473_600) * 10_000_000;
     let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     unsafe {
         let mut system: SYSTEMTIME = std::mem::zeroed();
         let mut local: SYSTEMTIME = std::mem::zeroed();
-        if FileTimeToSystemTime(&utc, &mut system) == 0
-            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &system, &mut local) == 0
-        {
-            return String::new();
-        }
+        let ok = FileTimeToSystemTime(&utc, &mut system) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &system, &mut local) != 0;
+        ok.then_some(local)
+    }
+}
+
+/// Short local date and time.
+pub fn date(unix: u32) -> String {
+    let Some(local) = local_time(unix) else { return String::new() };
+    unsafe {
         let null = std::ptr::null();
         let mut buf = [0u16; 64];
         let n = GetDateFormatEx(null, DATE_SHORTDATE, &local, null, buf.as_mut_ptr(), 64, null);

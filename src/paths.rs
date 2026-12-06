@@ -51,8 +51,10 @@ impl Memo {
                 _ => break 0,
             }
         };
+        // Enough of each folder's path for either text.
+        let needed = term.whole.len.max(term.split.as_ref().map_or(0, |s| s.0.len));
         for &folder in chain.iter().rev() {
-            let text = tail(state, prefix, folder, term.whole.len);
+            let text = tail(state, prefix, folder, needed);
             flags = KNOWN | (flags & CONTAINS);
             if term.whole.is_in(&text) {
                 flags |= CONTAINS;

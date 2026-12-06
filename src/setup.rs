@@ -7,9 +7,10 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_SETFOREGROUND, MessageBoxW};
 
-use crate::admin;
+use crate::gui::config::Config;
 use crate::gui::{TITLE, wide};
 use crate::service::{self, Program};
+use crate::{admin, mcp};
 
 /// For scripts: shows nothing and does not open issai afterwards.
 const QUIET: &str = "/quiet";
@@ -45,6 +46,16 @@ pub fn run(console: &Program, window: &Program) -> ExitCode {
                 }
                 return ExitCode::FAILURE;
             }
+        }
+    }
+    // As the user, who may have turned it off before.
+    if Config::load().claude {
+        let outcome = mcp::connect(true);
+        if !outcome.problems.is_empty() {
+            say(
+                &format!("issai was installed, but Claude cannot use it yet:\n\n{}", outcome.problems.join("\n")),
+                quiet,
+            );
         }
     }
     if !quiet && let Err(e) = open_window() {

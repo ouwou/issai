@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use crate::fold;
 use crate::index::Meta;
+use crate::regex::Regex;
 
 const MAX_LEAVES: usize = 64;
 const MAX_DEPTH: usize = 32;
@@ -246,6 +247,8 @@ pub enum Leaf {
     Extension(Vec<Vec<u8>>),
     Path(PathTerm),
     PathGlob(Glob),
+    Regex(Regex),
+    PathRegex(Regex),
     /// Inclusive. Files only.
     Size(u64, u64),
     /// From, and up to but not including.
@@ -368,6 +371,7 @@ impl Leaf {
             Leaf::Name { id, .. } if known == Some(*id) => Yes,
             Leaf::Name { term, .. } => term.is_in(name).into(),
             Leaf::Glob(g) => g.matches(name).into(),
+            Leaf::Regex(r) => r.is_match(name).into(),
             Leaf::Extension(list) => {
                 let ext = match name.iter().rposition(|&b| b == b'.') {
                     Some(dot) => &name[dot + 1..],
@@ -392,6 +396,7 @@ impl Leaf {
                     }
             }
             Leaf::PathGlob(g) => g.matches(&c.full_path()),
+            Leaf::PathRegex(r) => r.is_match(&c.full_path()),
             Leaf::Size(lo, hi) => {
                 let m = c.meta();
                 !m.is_dir && (*lo..=*hi).contains(&m.size)
@@ -538,18 +543,31 @@ impl Parser<'_> {
     fn any_of(&mut self, depth: usize) -> Result<Option<Expr>, String> {
         let mut any = Vec::new();
         loop {
+            self.skip_word("AND");
             any.extend(self.item(depth)?);
             self.rest = self.rest.trim_start();
-            let Some(rest) = self.rest.strip_prefix('|') else { return Ok(group(any, Expr::Or)) };
+            let rest = self.rest.strip_prefix('|');
+            let Some(rest) = rest.or_else(|| after_word(self.rest, "OR")) else { return Ok(group(any, Expr::Or)) };
             self.rest = rest.trim_start();
         }
+    }
+
+    fn skip_word(&mut self, word: &str) -> bool {
+        self.rest = self.rest.trim_start();
+        let Some(rest) = after_word(self.rest, word) else { return false };
+        self.rest = rest.trim_start();
+        true
     }
 
     /// `None` for things still being typed, which should not limit the results yet.
     fn item(&mut self, depth: usize) -> Result<Option<Expr>, String> {
         let mut negate = false;
-        while let Some(rest) = self.rest.strip_prefix('!') {
-            self.rest = rest.trim_start();
+        loop {
+            if let Some(rest) = self.rest.strip_prefix('!') {
+                self.rest = rest.trim_start();
+            } else if !self.skip_word("NOT") {
+                break;
+            }
             negate = !negate;
         }
         let expr = if let Some(rest) = self.rest.strip_prefix('<') {
@@ -580,6 +598,8 @@ impl Parser<'_> {
                 _ if quoted => out.push(c),
                 // Comparisons such as size:>1mb, as opposed to brackets.
                 '<' | '>' if out.ends_with(':') => out.push(c),
+                // Regular expressions have their own use for these.
+                '|' | '<' | '>' if is_regex(&out) => out.push(c),
                 c if c.is_whitespace() || "|<>".contains(c) => {
                     end = i;
                     break;
@@ -624,18 +644,41 @@ impl Parser<'_> {
             "exe" => self.with(extensions(EXECUTABLE), value, inner_quote, m),
             "zip" | "archive" => self.with(extensions(ARCHIVE), value, inner_quote, m),
             "file" | "files" => self.with(Leaf::Folder(false), value, inner_quote, m),
-            "folder" | "folders" => self.with(Leaf::Folder(true), value, inner_quote, m),
+            "folder" | "folders" | "dir" | "dirs" | "directory" | "directories" => {
+                self.with(Leaf::Folder(true), value, inner_quote, m)
+            }
+            "type" | "kind" => match value.to_lowercase().as_str() {
+                "" => Ok(None),
+                kind @ ("file" | "files" | "folder" | "folders" | "dir" | "dirs" | "directory" | "directories"
+                | "audio" | "video" | "pic" | "picture" | "image" | "doc" | "document" | "exe" | "zip"
+                | "archive") => self.leaf(&format!("{kind}:"), None, m),
+                "executable" => self.leaf("exe:", None, m),
+                _ => self.leaf(&format!("ext:{value}"), None, m),
+            },
+            "name" | "filename" | "nopath" => self.leaf(value, inner_quote, m),
+            "regex" | "rx" => {
+                let regex = Regex::new(value, m.case)?;
+                one(if m.path { Leaf::PathRegex(regex) } else { Leaf::Regex(regex) })
+            }
+            "parent" | "infolder" => self.parent(value),
+            "in" | "under" | "within" => match folder_text(value)? {
+                Some(folder) => Ok(self.text(&folder, Modifiers { path: true, ..m })),
+                None => Ok(None),
+            },
+            "dc" | "created" | "datecreated" | "da" | "accessed" | "dateaccessed" => {
+                Err("only the date modified is known; use dm:".into())
+            }
             "size" => match size_range(value)? {
                 Some((lo, hi)) => one(Leaf::Size(lo, hi)),
                 None => Ok(None),
             },
-            "dm" | "datemodified" => match date_range(value, self.clock)? {
+            "dm" | "datemodified" | "modified" | "date" | "mtime" => match date_range(value, self.clock)? {
                 Some((lo, hi)) => one(Leaf::Modified(lo, hi)),
                 None => Ok(None),
             },
             "path" => self.leaf(value, inner_quote, Modifiers { path: true, ..m }),
             "case" => self.leaf(value, inner_quote, Modifiers { case: true, ..m }),
-            "wfn" | "exact" => self.leaf(value, inner_quote, Modifiers { whole: true, ..m }),
+            "wfn" | "exact" | "wholefilename" => self.leaf(value, inner_quote, Modifiers { whole: true, ..m }),
             "startwith" => self.leaf(value, inner_quote, Modifiers { start: true, ..m }),
             "endwith" => self.leaf(value, inner_quote, Modifiers { end: true, ..m }),
             _ => Err(format!("unknown function \"{function}:\"")),
@@ -651,12 +694,31 @@ impl Parser<'_> {
         Ok(group(all, Expr::And))
     }
 
+    /// Everything directly in a folder.
+    fn parent(&mut self, value: &str) -> Result<Option<Expr>, String> {
+        let Some(folder) = folder_text(value)? else { return Ok(None) };
+        let id = self.path_terms;
+        self.path_terms += 1;
+        // The folder must end with the text, and the name may be anything. Nothing contains a
+        // NUL, so the text is never found anywhere else.
+        let split = Some((Term::new(&folder, false), Term::new("", false)));
+        Ok(Some(Expr::Leaf(Leaf::Path(PathTerm { whole: Term::new("\0", false), split, id }))))
+    }
+
     fn text(&mut self, text: &str, m: Modifiers) -> Option<Expr> {
         if text.is_empty() {
             return None;
         }
+        if let Some(choices) = braces(text) {
+            let any: Vec<Expr> = choices.iter().filter_map(|t| self.text(t, m)).collect();
+            return group(any, Expr::Or);
+        }
         let text = text.replace('/', "\\");
         let is_path = m.path || text.contains('\\');
+        let plain = !(m.whole || m.start || m.end);
+        if is_path && plain && text.contains(['*', '?']) {
+            return Some(self.path_glob(&text, m.case));
+        }
         let pattern = match m {
             Modifiers { whole: true, .. } => text.clone(),
             Modifiers { start: true, .. } => format!("{text}*"),
@@ -681,6 +743,97 @@ impl Parser<'_> {
         // With a separator last, a match within the name is impossible anyway.
         Some(Expr::Leaf(Leaf::Path(PathTerm { whole, split, id })))
     }
+}
+
+impl Parser<'_> {
+    /// A pattern for the full path. The name is checked first, which is quick, and a pattern
+    /// that does not start at a drive may match any folders before it, as in `src\**\*.rs`.
+    fn path_glob(&mut self, text: &str, case: bool) -> Expr {
+        let mut pattern = text.to_string();
+        if pattern.ends_with('\\') {
+            pattern.push('*');
+        }
+        let anchored = pattern.starts_with(['*', '\\']) || pattern.as_bytes().get(1) == Some(&b':');
+        if !anchored {
+            pattern.insert_str(0, "*\\");
+        }
+        // `\**\` stands for any number of folders, none included. Past a few, it means one or more.
+        let mut patterns = vec![pattern.clone()];
+        for _ in 0..3 {
+            patterns = patterns
+                .into_iter()
+                .flat_map(|p| match p.find(r"\**\") {
+                    Some(i) => vec![format!(r"{}\{}", &p[..i], &p[i + 4..]), format!(r"{}\*\{}", &p[..i], &p[i + 4..])],
+                    None => vec![p],
+                })
+                .collect();
+        }
+        let globs: Vec<Expr> = patterns.iter().map(|p| Expr::Leaf(Leaf::PathGlob(Glob::new(p, case)))).collect();
+        let whole = group(globs, Expr::Or).expect("at least one pattern");
+        let name = &pattern[pattern.rfind('\\').map_or(0, |i| i + 1)..];
+        if name.is_empty() || name.chars().all(|c| c == '*') {
+            return whole;
+        }
+        Expr::And(vec![Expr::Leaf(Leaf::Glob(Glob::new(name, case))), whole])
+    }
+}
+
+/// The text after one of the words AND, OR and NOT, which people used to other search languages
+/// type. Only in capitals, which names seldom are.
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    rest.starts_with(char::is_whitespace).then_some(rest)
+}
+
+/// Whether a word being read is a regular expression.
+fn is_regex(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower.starts_with("regex:") || lower.starts_with("rx:") || lower.contains(":regex:") || lower.contains(":rx:")
+}
+
+/// A folder as it ends a folder's path: with a `\` after it, and one before unless it starts
+/// at a drive. Wildcards in front of it change nothing, as in `*\src`.
+fn folder_text(value: &str) -> Result<Option<String>, String> {
+    let mut folder = value.trim().replace('/', "\\").trim_start_matches(['*', '\\']).to_string();
+    if value.trim().starts_with(['\\', '/']) {
+        folder.insert(0, '\\');
+    }
+    if folder.contains(['*', '?']) {
+        return Err("a folder for parent: or in: cannot have wildcards; use a pattern such as src\\**\\*.rs".into());
+    }
+    if folder.trim_matches('\\').is_empty() {
+        return Ok(None);
+    }
+    if !folder.ends_with('\\') {
+        folder.push('\\');
+    }
+    if !folder.starts_with('\\') && folder.as_bytes().get(1) != Some(&b':') {
+        folder.insert(0, '\\');
+    }
+    Ok(Some(folder))
+}
+
+/// The texts that `a{b,c}d` stands for, as in shells. `None` without such braces, or with
+/// too many choices.
+fn braces(text: &str) -> Option<Vec<String>> {
+    let open = text.find('{')?;
+    let close = open + text[open..].find('}')?;
+    let inside = &text[open + 1..close];
+    if !inside.contains(',') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for choice in inside.split(',') {
+        let one = format!("{}{choice}{}", &text[..open], &text[close + 1..]);
+        match braces(&one) {
+            Some(more) => out.extend(more),
+            None => out.push(one),
+        }
+        if out.len() > 32 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn group(mut all: Vec<Expr>, wrap: fn(Vec<Expr>) -> Expr) -> Option<Expr> {
@@ -880,13 +1033,16 @@ fn date_span(s: &str, clock: &Clock) -> Option<(u64, u64)> {
 
 pub const HELP: &str = "\
 abc def\tboth\n\
-abc|def\teither\n\
-!abc\tnot\n\
+abc|def\teither (also OR)\n\
+!abc\tnot (also NOT)\n\
 \"a b\"\texact phrase\n\
 <a|b> c\tgrouping\n\
 * ?\tany text, any one character (matches the whole name)\n\
-\\\ta term with \\ searches the full path, e.g. C:\\Users\\\n\
+{a,b}\tchoices, e.g. *.{jpg,png}\n\
+\\\ta term with \\ searches the full path, e.g. C:\\Users\\ or src\\**\\*.rs\n\
 path:abc\tanywhere in the full path\n\
+parent:C:\\dir in:C:\\dir\tdirectly in a folder, anywhere under it\n\
+regex:^a.*z$\tregular expression on the name; path:regex: for the full path\n\
 ext:jpg;png\textensions\n\
 file: folder:\tonly files, only folders\n\
 audio: video: pic: doc: exe: zip:\tkinds of files\n\
@@ -1015,6 +1171,45 @@ mod tests {
         assert_eq!(hits(r"c:\*song*"), [0, 1]);
         assert_eq!(hits(r"song d:|live\"), [1]);
         assert_eq!(hits(r#""c:\music\song o""#), [0]);
+    }
+
+    #[test]
+    fn what_other_tools_taught_people() {
+        assert_eq!(hits("dir:"), [5, 6]);
+        assert_eq!(hits("directory:music"), [5, 6]);
+        assert_eq!(hits("type:folder"), [5, 6]);
+        assert_eq!(hits("type:file song"), [0, 1]);
+        assert_eq!(hits("kind:audio"), [0, 1]);
+        assert_eq!(hits("type:rs"), [3]);
+        assert_eq!(hits("name:main"), [3]);
+        assert_eq!(hits("modified:2026"), [0, 1, 2]);
+        assert_eq!(hits("song OR main"), [0, 1, 3]);
+        assert_eq!(hits("song AND one"), [0]);
+        assert_eq!(hits("song NOT one"), [1]);
+        assert_eq!(hits("NOT song music"), [5, 6]);
+        assert_eq!(hits("ORANGE"), [] as [usize; 0]);
+        assert_eq!(hits("*.{mp3,flac}"), [0, 1]);
+        assert_eq!(hits("{main,make}*"), [3, 4]);
+        assert_eq!(hits("{GUID}"), [] as [usize; 0]);
+        assert_eq!(hits("src/**/*.rs"), [3]);
+        assert_eq!(hits("**/*.rs"), [3]);
+        assert_eq!(hits(r"music\**"), [0, 1]);
+        assert_eq!(hits(r"c:\music\*.mp3"), [0]);
+        assert_eq!(hits(r"parent:c:\music"), [0]);
+        assert_eq!(hits("parent:music"), [0]);
+        assert_eq!(hits("parent:c:/"), [5]);
+        assert_eq!(hits(r"in:c:\music"), [0, 1]);
+        assert_eq!(hits("infolder:live"), [1]);
+        assert_eq!(hits(r"parent:*\music\live"), [1]);
+        assert_eq!(hits(r"parent:**/live/"), [1]);
+        assert!(query(r"parent:c:\*\live").problem.is_some());
+        assert_eq!(hits(r"regex:^song.*\.(mp3|flac)$"), [0, 1]);
+        assert_eq!(hits(r"regex:\d{4}"), [2]);
+        assert_eq!(hits("regex:^m|^s"), [0, 1, 3, 4, 5, 6]);
+        assert_eq!(hits(r"path:regex:^d:.*\.rs$"), [3]);
+        assert_eq!(hits("case:regex:^S"), [0]);
+        assert!(query("created:today").problem.unwrap().contains("dm:"));
+        assert!(query("regex:[").problem.is_some());
     }
 
     #[test]
