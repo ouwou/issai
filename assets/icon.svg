@@ -1,15 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
 <defs>
-<linearGradient id="p" gradientUnits="userSpaceOnUse" x1="16" y1="16" x2="240" y2="240"><stop offset="0" stop-color="#8466F2"/><stop offset="1" stop-color="#5234C4"/></linearGradient>
-<linearGradient id="c" gradientUnits="userSpaceOnUse" x1="60" y1="44" x2="196" y2="212"><stop offset="0" stop-color="#FFFDF7"/><stop offset="1" stop-color="#F5E2C8"/></linearGradient>
+<linearGradient id="p" gradientUnits="userSpaceOnUse" x1="16" y1="16" x2="240" y2="240"><stop offset="0" stop-color="#8B6DF5"/><stop offset="1" stop-color="#4F31C0"/></linearGradient>
+<linearGradient id="c" gradientUnits="userSpaceOnUse" x1="128" y1="50" x2="128" y2="212"><stop offset="0" stop-color="#FFFEFA"/><stop offset="1" stop-color="#F3DFC6"/></linearGradient>
+<linearGradient id="e" gradientUnits="userSpaceOnUse" x1="0" y1="134" x2="0" y2="170"><stop offset="0" stop-color="#4A2FB8"/><stop offset="1" stop-color="#2A1785"/></linearGradient>
 </defs>
 <rect x="16" y="16" width="224" height="224" rx="56" fill="url(#p)"/>
-<circle cx="140" cy="123" r="53.0" fill="none" stroke="#2A1785" stroke-opacity=".3" stroke-width="38"/>
-<path d="M48.4,187C46.8,175.4 53.1,170.6 52.7,160.7Q49.2,143.4 53.3,129.9Q67.6,132.9 78.2,145.3Q87.5,141 97.6,142.5Q104.4,127.7 117.3,120.9Q124.9,132.7 126.4,150.3C128.8,159.9 136.1,162.8 137.7,174.5C140.2,192 124.1,204.1 96.9,207.9C69.7,211.8 50.9,204.5 48.4,187Z" fill="#2A1785" fill-opacity=".3" stroke="#2A1785" stroke-opacity=".3" stroke-width="6" stroke-linejoin="round"/>
-<circle cx="140" cy="118" r="53.0" fill="none" stroke="url(#c)" stroke-width="38"/>
-<path d="M190.8,113.6A51.0,51.0 0 0 1 107.2,157.1" fill="none" stroke="url(#p)" stroke-width="6" stroke-linecap="round"/>
-<path d="M48.4,182C46.8,170.4 53.1,165.6 52.7,155.7Q49.2,138.4 53.3,124.9Q67.6,127.9 78.2,140.3Q87.5,136 97.6,137.5Q104.4,122.7 117.3,115.9Q124.9,127.7 126.4,145.3C128.8,154.9 136.1,157.8 137.7,169.5C140.2,187 124.1,199.1 96.9,202.9C69.7,206.8 50.9,199.5 48.4,182Z" fill="url(#p)" stroke="url(#p)" stroke-width="18" stroke-linejoin="round"/>
-<path d="M48.4,182C46.8,170.4 53.1,165.6 52.7,155.7Q49.2,138.4 53.3,124.9Q67.6,127.9 78.2,140.3Q87.5,136 97.6,137.5Q104.4,122.7 117.3,115.9Q124.9,127.7 126.4,145.3C128.8,154.9 136.1,157.8 137.7,169.5C140.2,187 124.1,199.1 96.9,202.9C69.7,206.8 50.9,199.5 48.4,182Z" fill="url(#c)" stroke="url(#c)" stroke-width="6" stroke-linejoin="round"/>
-<path d="M63.3,175Q75.6,185.1 84.6,172M100.2,169.8Q112.5,180 121.5,166.8" fill="none" stroke="#5A3CCB" stroke-width="5" stroke-linecap="round"/>
-<path d="M90.2,183.1L97.9,182L94.7,187.4Z" fill="#5A3CCB" stroke="#5A3CCB" stroke-width="3" stroke-linejoin="round"/>
+<g transform="translate(128,128) scale(.95) translate(-128,-131)">
+<path d="M48,148C48,114 54,84 66,58Q94,64 108,84Q128,79 148,84Q162,64 190,58C202,84 208,114 208,148C208,188 174,212 128,212C82,212 48,188 48,148Z" transform="translate(0,6)" fill="#2A1785" fill-opacity=".28" stroke="#2A1785" stroke-opacity=".28" stroke-width="8" stroke-linejoin="round"/>
+<path d="M48,148C48,114 54,84 66,58Q94,64 108,84Q128,79 148,84Q162,64 190,58C202,84 208,114 208,148C208,188 174,212 128,212C82,212 48,188 48,148Z" fill="url(#c)" stroke="url(#c)" stroke-width="8" stroke-linejoin="round"/>
+<path d="M72,74Q88,80 96,92Q78,94 64,108Q66,90 72,74Z" fill="#CFC2FA" stroke="#CFC2FA" stroke-width="4" stroke-linejoin="round"/>
+<path d="M184,74Q168,80 160,92Q178,94 192,108Q190,90 184,74Z" fill="#CFC2FA" stroke="#CFC2FA" stroke-width="4" stroke-linejoin="round"/>
+<ellipse cx="92" cy="152" rx="12.5" ry="16.5" fill="url(#e)"/><circle cx="88" cy="145" r="4.2" fill="#FFFEFA"/>
+<ellipse cx="164" cy="152" rx="12.5" ry="16.5" fill="url(#e)"/><circle cx="160" cy="145" r="4.2" fill="#FFFEFA"/>
+<path d="M123,170L133,170L128,176Z" fill="#3A2496" stroke="#3A2496" stroke-width="4" stroke-linejoin="round"/>
+<path d="M114,181Q121,190 128,180Q135,190 142,181" fill="none" stroke="#3A2496" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
 </svg>

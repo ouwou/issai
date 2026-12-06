@@ -14,6 +14,12 @@ impl Bits {
         self.0[word] |= 1 << (i % 64);
     }
 
+    pub fn clear(&mut self, i: u32) {
+        if let Some(w) = self.0.get_mut(i as usize / 64) {
+            *w &= !(1 << (i % 64));
+        }
+    }
+
     pub fn get(&self, i: u32) -> bool {
         self.0.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
     }

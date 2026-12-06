@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- Disk Usage (View > Disk Usage, Ctrl+U) shows what takes up space: folders biggest first, space
+  by file type, and a map of every file on the drive. It opens at once from the index instead of
+  scanning, and follows changes as they happen.
+- "Show in Disk Usage" on a search result, and `issai space [FOLDER]` on the command line.
+- Claude can ask what takes up space, and where space is commonly wasted, with new MCP tools:
+  `disk_usage`, `space_by_type`, `space_of_matches` and `cleanup_candidates`.
+- The index now knows what each file takes on disk, including compressed and sparse files. After
+  updating, each drive is scanned once more to learn this.
+- A new icon: a cat face.
+
 ## 0.1.3
 
 - Claude can search with issai: setup adds it to Claude Code and Claude Desktop as an MCP server

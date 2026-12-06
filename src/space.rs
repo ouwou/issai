@@ -1,0 +1,891 @@
+//! How much room folders take: totals over each folder's whole contents, worked out from the
+//! index when someone asks, and kept only while they keep asking.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::bits::{Bits, Ranked};
+use crate::fold;
+use crate::index::{FIRST_OF_NAME, Meta, ROOT_RECORD};
+use crate::query::Query;
+use crate::search::{View, search};
+use crate::state::{Shared, State};
+
+const NONE: u32 = u32::MAX;
+/// Changed totals are worked out again at most this often...
+const MIN_AGE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+/// ...and no more often than once per this many times what that takes, to keep the CPU idle.
+const COST_FACTOR: u32 = if cfg!(test) { 0 } else { 20 };
+/// Totals nobody asked for in this long are let go.
+const KEEP: Duration = Duration::from_secs(120);
+const MAX_DEPTH: usize = 1024;
+const MAX_EXTENSION: usize = 16;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Sum {
+    pub size: u64,
+    pub allocated: u64,
+    pub files: u32,
+    pub folders: u32,
+}
+
+impl Sum {
+    fn file(meta: Meta) -> Self {
+        Self { size: meta.size, allocated: meta.allocated, files: 1, folders: 0 }
+    }
+
+    pub fn add(&mut self, other: &Sum) {
+        self.size = self.size.saturating_add(other.size);
+        self.allocated = self.allocated.saturating_add(other.allocated);
+        self.files = self.files.saturating_add(other.files);
+        self.folders = self.folders.saturating_add(other.folders);
+    }
+
+    /// What is left of `self` without `other`, which must be part of it.
+    pub fn without(&self, other: &Sum) -> Sum {
+        Sum {
+            size: self.size.saturating_sub(other.size),
+            allocated: self.allocated.saturating_sub(other.allocated),
+            files: self.files.saturating_sub(other.files),
+            folders: self.folders.saturating_sub(other.folders),
+        }
+    }
+}
+
+/// Which size to rank by.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Measure {
+    /// What things take on disk, which is what deleting them frees.
+    #[default]
+    Allocated = 0,
+    Size = 1,
+}
+
+impl Measure {
+    pub fn of(self, sum: &Sum) -> u64 {
+        match self {
+            Measure::Allocated => sum.allocated,
+            Measure::Size => sum.size,
+        }
+    }
+}
+
+/// Totals of every folder of one volume, as it was at one moment.
+pub struct Totals {
+    epoch: u64,
+    seen: u64,
+    built: Instant,
+    took: Duration,
+    /// Folder records, ranked to give each a slot.
+    folders: Ranked,
+    /// Slot of each folder's parent, `NONE` for the root and for folders cut off from it.
+    parent: Vec<u32>,
+    /// Everything inside each folder, at any depth.
+    sums: Vec<Sum>,
+}
+
+/// What is kept with each volume.
+#[derive(Default)]
+pub struct Cache {
+    totals: Option<Arc<Totals>>,
+    used: Option<Instant>,
+}
+
+/// Lets go of totals nobody has asked for in a while.
+pub fn expire(volume: &Shared) {
+    let mut cache = volume.space.lock().unwrap();
+    if cache.used.is_some_and(|u| u.elapsed() >= KEEP) {
+        *cache = Cache::default();
+    }
+}
+
+/// The volume's totals, worked out again if they are missing or out of date and not too recent.
+fn totals(volume: &Shared, state: &State) -> Arc<Totals> {
+    // Held while building, so that two people asking at once build them once.
+    let mut cache = volume.space.lock().unwrap();
+    cache.used = Some(Instant::now());
+    if let Some(t) = &cache.totals
+        && t.epoch == state.epoch
+        && (t.seen == state.log.end() || t.built.elapsed() < MIN_AGE.max(t.took * COST_FACTOR))
+    {
+        return t.clone();
+    }
+    // The old ones go first, so that both are never held at once.
+    cache.totals = None;
+    let fresh = Arc::new(Totals::build(state));
+    cache.totals = Some(fresh.clone());
+    fresh
+}
+
+/// Calls `f` with every live entry and its record, once per file: further hard links are left
+/// out, so that nothing counts twice.
+fn each_file(state: &State, mut f: impl FnMut(u32, u32)) {
+    for (entry, record) in (0..).zip(state.base.records()) {
+        if state.is_live(entry) {
+            f(entry, record);
+        }
+    }
+    let first = state.base.len() as u32;
+    for (i, a) in (0..).zip(&state.overlay.added) {
+        if a.record != NONE && state.overlay.by_record.get(&a.record) == Some(&i) {
+            f(first + i, a.record);
+        }
+    }
+}
+
+fn is_dir(state: &State, entry: u32) -> bool {
+    match (entry as usize) < state.base.len() && !state.overlay.patched.get(entry) {
+        true => state.base.dirs.get(entry),
+        false => state.meta(entry).is_dir,
+    }
+}
+
+impl Totals {
+    fn build(state: &State) -> Self {
+        let start = Instant::now();
+        let mut bits = Bits::default();
+        bits.set(ROOT_RECORD);
+        each_file(state, |entry, record| {
+            if is_dir(state, entry) {
+                bits.set(record);
+            }
+        });
+        let count = bits.0.iter().map(|w| w.count_ones() as usize).sum();
+        let folders = Ranked::new(bits);
+        let mut parent = vec![NONE; count];
+        let mut sums = vec![Sum::default(); count];
+        each_file(state, |entry, record| {
+            let meta = state.meta(entry);
+            let up = folders.rank(state.parent(entry)).filter(|_| record != ROOT_RECORD);
+            if meta.is_dir {
+                let Some(slot) = folders.rank(record) else { return };
+                if let Some(up) = up.filter(|&up| up != slot) {
+                    parent[slot as usize] = up;
+                    sums[up as usize].folders += 1;
+                }
+            } else if let Some(up) = up {
+                sums[up as usize].add(&Sum::file(meta));
+            }
+        });
+        // Each folder is added to its parent once all of its own subfolders have been. Folders
+        // caught in a cycle, as seen mid-update, are left out.
+        let mut pending = vec![0u32; count];
+        for &p in parent.iter().filter(|&&p| p != NONE) {
+            pending[p as usize] += 1;
+        }
+        let mut ready: Vec<u32> = (0..count as u32).filter(|&s| pending[s as usize] == 0).collect();
+        while let Some(slot) = ready.pop() {
+            let up = parent[slot as usize];
+            if up == NONE {
+                continue;
+            }
+            let inside = sums[slot as usize];
+            sums[up as usize].add(&inside);
+            pending[up as usize] -= 1;
+            if pending[up as usize] == 0 {
+                ready.push(up);
+            }
+        }
+        Self {
+            epoch: state.epoch,
+            seen: state.log.end(),
+            built: Instant::now(),
+            took: start.elapsed(),
+            folders,
+            parent,
+            sums,
+        }
+    }
+
+    fn slot(&self, record: u32) -> Option<u32> {
+        self.folders.rank(record).filter(|&s| (s as usize) < self.sums.len())
+    }
+
+    /// Everything inside a folder; nothing for one that is too new to be known.
+    fn of(&self, record: u32) -> Sum {
+        self.slot(record).map_or_else(Sum::default, |s| self.sums[s as usize])
+    }
+
+    /// Which slots are `target` or inside it.
+    fn inside(&self, target: u32) -> Vec<bool> {
+        const UNKNOWN: u8 = 0;
+        const IN: u8 = 1;
+        const OUT: u8 = 2;
+        let mut known = vec![UNKNOWN; self.sums.len()];
+        if let Some(t) = known.get_mut(target as usize) {
+            *t = IN;
+        }
+        let mut chain = Vec::new();
+        for start in 0..self.sums.len() as u32 {
+            let mut at = start;
+            let verdict = loop {
+                match known.get(at as usize) {
+                    None => break OUT,
+                    Some(&k) if k != UNKNOWN => break k,
+                    _ => {}
+                }
+                chain.push(at);
+                at = self.parent[at as usize];
+                if chain.len() > MAX_DEPTH {
+                    break OUT;
+                }
+            };
+            for s in chain.drain(..) {
+                known[s as usize] = verdict;
+            }
+        }
+        known.into_iter().map(|k| k == IN).collect()
+    }
+}
+
+/// Text that is unlike any other in the same way names are: ignoring case.
+fn same_name(a: &[u8], b: &[u8]) -> Ordering {
+    fold::compare_folded(a, b)
+}
+
+/// The entry named `name` in the folder with record `parent`.
+fn child(state: &State, parent: u32, name: &[u8]) -> Option<u32> {
+    let mut found = Vec::new();
+    let base = &state.base;
+    let names = &base.names;
+    // Names are sorted ignoring case, so all spellings of one name sit together.
+    let (mut lo, mut hi) = (0u32, names.len() as u32);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match same_name(names.get(mid), name) {
+            Ordering::Less => lo = mid + 1,
+            _ => hi = mid,
+        }
+    }
+    for ordinal in lo..names.len() as u32 {
+        if same_name(names.get(ordinal), name) != Ordering::Equal {
+            break;
+        }
+        let mut at = base.order_start(ordinal);
+        loop {
+            let entry = base.order[at] & !FIRST_OF_NAME;
+            if state.is_live(entry) && state.parent(entry) == parent {
+                found.push(entry);
+            }
+            at += 1;
+            if at >= base.order.len() || base.order[at] & FIRST_OF_NAME != 0 {
+                break;
+            }
+        }
+    }
+    let first = base.len() as u32;
+    for (i, a) in (0..).zip(&state.overlay.added) {
+        if a.record != NONE && a.parent == parent && same_name(state.overlay.name(i), name) == Ordering::Equal {
+            found.push(first + i);
+        }
+    }
+    // NTFS can hold names that differ only in case; the exact one wins.
+    found.iter().copied().find(|&e| state.name(e) == name).or(found.first().copied())
+}
+
+/// The record at a path within a volume, such as `\Users\me`; the root for an empty one.
+fn find(state: &State, inner: &str) -> Option<u32> {
+    let mut record = ROOT_RECORD;
+    for part in inner.split(['\\', '/']).filter(|p| !p.is_empty() && *p != ".") {
+        let entry = child(state, record, part.as_bytes())?;
+        record = state.record_of(entry);
+    }
+    Some(record)
+}
+
+/// The volume a path is on, and the rest of the path. The longest matching prefix wins, so that
+/// a folder indexed on its own is preferred to the drive it is on.
+fn locate<'a>(volumes: &'a [Arc<Shared>], path: &str) -> Result<(&'a Arc<Shared>, String), String> {
+    let path = path.trim().replace('/', "\\");
+    let matching = volumes.iter().filter_map(|v| {
+        let head = path.get(..v.prefix.len())?;
+        let rest = &path[v.prefix.len()..];
+        let fits =
+            head.eq_ignore_ascii_case(&v.prefix.replace('/', "\\")) && (rest.is_empty() || rest.starts_with('\\'));
+        fits.then(|| (v, rest.to_string()))
+    });
+    matching.max_by_key(|(v, _)| v.prefix.len()).ok_or_else(|| {
+        let known: Vec<&str> = volumes.iter().map(|v| v.prefix.as_str()).collect();
+        match known.is_empty() {
+            true => "no drive is indexed yet".to_string(),
+            false => format!("{path} is not on an indexed drive; those are {}", known.join(" ")),
+        }
+    })
+}
+
+/// Bytes for people, in the units Windows uses: `512 bytes`, `1.5 KB`, `12.3 GB`.
+pub fn human(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let digits = if value < 10.0 {
+        2
+    } else if value < 100.0 {
+        1
+    } else {
+        0
+    };
+    // 1023.9 KB would show as 1024 KB; such sizes read better in the next unit.
+    let text = format!("{value:.digits$}");
+    if text.starts_with("1024") && unit + 1 < UNITS.len() {
+        return format!("1.00 {}", UNITS[unit + 1]);
+    }
+    format!("{text} {}", UNITS[unit])
+}
+
+/// A path as people write it, from a volume prefix and the path within it.
+fn full_path(prefix: &str, inner: &[u8]) -> String {
+    let inner = String::from_utf8_lossy(inner);
+    match (inner.is_empty(), prefix.ends_with(':')) {
+        (true, true) => format!("{prefix}\\"),
+        _ => format!("{prefix}{inner}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub name: Vec<u8>,
+    pub is_dir: bool,
+    pub modified: u32,
+    pub sum: Sum,
+}
+
+#[derive(Debug)]
+pub struct Listing {
+    /// The folder's full path, spelled as it is on disk.
+    pub path: String,
+    pub sum: Sum,
+    pub items: Vec<Item>,
+    /// How many items were left out, and what they hold.
+    pub more: u32,
+    pub rest: Sum,
+}
+
+fn sort_items(items: &mut [Item], measure: Measure) {
+    items.sort_by(|a, b| {
+        let key = |i: &Item| (measure.of(&i.sum), i.sum.allocated.max(i.sum.size));
+        key(b).cmp(&key(a)).then_with(|| fold::compare(&a.name, &b.name))
+    });
+}
+
+/// What is directly in a folder, biggest first, with totals for its subfolders.
+pub fn list(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize) -> Result<Listing, String> {
+    let (volume, inner) = locate(volumes, path)?;
+    let state = volume.state.read().unwrap();
+    let record = find(&state, &inner).ok_or_else(|| format!("{path} does not exist"))?;
+    let totals = totals(volume, &state);
+    let entry = state.entry_of(record);
+    let path = full_path(&volume.prefix, &entry.map_or(Vec::new(), |e| state.path(e)));
+    if let Some(e) = entry.filter(|&e| !state.meta(e).is_dir) {
+        let sum = Sum::file(state.meta(e));
+        return Ok(Listing { path, sum, items: Vec::new(), more: 0, rest: Sum::default() });
+    }
+    let mut items = Vec::new();
+    each_file(&state, |e, r| {
+        if r == ROOT_RECORD || state.parent(e) != record {
+            return;
+        }
+        let meta = state.meta(e);
+        let sum = match meta.is_dir {
+            true => totals.of(r),
+            false => Sum::file(meta),
+        };
+        items.push(Item { name: state.name(e).to_vec(), is_dir: meta.is_dir, modified: meta.modified, sum });
+    });
+    sort_items(&mut items, measure);
+    let mut rest = Sum::default();
+    let more = items.len().saturating_sub(limit);
+    for item in items.drain(limit.min(items.len())..) {
+        rest.add(&item.sum);
+        rest.folders += item.is_dir as u32;
+    }
+    Ok(Listing { path, sum: totals.of(record), items, more: more as u32, rest })
+}
+
+pub struct Drive {
+    pub prefix: String,
+    /// Of the whole volume, as Windows reports it.
+    pub capacity: u64,
+    pub free: u64,
+    /// What is in its files and folders.
+    pub sum: Sum,
+}
+
+fn disk_space(prefix: &str) -> (u64, u64) {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root: Vec<u16> = format!("{}\\", prefix.trim_end_matches('\\')).encode_utf16().chain([0]).collect();
+    let (mut available, mut capacity, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut capacity, &mut free) };
+    if ok == 0 { (0, 0) } else { (capacity, free) }
+}
+
+/// Every indexed volume with its space, adding up all its files without keeping anything:
+/// also those cut off from the root mid-update, which still take room.
+pub fn drives(volumes: &[Arc<Shared>]) -> Vec<Drive> {
+    let mut out = Vec::new();
+    for volume in volumes {
+        let state = volume.state.read().unwrap();
+        let mut sum = Sum::default();
+        each_file(&state, |e, r| {
+            let meta = state.meta(e);
+            match meta.is_dir {
+                true => sum.folders += (r != ROOT_RECORD) as u32,
+                false => sum.add(&Sum::file(meta)),
+            }
+        });
+        drop(state);
+        let (capacity, free) = disk_space(&volume.prefix);
+        out.push(Drive { prefix: volume.prefix.clone(), capacity, free, sum });
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    File = 0,
+    Folder = 1,
+    /// Everything in a folder too small to show on its own.
+    Rest,
+}
+
+/// One rectangle of a map, in an order where each folder is followed by its `children`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub name: Vec<u8>,
+    pub sum: Sum,
+    pub children: u32,
+}
+
+/// A folder's contents as a tree, for drawing as a map: everything of at least `min` bytes, and
+/// for each folder one more node for whatever smaller things it holds. At most about
+/// `max_nodes`: with more, the smallest are left to the rest.
+pub fn map(
+    volumes: &[Arc<Shared>],
+    path: &str,
+    measure: Measure,
+    min: u64,
+    max_nodes: usize,
+) -> Result<(String, Vec<Node>), String> {
+    let (volume, inner) = locate(volumes, path)?;
+    let state = volume.state.read().unwrap();
+    let record = find(&state, &inner).ok_or_else(|| format!("{path} does not exist"))?;
+    let totals = totals(volume, &state);
+    let entry = state.entry_of(record);
+    let full = full_path(&volume.prefix, &entry.map_or(Vec::new(), |e| state.path(e)));
+    let name = |e: Option<u32>| e.map_or(Vec::new(), |e| state.name(e).to_vec());
+    let Some(target) = totals.slot(record).filter(|_| entry.is_none_or(|e| state.meta(e).is_dir)) else {
+        let sum = entry.map_or_else(Sum::default, |e| Sum::file(state.meta(e)));
+        return Ok((full, vec![Node { kind: NodeKind::File, name: name(entry), sum, children: 0 }]));
+    };
+    let inside = totals.inside(target);
+    let min = min.max(1);
+    // (parent slot, what it is, sum)
+    enum Of {
+        Folder(u32),
+        File(u32),
+    }
+    let mut found: Vec<(u32, Of, Sum)> = Vec::new();
+    each_file(&state, |e, r| {
+        let Some(up) = totals.slot(state.parent(e)).filter(|&s| inside[s as usize]) else { return };
+        if r == ROOT_RECORD {
+            return;
+        }
+        let meta = state.meta(e);
+        let sum = match meta.is_dir {
+            true => totals.of(r),
+            false => Sum::file(meta),
+        };
+        if measure.of(&sum) >= min && (!meta.is_dir || totals.slot(r).is_some_and(|s| s != target)) {
+            found.push((up, if meta.is_dir { Of::Folder(r) } else { Of::File(e) }, sum));
+        }
+    });
+    if found.len() > max_nodes {
+        // Keep the biggest. Folders are never smaller than what is in them, so whatever is kept
+        // still has its folder.
+        let mut values: Vec<u64> = found.iter().map(|f| measure.of(&f.2)).collect();
+        let cut = values.len() - max_nodes.max(1);
+        let (_, &mut least, _) = values.select_nth_unstable(cut);
+        found.retain(|f| measure.of(&f.2) > least);
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| measure.of(&b.2).cmp(&measure.of(&a.2))));
+    let mut runs: HashMap<u32, (usize, usize)> = HashMap::new();
+    for (i, f) in found.iter().enumerate() {
+        runs.entry(f.0).and_modify(|r| r.1 = i + 1).or_insert((i, i + 1));
+    }
+    enum Work {
+        Folder(u32, Vec<u8>, Sum),
+        Leaf(Node),
+    }
+    let mut nodes = Vec::new();
+    let mut stack = vec![Work::Folder(target, name(entry), totals.sums[target as usize])];
+    while let Some(work) = stack.pop() {
+        let (slot, name, sum) = match work {
+            Work::Leaf(node) => {
+                nodes.push(node);
+                continue;
+            }
+            Work::Folder(slot, name, sum) => (slot, name, sum),
+        };
+        let (from, to) = runs.get(&slot).copied().unwrap_or((0, 0));
+        let mut shown = Sum::default();
+        found[from..to].iter().for_each(|f| shown.add(&f.2));
+        let rest = sum.without(&shown);
+        let has_rest = measure.of(&rest) > 0;
+        nodes.push(Node { kind: NodeKind::Folder, name, sum, children: (to - from + has_rest as usize) as u32 });
+        let mut later: Vec<Work> = found[from..to]
+            .iter()
+            .map(|f| match f.1 {
+                Of::Folder(r) => {
+                    let name = state.entry_of(r).map_or(Vec::new(), |e| state.name(e).to_vec());
+                    Work::Folder(totals.slot(r).unwrap_or(NONE), name, f.2)
+                }
+                Of::File(e) => {
+                    Work::Leaf(Node { kind: NodeKind::File, name: state.name(e).to_vec(), sum: f.2, children: 0 })
+                }
+            })
+            .collect();
+        if has_rest {
+            later.push(Work::Leaf(Node { kind: NodeKind::Rest, name: Vec::new(), sum: rest, children: 0 }));
+        }
+        // Reversed, so that they come out biggest first, and the rest last.
+        stack.extend(later.into_iter().rev());
+    }
+    Ok((full, nodes))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Type {
+    /// Lowercase, without the dot; empty for names without one.
+    pub extension: Vec<u8>,
+    pub sum: Sum,
+}
+
+/// The extension of a name, lowercase, if it has a reasonable one.
+pub fn extension(name: &[u8]) -> Vec<u8> {
+    let Some(dot) = name.iter().rposition(|&b| b == b'.').filter(|&d| d > 0 && d + 1 < name.len()) else {
+        return Vec::new();
+    };
+    let ext = &name[dot + 1..];
+    if ext.len() > MAX_EXTENSION || ext.contains(&b' ') {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(ext).to_lowercase().into_bytes()
+}
+
+/// Space by file type under a folder, or on every drive for an empty path; biggest first.
+pub fn types(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize) -> Result<(Vec<Type>, Sum), String> {
+    let mut by_type: HashMap<Vec<u8>, Sum> = HashMap::new();
+    let targets: Vec<(&Arc<Shared>, String)> = match path.trim().is_empty() {
+        true => volumes.iter().map(|v| (v, String::new())).collect(),
+        false => vec![locate(volumes, path)?],
+    };
+    for (volume, inner) in targets {
+        let state = volume.state.read().unwrap();
+        let record = find(&state, &inner).ok_or_else(|| format!("{path} does not exist"))?;
+        if let Some(e) = state.entry_of(record).filter(|&e| !state.meta(e).is_dir) {
+            by_type.entry(extension(state.name(e))).or_default().add(&Sum::file(state.meta(e)));
+            continue;
+        }
+        // The whole drive needs no folder totals, which saves building them.
+        let inside = match record == ROOT_RECORD {
+            true => None,
+            false => {
+                let totals = totals(volume, &state);
+                let slot = totals.slot(record).ok_or_else(|| format!("{path} does not exist"))?;
+                Some((totals.inside(slot), totals))
+            }
+        };
+        each_file(&state, |e, r| {
+            if r == ROOT_RECORD || is_dir(&state, e) {
+                return;
+            }
+            if let Some((inside, totals)) = &inside
+                && !totals.slot(state.parent(e)).is_some_and(|s| inside[s as usize])
+            {
+                return;
+            }
+            by_type.entry(extension(state.name(e))).or_default().add(&Sum::file(state.meta(e)));
+        });
+    }
+    let mut types: Vec<Type> = by_type.into_iter().map(|(extension, sum)| Type { extension, sum }).collect();
+    types.sort_by(|a, b| measure.of(&b.sum).cmp(&measure.of(&a.sum)).then_with(|| a.extension.cmp(&b.extension)));
+    let mut rest = Sum::default();
+    for t in types.drain(limit.min(types.len())..) {
+        rest.add(&t.sum);
+    }
+    Ok((types, rest))
+}
+
+pub struct Matches {
+    /// Full paths, biggest first.
+    pub items: Vec<(String, Item)>,
+    /// Of every match, not only those listed.
+    pub total: Sum,
+    pub count: usize,
+    pub problem: Option<String>,
+}
+
+/// What everything a search finds takes, folders with all they hold. Matches inside a folder
+/// that also matches are left out, so that nothing counts twice.
+pub fn matches(volumes: &[Arc<Shared>], text: &str, measure: Measure, limit: usize) -> Matches {
+    let query = Query::new(text);
+    if let Some(problem) = &query.problem {
+        return Matches { items: Vec::new(), total: Sum::default(), count: 0, problem: Some(problem.clone()) };
+    }
+    let mut items = Vec::new();
+    let mut total = Sum::default();
+    for volume in volumes {
+        let state = volume.state.read().unwrap();
+        let view = [View { prefix: &volume.prefix, state: &state }];
+        let hits = search(&view, &query).pop().expect("one volume");
+        if hits.len() == 0 {
+            continue;
+        }
+        let totals = totals(volume, &state);
+        let folders: HashSet<u32> = hits.iter().filter(|&e| is_dir(&state, e)).map(|e| state.record_of(e)).collect();
+        let mut seen = HashSet::new();
+        for e in hits.iter() {
+            let record = state.record_of(e);
+            if record == ROOT_RECORD || !seen.insert(record) {
+                continue;
+            }
+            // Inside another match?
+            let mut up = state.parent(e);
+            let mut nested = false;
+            for _ in 0..MAX_DEPTH {
+                if up == ROOT_RECORD {
+                    break;
+                }
+                if folders.contains(&up) {
+                    nested = true;
+                    break;
+                }
+                let Some(p) = state.entry_of(up) else { break };
+                up = state.parent(p);
+            }
+            if nested {
+                continue;
+            }
+            let meta = state.meta(e);
+            let sum = if meta.is_dir { totals.of(record) } else { Sum::file(meta) };
+            total.add(&sum);
+            total.folders += meta.is_dir as u32;
+            let path = full_path(&volume.prefix, &state.path(e));
+            items
+                .push((path, Item { name: state.name(e).to_vec(), is_dir: meta.is_dir, modified: meta.modified, sum }));
+        }
+    }
+    let count = items.len();
+    items.sort_by(|a, b| measure.of(&b.1.sum).cmp(&measure.of(&a.1.sum)).then_with(|| a.0.cmp(&b.0)));
+    items.truncate(limit);
+    Matches { items, total, count, problem: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{Batch, Builder, CLUSTER, Link, usual_allocation};
+    use crate::state::FileState;
+
+    const MB: u64 = 1 << 20;
+
+    /// (record, parent, name, size, is folder); a record listed twice is a hard link, and its
+    /// first name is the one that counts.
+    fn volume(files: &[(u32, u32, &str, u64, bool)]) -> Arc<Shared> {
+        let mut batch = Batch::default();
+        let mut all = vec![(ROOT_RECORD, ROOT_RECORD, ".", 0, true)];
+        all.extend_from_slice(files);
+        all.sort_by_key(|f| f.0);
+        for &(record, parent, name, size, is_dir) in &all {
+            if batch.files.last().is_none_or(|f| f.0 != record) {
+                let allocated = usual_allocation(size, CLUSTER);
+                batch.files.push((record, Meta { size, allocated, is_dir, modified: 7 }));
+            }
+            batch.names.extend_from_slice(name.as_bytes());
+            batch.links.push(Link { record, parent, name_end: batch.names.len() as u32 });
+        }
+        let mut b = Builder::default();
+        b.add(batch);
+        Shared::new("C:".into(), State::new(b.finish()))
+    }
+
+    fn sample() -> Arc<Shared> {
+        volume(&[
+            (20, 5, "Music", 0, true),
+            (21, 20, "live", 0, true),
+            (22, 5, "Docs", 0, true),
+            (30, 20, "a.mp3", 1000, false),
+            (31, 21, "b.flac", 5000, false),
+            (32, 22, "Report.PDF", 3 * MB, false),
+            (33, 5, "big.iso", 8 * MB, false),
+            (34, 20, "x.txt", 100, false),
+            (34, 22, "y.txt", 100, false),
+        ])
+    }
+
+    fn names(listing: &Listing) -> Vec<String> {
+        listing.items.iter().map(|i| String::from_utf8_lossy(&i.name).into_owned()).collect()
+    }
+
+    #[test]
+    fn adds_up_folders_counting_hard_links_once() {
+        let v = [sample()];
+        let all = list(&v, "C:", Measure::Allocated, 100).unwrap();
+        assert_eq!(all.path, "C:\\");
+        assert_eq!(names(&all), ["big.iso", "Docs", "Music"]);
+        assert_eq!((all.sum.files, all.sum.folders), (5, 3));
+        assert_eq!(all.sum.size, 8 * MB + 3 * MB + 1000 + 5000 + 100);
+        assert_eq!(all.sum.allocated, 8 * MB + 3 * MB + 4096 + 8192 + 4096);
+        let music = list(&v, "c:/MUSIC/", Measure::Allocated, 100).unwrap();
+        assert_eq!(music.path, "C:\\Music");
+        assert_eq!(names(&music), ["live", "a.mp3", "x.txt"]);
+        assert_eq!(music.sum, Sum { size: 6100, allocated: 16384, files: 3, folders: 1 });
+        assert_eq!(music.items[0].sum, Sum { size: 5000, allocated: 8192, files: 1, folders: 0 });
+        assert!(list(&v, "C:\\Music\\nope", Measure::Allocated, 9).unwrap_err().contains("does not exist"));
+        assert!(list(&v, "D:\\", Measure::Allocated, 9).unwrap_err().contains("not on an indexed drive"));
+        let file = list(&v, "C:\\big.iso", Measure::Size, 9).unwrap();
+        assert_eq!((file.sum.size, file.items.len()), (8 * MB, 0));
+    }
+
+    #[test]
+    fn leaves_out_what_does_not_fit() {
+        let v = [sample()];
+        let top = list(&v, "C:", Measure::Size, 1).unwrap();
+        assert_eq!(names(&top), ["big.iso"]);
+        assert_eq!(top.more, 2);
+        assert_eq!(top.rest.size, top.sum.size - 8 * MB);
+        assert_eq!(top.rest.folders, 3);
+    }
+
+    #[test]
+    fn follows_changes() {
+        let v = [sample()];
+        assert_eq!(list(&v, "C:", Measure::Size, 9).unwrap().sum.files, 5);
+        let mut state = v[0].state.write().unwrap();
+        let meta = Meta { size: MB, allocated: MB, is_dir: false, modified: 1 };
+        state.apply(40, Some(FileState { meta, links: vec![(21, b"new.flac".to_vec())] }));
+        state.apply(33, None);
+        drop(state);
+        let all = list(&v, "C:", Measure::Size, 9).unwrap();
+        assert_eq!(names(&all), ["Docs", "Music"]);
+        assert_eq!(all.sum.size, 3 * MB + 1000 + 5000 + 100 + MB);
+        assert_eq!(list(&v, "C:\\Music\\live", Measure::Size, 9).unwrap().sum.files, 2);
+    }
+
+    #[test]
+    fn survives_cycles() {
+        // Seen mid-update: two folders inside each other, cut off from the root.
+        let v = [volume(&[
+            (20, 21, "a", 0, true),
+            (21, 20, "b", 0, true),
+            (30, 20, "f", 10, false),
+            (31, 5, "g", 1, false),
+        ])];
+        let all = list(&v, "C:", Measure::Size, 9).unwrap();
+        assert_eq!((all.sum.size, names(&all)), (1, vec!["g".to_string()]));
+        assert_eq!(drives(&v)[0].sum.files, 2);
+        let (_, nodes) = map(&v, "C:", Measure::Size, 1, 100).unwrap();
+        assert_eq!(check_map(&nodes, Measure::Size), nodes.len());
+    }
+
+    /// Checks that a map is a tree whose folders hold exactly their children, and returns how
+    /// many nodes the first one spans.
+    fn check_map(nodes: &[Node], measure: Measure) -> usize {
+        let node = &nodes[0];
+        let mut at = 1;
+        let mut held = 0;
+        for _ in 0..node.children {
+            held += measure.of(&nodes[at].sum);
+            at += check_map(&nodes[at..], measure);
+        }
+        match node.kind {
+            NodeKind::Folder => assert_eq!(held, measure.of(&node.sum), "{}", String::from_utf8_lossy(&node.name)),
+            _ => assert_eq!(node.children, 0),
+        }
+        at
+    }
+
+    #[test]
+    fn maps_down_to_a_size() {
+        let v = [sample()];
+        for measure in [Measure::Allocated, Measure::Size] {
+            for min in [1, 4096, 5000, MB, 100 * MB] {
+                let (path, nodes) = map(&v, "C:", measure, min, 1000).unwrap();
+                assert_eq!(path, "C:\\");
+                assert_eq!(check_map(&nodes, measure), nodes.len());
+                assert!(nodes[1..].iter().all(|n| n.kind == NodeKind::Rest || measure.of(&n.sum) >= min));
+            }
+        }
+        let (_, nodes) = map(&v, "C:", Measure::Size, 1, 1000).unwrap();
+        let shown: Vec<String> = nodes.iter().map(|n| String::from_utf8_lossy(&n.name).into_owned()).collect();
+        assert_eq!(shown, ["", "big.iso", "Docs", "Report.PDF", "Music", "live", "b.flac", "a.mp3", "x.txt"]);
+        // Too many: the smallest go to the rest, and it is still a tree.
+        let (_, few) = map(&v, "C:", Measure::Size, 1, 2).unwrap();
+        assert_eq!(check_map(&few, Measure::Size), few.len());
+        assert!(few.len() <= 6);
+        let (_, music) = map(&v, "C:\\Music", Measure::Size, 1, 100).unwrap();
+        assert_eq!((music[0].sum.size, check_map(&music, Measure::Size)), (6100, music.len()));
+        let (_, file) = map(&v, "C:\\big.iso", Measure::Size, 1, 100).unwrap();
+        assert_eq!((file.len(), file[0].kind), (1, NodeKind::File));
+    }
+
+    #[test]
+    fn groups_by_type() {
+        let v = [sample()];
+        let (all, rest) = types(&v, "", Measure::Size, 10).unwrap();
+        let got: Vec<(String, u64, u32)> =
+            all.iter().map(|t| (String::from_utf8_lossy(&t.extension).into_owned(), t.sum.size, t.sum.files)).collect();
+        assert_eq!(got[..2], [("iso".into(), 8 * MB, 1), ("pdf".into(), 3 * MB, 1)]);
+        assert_eq!((got.len(), rest), (5, Sum::default()));
+        let (music, _) = types(&v, "C:\\music", Measure::Size, 10).unwrap();
+        assert_eq!(music.iter().map(|t| t.sum.files).sum::<u32>(), 3);
+        let (top, rest) = types(&v, "", Measure::Size, 1).unwrap();
+        assert_eq!((top.len(), rest.files), (1, 4));
+        assert_eq!(extension(b".gitignore"), b"");
+        assert_eq!(extension(b"archive.tar.GZ"), b"gz");
+        assert_eq!(extension(b"name."), b"");
+        assert_eq!(extension(b"a.not an extension"), b"");
+    }
+
+    #[test]
+    fn totals_matches_without_counting_twice() {
+        let v = [sample()];
+        let m = matches(&v, "folder:", Measure::Size, 10);
+        let paths: Vec<&str> = m.items.iter().map(|i| i.0.as_str()).collect();
+        assert_eq!(paths, ["C:\\Docs", "C:\\Music"]);
+        assert_eq!((m.total.size, m.count), (3 * MB + 6100, 2));
+        assert_eq!(matches(&v, "*.flac | live", Measure::Size, 10).items.len(), 1);
+        assert!(matches(&v, "regex:(", Measure::Size, 10).problem.is_some());
+    }
+
+    #[test]
+    fn writes_sizes_for_people() {
+        let cases = [(0, "0 bytes"), (1023, "1023 bytes"), (1024, "1.00 KB"), (1536, "1.50 KB"), (10 * MB, "10.0 MB")];
+        for (bytes, text) in cases {
+            assert_eq!(human(bytes), text);
+        }
+        assert_eq!(human(1024 * 1024 - 1), "1.00 MB");
+        assert_eq!(human(300 << 30), "300 GB");
+        assert_eq!(human(u64::MAX), "16.0 EB");
+    }
+
+    #[test]
+    fn finds_names_ignoring_case() {
+        let v = sample();
+        let state = v.state.read().unwrap();
+        assert_eq!(find(&state, "\\music\\LIVE\\B.FLAC"), Some(31));
+        assert_eq!(find(&state, "/Docs/y.txt"), Some(34));
+        assert_eq!(find(&state, ""), Some(ROOT_RECORD));
+        assert_eq!(find(&state, "\\Music\\b.flac"), None);
+    }
+}

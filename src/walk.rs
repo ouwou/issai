@@ -23,7 +23,8 @@ pub fn walk(root: &Path) -> Index {
             let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             let modified = modified.map_or(0, |d| d.as_secs() as u32);
             let is_dir = meta.is_dir();
-            batch.files.push((record, Meta { modified, size: meta.len(), is_dir }));
+            let (size, allocated) = if is_dir { (0, 0) } else { (meta.len(), on_disk(&item.path(), meta.len())) };
+            batch.files.push((record, Meta { modified, size, allocated, is_dir }));
             batch.names.extend_from_slice(item.file_name().as_encoded_bytes());
             batch.links.push(Link { record, parent, name_end: batch.names.len() as u32 });
             if is_dir && !meta.file_type().is_symlink() {
@@ -36,4 +37,18 @@ pub fn walk(root: &Path) -> Index {
     }
     builder.add(batch);
     builder.finish()
+}
+
+/// What Windows says a file takes on disk, or failing that its usual allocation.
+fn on_disk(path: &Path, size: u64) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+        return crate::index::usual_allocation(size, crate::index::CLUSTER);
+    }
+    // Windows gives the bytes in use, which still occupy whole clusters.
+    crate::index::usual_allocation((high as u64) << 32 | low as u64, crate::index::CLUSTER)
 }

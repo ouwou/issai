@@ -35,6 +35,7 @@ pub mod selftest;
 pub mod service;
 pub mod setup;
 pub mod shortcut;
+pub mod space;
 pub mod state;
 pub mod store;
 pub mod verify;

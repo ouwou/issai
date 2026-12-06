@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::bits::Bits;
 use crate::index::{Batch, Builder, Index, Link, Meta, ROOT_RECORD};
@@ -29,6 +29,11 @@ impl FileState {
         for &(owner, size) in &batch.ext_sizes {
             if owner == record {
                 meta.size = size;
+            }
+        }
+        for &(owner, allocated) in &batch.ext_allocated {
+            if owner == record {
+                meta.allocated = meta.allocated.saturating_add(allocated);
             }
         }
         let mut links = Vec::new();
@@ -182,11 +187,13 @@ pub struct Shared {
     /// What entry paths are relative to, e.g. `C:`.
     pub prefix: String,
     pub state: RwLock<State>,
+    /// Folder totals, while someone looks at them.
+    pub space: Mutex<crate::space::Cache>,
 }
 
 impl Shared {
     pub fn new(prefix: String, state: State) -> Arc<Self> {
-        Arc::new(Self { prefix, state: RwLock::new(state) })
+        Arc::new(Self { prefix, state: RwLock::new(state), space: Mutex::default() })
     }
 }
 
@@ -395,7 +402,7 @@ impl State {
 
     /// Merges the overlay into a fresh base index.
     pub fn compact(&self) -> Index {
-        let mut builder = Builder::default();
+        let mut builder = Builder::new(self.base.cluster);
         let mut batch = Batch::default();
         let mut changed: Vec<u32> = self.overlay.by_record.keys().copied().collect();
         changed.sort_unstable();
@@ -457,7 +464,12 @@ pub mod tests {
 
     pub fn random_file(rng: &mut Rng) -> FileState {
         let size = if rng.below(10) == 0 { (rng.below(9) as u64 + 1) << 32 } else { rng.below(9999) as u64 };
-        let meta = Meta { modified: rng.below(9), size, is_dir: rng.below(5) == 0 };
+        let allocated = match rng.below(4) {
+            0 => 0,
+            1 => rng.below(99) as u64 * 512,
+            _ => crate::index::usual_allocation(size, crate::index::CLUSTER),
+        };
+        let meta = Meta { modified: rng.below(9), size, allocated, is_dir: rng.below(5) == 0 };
         let mut links: Vec<(u32, Vec<u8>)> = (0..1 + rng.below(5) / 3)
             .map(|_| (rng.below(50), format!("Файл{}.txt", rng.below(40)).into_bytes()))
             .collect();

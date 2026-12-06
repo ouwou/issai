@@ -243,6 +243,7 @@ impl Engine {
             let mut relist = false;
             for live in self.volumes() {
                 relist |= self.service(&live);
+                crate::space::expire(&live.shared);
             }
             if relist {
                 self.relist();

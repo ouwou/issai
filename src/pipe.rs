@@ -21,15 +21,24 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::index::Meta;
 use crate::results::{Results, Row, Sort};
+use crate::space::{self, Drive, Item, Listing, Measure, Node, NodeKind, Sum, Type};
 use crate::state::Shared;
 
 pub const PIPE: &str = r"\\.\pipe\issai";
 
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const OP_SEARCH: u8 = 1;
 const OP_ROWS: u8 = 2;
 const OP_STATUS: u8 = 3;
 const OP_CHANGES: u8 = 4;
+const OP_DRIVES: u8 = 5;
+const OP_LIST: u8 = 6;
+const OP_MAP: u8 = 7;
+const OP_TYPES: u8 = 8;
+const OP_MATCHES: u8 = 9;
+const OP_STAMP: u8 = 10;
+/// Most items of a listing, nodes of a map, and so on, which keeps replies within bounds.
+pub const MAX_ITEMS: u32 = 100_000;
 
 const MAX_REQUEST: usize = 16 << 10;
 const MAX_REPLY: usize = 16 << 20;
@@ -98,6 +107,24 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+fn put_sum(out: &mut Vec<u8>, s: &Sum) {
+    out.extend(s.size.to_le_bytes());
+    out.extend(s.allocated.to_le_bytes());
+    out.extend(s.files.to_le_bytes());
+    out.extend(s.folders.to_le_bytes());
+}
+
+fn put_item(out: &mut Vec<u8>, i: &Item) {
+    out.push(i.is_dir as u8);
+    out.extend(i.modified.to_le_bytes());
+    put_sum(out, &i.sum);
+    put_bytes(out, &i.name);
+}
+
+fn put_count(out: &mut Vec<u8>, n: usize) {
+    out.extend((n as u32).to_le_bytes());
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -121,6 +148,29 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> io::Result<&'a [u8]> {
         let len = self.u32()? as usize;
         self.take(len)
+    }
+    fn text(&mut self) -> io::Result<String> {
+        Ok(String::from_utf8_lossy(self.bytes()?).into_owned())
+    }
+    fn sum(&mut self) -> io::Result<Sum> {
+        Ok(Sum { size: self.u64()?, allocated: self.u64()?, files: self.u32()?, folders: self.u32()? })
+    }
+    fn item(&mut self) -> io::Result<Item> {
+        let is_dir = self.u8()? != 0;
+        let modified = self.u32()?;
+        let sum = self.sum()?;
+        Ok(Item { name: self.bytes()?.to_vec(), is_dir, modified, sum })
+    }
+    fn measure(&mut self) -> io::Result<Measure> {
+        match self.u8()? {
+            0 => Ok(Measure::Allocated),
+            1 => Ok(Measure::Size),
+            _ => Err(malformed()),
+        }
+    }
+    /// A count of things to send back, within bounds.
+    fn limit(&mut self) -> io::Result<usize> {
+        Ok(self.u32()?.clamp(1, MAX_ITEMS) as usize)
     }
 }
 
@@ -340,6 +390,7 @@ impl Session {
                 for row in rows {
                     out.push(row.meta.is_dir as u8);
                     out.extend(row.meta.size.to_le_bytes());
+                    out.extend(row.meta.allocated.to_le_bytes());
                     out.extend(row.meta.modified.to_le_bytes());
                     put_bytes(&mut out, &row.folder);
                     put_bytes(&mut out, &row.name);
@@ -351,10 +402,83 @@ impl Session {
                 out.push(outdated as u8);
             }
             OP_STATUS => out.extend(catalog.status().into_bytes()),
+            OP_STAMP => {
+                catalog.catch_up();
+                out.extend(stamp(&catalog.volumes(), &catalog.indexing()).to_le_bytes());
+            }
+            OP_DRIVES => {
+                let drives = space::drives(&catalog.volumes());
+                put_count(&mut out, drives.len());
+                for d in drives {
+                    put_bytes(&mut out, d.prefix.as_bytes());
+                    out.extend(d.capacity.to_le_bytes());
+                    out.extend(d.free.to_le_bytes());
+                    put_sum(&mut out, &d.sum);
+                }
+                put_bytes(&mut out, catalog.indexing().as_bytes());
+            }
+            OP_LIST => {
+                let (measure, limit, path) = (r.measure()?, r.limit()?, r.text()?);
+                let l = space::list(&catalog.volumes(), &path, measure, limit).map_err(io::Error::other)?;
+                put_bytes(&mut out, l.path.as_bytes());
+                put_sum(&mut out, &l.sum);
+                out.extend(l.more.to_le_bytes());
+                put_sum(&mut out, &l.rest);
+                put_count(&mut out, l.items.len());
+                l.items.iter().for_each(|i| put_item(&mut out, i));
+            }
+            OP_MAP => {
+                let (measure, min, limit, path) = (r.measure()?, r.u64()?, r.limit()?, r.text()?);
+                let (path, nodes) =
+                    space::map(&catalog.volumes(), &path, measure, min, limit).map_err(io::Error::other)?;
+                put_bytes(&mut out, path.as_bytes());
+                put_count(&mut out, nodes.len());
+                for n in &nodes {
+                    out.push(n.kind as u8);
+                    out.extend(n.children.to_le_bytes());
+                    put_sum(&mut out, &n.sum);
+                    put_bytes(&mut out, &n.name);
+                }
+            }
+            OP_TYPES => {
+                let (measure, limit, path) = (r.measure()?, r.limit()?, r.text()?);
+                let (types, rest) =
+                    space::types(&catalog.volumes(), &path, measure, limit).map_err(io::Error::other)?;
+                put_count(&mut out, types.len());
+                for t in &types {
+                    put_bytes(&mut out, &t.extension);
+                    put_sum(&mut out, &t.sum);
+                }
+                put_sum(&mut out, &rest);
+            }
+            OP_MATCHES => {
+                let (measure, limit, query) = (r.measure()?, r.limit()?, r.text()?);
+                let m = space::matches(&catalog.volumes(), &query, measure, limit);
+                put_bytes(&mut out, m.problem.unwrap_or_default().as_bytes());
+                out.extend((m.count as u64).to_le_bytes());
+                put_sum(&mut out, &m.total);
+                put_count(&mut out, m.items.len());
+                for (path, item) in &m.items {
+                    put_bytes(&mut out, path.as_bytes());
+                    put_item(&mut out, item);
+                }
+            }
             _ => return Err(malformed()),
         }
         Ok(out)
     }
+}
+
+/// Changes whenever anything on any drive does, or a drive comes or goes.
+fn stamp(volumes: &[Arc<Shared>], indexing: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    indexing.hash(&mut h);
+    for volume in volumes {
+        let state = volume.state.read().unwrap();
+        (Arc::as_ptr(volume) as usize, state.epoch, state.log.end()).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Whether the account is an administrator, even if this process is not elevated: Windows then
@@ -475,8 +599,8 @@ impl Client {
         let rows = (0..r.u32()?)
             .map(|_| {
                 let is_dir = r.u8()? != 0;
-                let (size, modified) = (r.u64()?, r.u32()?);
-                let meta = Meta { modified, size, is_dir };
+                let (size, allocated, modified) = (r.u64()?, r.u64()?, r.u32()?);
+                let meta = Meta { modified, size, allocated, is_dir };
                 Ok(Row { meta, folder: r.bytes()?.to_vec(), name: r.bytes()?.to_vec() })
             })
             .collect::<io::Result<_>>()?;
@@ -488,8 +612,85 @@ impl Client {
         Ok(Reader(&self.request(OP_CHANGES, &[])?).u8()? != 0)
     }
 
+    /// Something that changes whenever what is on the drives does.
+    pub fn stamp(&mut self) -> io::Result<u64> {
+        Reader(&self.request(OP_STAMP, &[])?).u64()
+    }
+
     pub fn status(&mut self) -> io::Result<String> {
         Ok(String::from_utf8_lossy(&self.request(OP_STATUS, &[])?).into_owned())
+    }
+
+    /// Every indexed drive with its space, and the drives still being indexed.
+    pub fn drives(&mut self) -> io::Result<(Vec<Drive>, String)> {
+        let reply = self.request(OP_DRIVES, &[])?;
+        let mut r = Reader(&reply);
+        let drives = (0..r.u32()?)
+            .map(|_| Ok(Drive { prefix: r.text()?, capacity: r.u64()?, free: r.u64()?, sum: r.sum()? }))
+            .collect::<io::Result<_>>()?;
+        Ok((drives, r.text()?))
+    }
+
+    /// What is directly in a folder, biggest first.
+    pub fn list(&mut self, path: &str, measure: Measure, limit: u32) -> io::Result<Listing> {
+        let mut body = vec![measure as u8];
+        body.extend(limit.to_le_bytes());
+        put_bytes(&mut body, path.as_bytes());
+        let reply = self.request(OP_LIST, &body)?;
+        let mut r = Reader(&reply);
+        let (path, sum, more, rest) = (r.text()?, r.sum()?, r.u32()?, r.sum()?);
+        let items = (0..r.u32()?).map(|_| r.item()).collect::<io::Result<_>>()?;
+        Ok(Listing { path, sum, items, more, rest })
+    }
+
+    /// A folder's contents as a tree of everything of at least `min` bytes; see `space::map`.
+    pub fn map(&mut self, path: &str, measure: Measure, min: u64, limit: u32) -> io::Result<(String, Vec<Node>)> {
+        let mut body = vec![measure as u8];
+        body.extend(min.to_le_bytes());
+        body.extend(limit.to_le_bytes());
+        put_bytes(&mut body, path.as_bytes());
+        let reply = self.request(OP_MAP, &body)?;
+        let mut r = Reader(&reply);
+        let path = r.text()?;
+        let nodes = (0..r.u32()?)
+            .map(|_| {
+                let kind = match r.u8()? {
+                    0 => NodeKind::File,
+                    1 => NodeKind::Folder,
+                    2 => NodeKind::Rest,
+                    _ => return Err(malformed()),
+                };
+                let children = r.u32()?;
+                Ok(Node { kind, children, sum: r.sum()?, name: r.bytes()?.to_vec() })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok((path, nodes))
+    }
+
+    /// Space by file type under a folder, or on every drive for an empty path.
+    pub fn types(&mut self, path: &str, measure: Measure, limit: u32) -> io::Result<(Vec<Type>, Sum)> {
+        let mut body = vec![measure as u8];
+        body.extend(limit.to_le_bytes());
+        put_bytes(&mut body, path.as_bytes());
+        let reply = self.request(OP_TYPES, &body)?;
+        let mut r = Reader(&reply);
+        let types = (0..r.u32()?)
+            .map(|_| Ok(Type { extension: r.bytes()?.to_vec(), sum: r.sum()? }))
+            .collect::<io::Result<_>>()?;
+        Ok((types, r.sum()?))
+    }
+
+    /// What everything a search finds takes, folders with all they hold.
+    pub fn matches(&mut self, query: &str, measure: Measure, limit: u32) -> io::Result<space::Matches> {
+        let mut body = vec![measure as u8];
+        body.extend(limit.to_le_bytes());
+        put_bytes(&mut body, query.as_bytes());
+        let reply = self.request(OP_MATCHES, &body)?;
+        let mut r = Reader(&reply);
+        let problem = Some(r.text()?).filter(|p| !p.is_empty());
+        let (count, total) = (r.u64()? as usize, r.sum()?);
+        let items = (0..r.u32()?).map(|_| Ok((r.text()?, r.item()?))).collect::<io::Result<_>>()?;
+        Ok(space::Matches { items, total, count, problem })
     }
 }
 
@@ -519,6 +720,23 @@ mod tests {
         let volumes = Arc::new(Mutex::new(vec![volume("C:", &names), volume("K:", &names)]));
         let server = Server::start(&name, Changeable(volumes.clone())).unwrap();
         (name, server, volumes)
+    }
+
+    #[test]
+    fn stamps_change_with_the_drives() {
+        let (name, _server, volumes) = start("stamp");
+        let mut c = Client::connect(&name).unwrap();
+        let first = c.stamp().unwrap();
+        assert_eq!(c.stamp().unwrap(), first);
+        let file = FileState { meta: Meta::default(), links: vec![(20, "new.txt".into())] };
+        volumes.lock().unwrap()[1].state.write().unwrap().apply(7000, Some(file));
+        let second = c.stamp().unwrap();
+        assert_ne!(second, first);
+        assert_eq!(Client::connect(&name).unwrap().stamp().unwrap(), second, "the same for everyone");
+        let gone = volumes.lock().unwrap().pop().unwrap();
+        assert_ne!(c.stamp().unwrap(), second);
+        volumes.lock().unwrap().push(gone);
+        assert_eq!(c.stamp().unwrap(), second);
     }
 
     #[test]

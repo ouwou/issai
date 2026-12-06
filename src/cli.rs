@@ -38,6 +38,7 @@ issai find TEXT                  search through the service
 issai syntax                     how to write searches
 issai version
 issai status                     what the service has indexed
+issai space  [FOLDER]            what takes room: drives, or the biggest things in a folder
 issai mcp                        answer searches from Claude (Claude starts this by itself)
 issai drive X: MODE              set how a drive is indexed (needs admin):
                                    auto, save, ram (never saved) or skip (not indexed)
@@ -111,6 +112,7 @@ pub fn run() -> ExitCode {
         "find" => return done(find(&args[1..].join(" "))),
         "drive" => return done(set_drive(&args[1..])),
         "status" => return done(Client::connect(PIPE).and_then(|mut c| c.status()).map(|s| print!("{s}"))),
+        "space" => return done(space(&args[1..])),
         _ => {}
     }
     if !["scan", "bench", "search", "run"].contains(&command.as_str()) {
@@ -235,6 +237,74 @@ fn find(text: &str) -> io::Result<()> {
         println!("{problem}");
     }
     println!("{} results in {:.1} ms", found.count, found.seconds * 1e3);
+    Ok(())
+}
+
+/// Prints what takes room. `--pipe NAME` talks to a test server.
+fn space(args: &[String]) -> io::Result<()> {
+    use crate::space::{Measure, human};
+    let (pipe, rest) = match args {
+        [flag, pipe, rest @ ..] if flag == "--pipe" => (pipe.as_str(), rest),
+        _ => (PIPE, args),
+    };
+    let path = rest.join(" ");
+    let mut client = Client::connect(pipe)?;
+    let start = Instant::now();
+    if path.is_empty() {
+        let (drives, indexing) = client.drives()?;
+        println!("{:<8} {:>10} {:>10} {:>10} {:>10}", "", "size", "free", "in files", "other");
+        for d in drives {
+            let used = d.capacity.saturating_sub(d.free);
+            let other = used.saturating_sub(d.sum.allocated);
+            let row = [d.capacity, d.free, d.sum.allocated, other].map(human);
+            println!("{:<8} {:>10} {:>10} {:>10} {:>10}", d.prefix, row[0], row[1], row[2], row[3]);
+        }
+        if !indexing.is_empty() {
+            println!("still being indexed: {indexing}");
+        }
+        println!("in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+        return Ok(());
+    }
+    let listing = client.list(&path, Measure::Allocated, 30)?;
+    let took = start.elapsed();
+    let s = &listing.sum;
+    println!(
+        "{}: {} on disk, {} of data, {} files, {} folders",
+        listing.path,
+        human(s.allocated),
+        human(s.size),
+        s.files,
+        s.folders
+    );
+    for item in &listing.items {
+        let mark = if item.is_dir { "\\" } else { "" };
+        println!("{:>10}  {}{mark}", human(item.sum.allocated), String::from_utf8_lossy(&item.name));
+    }
+    if listing.more > 0 {
+        println!("{:>10}  ({} more)", human(listing.rest.allocated), listing.more);
+    }
+    let start_types = Instant::now();
+    let (types, _) = client.types(&path, Measure::Allocated, 8)?;
+    let types: Vec<String> = types
+        .iter()
+        .map(|t| {
+            format!(
+                "{} {}",
+                if t.extension.is_empty() {
+                    "(none)".into()
+                } else {
+                    String::from_utf8_lossy(&t.extension).into_owned()
+                },
+                human(t.sum.allocated)
+            )
+        })
+        .collect();
+    println!("by type: {}", types.join(", "));
+    println!(
+        "listed in {:.0} ms, types in {:.0} ms",
+        took.as_secs_f64() * 1e3,
+        start_types.elapsed().as_secs_f64() * 1e3
+    );
     Ok(())
 }
 

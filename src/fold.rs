@@ -48,6 +48,11 @@ fn folded(mut b: &[u8]) -> impl Iterator<Item = u32> {
     })
 }
 
+/// Case-insensitive order alone: names that differ only in case are equal.
+pub fn compare_folded(a: &[u8], b: &[u8]) -> Ordering {
+    folded(a).cmp(folded(b))
+}
+
 /// Case-insensitive order, with exact bytes as the tie-break.
 pub fn compare(a: &[u8], b: &[u8]) -> Ordering {
     folded(a).cmp(folded(b)).then_with(|| a.cmp(b))

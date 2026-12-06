@@ -485,7 +485,7 @@ pub mod tests {
                 2 => u32::MAX as u64 + i as u64,
                 _ => 5,
             };
-            let meta = Meta { size, modified: (i * 31 % 700) as u32, is_dir: false };
+            let meta = Meta { size, modified: (i * 31 % 700) as u32, ..Default::default() };
             let name = if i % 5 == 0 { format!("f{i}new") } else { format!("f{i}") };
             let now = Some(FileState { meta, links: vec![(20, name.into_bytes())] });
             volumes[i % 2].state.write().unwrap().apply(record, now);
@@ -568,7 +568,7 @@ pub mod tests {
     }
 
     fn file(name: &str, size: u64) -> Option<FileState> {
-        let meta = Meta { size, modified: size as u32 % 50, is_dir: false };
+        let meta = Meta { size, modified: size as u32 % 50, ..Default::default() };
         Some(FileState { meta, links: vec![(20, name.as_bytes().to_vec())] })
     }
 

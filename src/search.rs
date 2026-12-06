@@ -471,7 +471,9 @@ mod tests {
         for record in 100..1500u32 {
             let is_dir = record < 500;
             let parent = if record < 105 { 5 } else { 100 + rng.below((record - 100).min(400)) };
-            batch.files.push((record, Meta { is_dir, size: rng.below(3000) as u64, modified: record }));
+            batch
+                .files
+                .push((record, Meta { is_dir, size: rng.below(3000) as u64, modified: record, ..Default::default() }));
             let name = format!("{}{}", words[rng.below(8) as usize], words[rng.below(8) as usize]);
             batch.names.extend_from_slice(name.as_bytes());
             batch.links.push(Link { record, parent, name_end: batch.names.len() as u32 });
@@ -483,7 +485,8 @@ mod tests {
         // Renames, moves and deletions of folders as well as files.
         for _ in 0..200 {
             let record = 100 + rng.below(1600);
-            let meta = Meta { is_dir: record < 500, size: rng.below(3000) as u64, modified: record };
+            let meta =
+                Meta { is_dir: record < 500, size: rng.below(3000) as u64, modified: record, ..Default::default() };
             let parent = if record < 106 { 5 } else { 100 + rng.below((record - 100).min(400)) };
             let name = words[rng.below(8) as usize].as_bytes().to_vec();
             let now = (rng.below(5) > 0 || record < 500).then(|| FileState { meta, links: vec![(parent, name)] });

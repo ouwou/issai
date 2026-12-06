@@ -33,6 +33,11 @@ Confirm-That 'it finds a file' ("$found" -match 'System32\\notepad\.exe')
 $asked = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"notepad.exe"}}}'
 $answer = $asked | & "$dir\issai.exe" mcp
 Confirm-That 'Claude can search' ("$answer" -match 'System32\\\\notepad\.exe')
+$space = & "$dir\issai.exe" space "$env:SystemRoot"
+Confirm-That 'it adds up what folders take' ("$space" -match 'System32\\' -and $LASTEXITCODE -eq 0)
+$asked = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cleanup_candidates","arguments":{}}}'
+$answer = $asked | & "$dir\issai.exe" mcp
+Confirm-That 'Claude can ask what takes up space' ("$answer" -match 'Nothing was deleted')
 
 # As Settings does it.
 Invoke-Expression "& $((Get-ItemProperty $app).UninstallString)"

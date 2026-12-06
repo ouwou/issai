@@ -14,7 +14,10 @@ directly instead of walking folders, then follows Windows' change journal to sta
   [Everything](https://www.voidtools.com/), which inspired it.
 - **Private.** No network access and no telemetry. A drive's file names are never written to
   another drive.
-- **Useful to Claude.** Claude Code and Claude Desktop can search with it too, if you let them.
+- **Shows what takes up space.** Disk Usage opens instantly from the same index: folders, file
+  types and a map of every drive, without scanning anything.
+- **Useful to Claude.** Claude Code and Claude Desktop can search with it too, and ask what takes
+  up space, if you let them.
 
 ## Install
 
@@ -59,7 +62,27 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 | `exact:` `startwith:` `endwith:` `noext:` | whole or part of the name |
 
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
-`C:\Program Files\issai`: `issai find TEXT`, `issai status`, and `issai help` for everything else.
+`C:\Program Files\issai`: `issai find TEXT`, `issai space [FOLDER]`, `issai status`, and
+`issai help` for everything else.
+
+## Disk Usage
+
+![Disk Usage: folders by size with bars, file types with their colours, and a map of the whole drive](assets/disk-usage.png)
+
+View > Disk Usage (<kbd>Ctrl</kbd>+<kbd>U</kbd>), or the notification area icon, shows what takes up
+space on each drive. Since issai already knows every file, it opens at once instead of scanning,
+and keeps up as files change.
+
+- **The tree** lists folders biggest first, with their share of the folder they are in. Arrow keys
+  open and close folders, <kbd>Backspace</kbd> goes up, and "Show Only This Folder" zooms in.
+- **The types** add up space by extension. Selecting one lights up its files in the map.
+- **The map** draws every file as a rectangle the size of the room it takes. Clicking one finds it
+  in the tree; double-clicking zooms into its folder.
+- Right-click anything for Explorer's menu, to open, delete or look at its properties. "Show in
+  Disk Usage" on a search result opens it there.
+
+Sizes are what files take on disk, counting compression and each hard link once; clicking the Size
+column shows the size of their data instead.
 
 ## Claude
 
@@ -71,6 +94,12 @@ The paths that Claude finds go into your conversations, and so to Anthropic. iss
 sends nothing anywhere. Tools > Options turns this off, or leaves out drives that may be encrypted
 or removed (USB, VeraCrypt, virtual disks; BitLocker on an internal disk is not recognised there).
 Turning it off takes issai out of Claude's settings again, and later updates leave it out.
+
+Besides searching, Claude can ask what takes up space (`disk_usage`, `space_by_type`,
+`space_of_matches`) and for places that commonly waste it, such as caches, build folders, old
+Windows updates and the recycle bin, with how to clean each (`cleanup_candidates`). So "how can I
+free up space on C:?" gets an answer in about a second, without Claude writing scripts. issai never
+deletes anything itself.
 
 By hand: `claude mcp add --scope user issai -- "C:\Program Files\issai\issai.exe" mcp`.
 

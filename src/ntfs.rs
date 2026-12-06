@@ -9,6 +9,8 @@ pub const ATTR_LIST: u32 = 0x20;
 pub const ATTR_FILE_NAME: u32 = 0x30;
 pub const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
+const DATA_COMPRESSED: u16 = 0x00FF;
+const DATA_SPARSE: u16 = 0x8000;
 
 const RECORD_IN_USE: u16 = 0x1;
 const RECORD_IS_DIR: u16 = 0x2;
@@ -154,6 +156,26 @@ impl<'a> Attribute<'a> {
             return Some(u32_at(self.bytes, 0x10)? as u64);
         }
         (self.lowest_vcn()? == 0).then(|| u64_at(self.bytes, 0x30))?
+    }
+
+    /// Bytes the data takes in clusters: none while it lives in the record itself, and for
+    /// compressed or sparse data only what is really allocated. `None` for the continuation
+    /// pieces of a split attribute.
+    pub fn allocated_size(&self) -> Option<u64> {
+        if self.is_resident() {
+            return Some(0);
+        }
+        if self.lowest_vcn()? != 0 {
+            return None;
+        }
+        let flags = u16_at(self.bytes, 0x0C)?;
+        // The total is only there when the header is long enough for it, before any name or runs.
+        let named = self.bytes[9] != 0;
+        let after_header = if named { u16_at(self.bytes, 0x0A)? } else { u16_at(self.bytes, 0x20)? };
+        if flags & (DATA_COMPRESSED | DATA_SPARSE) != 0 && after_header >= 0x48 {
+            return u64_at(self.bytes, 0x40);
+        }
+        u64_at(self.bytes, 0x28)
     }
 
     pub fn lowest_vcn(&self) -> Option<u64> {
@@ -414,6 +436,37 @@ mod tests {
     }
 
     #[test]
+    fn allocation_counts_what_is_on_disk() {
+        let parse = |a: &[u8]| {
+            let mut r = record(1, 0, &[a.to_vec()]);
+            apply_fixup(&mut r);
+            let rec = Record::parse(&r).unwrap();
+            rec.attributes().next().unwrap().allocated_size()
+        };
+        let mut plain = non_resident(ATTR_DATA, 0, 5000, &[0x11, 2, 9, 0]);
+        plain[0x28..0x30].copy_from_slice(&8192u64.to_le_bytes());
+        assert_eq!(parse(&plain), Some(8192));
+        // Sparse, as cloud files that are not downloaded are: only the total counts.
+        let mut sparse = non_resident(ATTR_DATA, 0, 0, &[]);
+        sparse.truncate(0x40);
+        sparse.extend([0; 8]);
+        sparse.extend([0x11, 2, 9, 0, 0, 0, 0, 0]);
+        let len = sparse.len() as u32;
+        sparse[4..8].copy_from_slice(&len.to_le_bytes());
+        sparse[0x0C..0x0E].copy_from_slice(&DATA_SPARSE.to_le_bytes());
+        sparse[0x20..0x22].copy_from_slice(&0x48u16.to_le_bytes());
+        sparse[0x28..0x30].copy_from_slice(&(1u64 << 30).to_le_bytes());
+        sparse[0x40..0x48].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(parse(&sparse), Some(4096));
+        // A short header has no total, whatever the flags say.
+        let mut short = plain.clone();
+        short[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse(&short), Some(8192));
+        assert_eq!(parse(&non_resident(ATTR_DATA, 3, 0, &[0])), None);
+        assert_eq!(parse(&std_info(1)), Some(0));
+    }
+
+    #[test]
     fn corrupt_records_never_panic() {
         let good =
             record(3, 0, &[std_info(1), file_name(5, &[65; 40], 3), non_resident(ATTR_DATA, 0, 9, &[0x11, 1, 2, 0])]);
@@ -429,7 +482,7 @@ mod tests {
             apply_fixup(&mut r);
             let Some(rec) = Record::parse(&r) else { continue };
             for a in rec.attributes() {
-                let _ = (a.is_unnamed(), a.data_size(), a.runs().is_some(), a.modified());
+                let _ = (a.is_unnamed(), a.data_size(), a.allocated_size(), a.runs().is_some(), a.modified());
                 if let Some(v) = a.resident_value() {
                     attribute_list(v);
                 }

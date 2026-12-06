@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::index::{Batch, Builder, Index, Link, Meta, ROOT_RECORD};
+use crate::index::{Batch, Builder, Index, Link, Meta, ROOT_RECORD, usual_allocation};
 use crate::journal;
 use crate::ntfs::{self, ATTR_DATA, ATTR_FILE_NAME, ATTR_STANDARD_INFORMATION, Fixup, Record, Run};
 use crate::state::FileState;
@@ -62,7 +62,7 @@ fn parse_record(rec: &Record, number: u32, out: &mut Batch) {
         },
     };
     let is_ext = rec.base.is_some();
-    let mut meta = Meta { modified: 0, size: 0, is_dir: rec.is_dir };
+    let mut meta = Meta { is_dir: rec.is_dir, ..Default::default() };
 
     for attr in rec.attributes() {
         match attr.kind {
@@ -77,8 +77,15 @@ fn parse_record(rec: &Record, number: u32, out: &mut Batch) {
                 name.push_wtf8(names);
                 links.push(Link { record: owner, parent, name_end: names.len() as u32 });
             }
-            ATTR_DATA if attr.is_unnamed() => {
-                let Some(size) = attr.data_size() else { continue };
+            ATTR_DATA => {
+                // Named streams count on disk too: Windows keeps compressed system files in one.
+                if let Some(allocated) = attr.allocated_size() {
+                    match is_ext {
+                        true => out.ext_allocated.push((owner, allocated)),
+                        false => meta.allocated = meta.allocated.saturating_add(allocated),
+                    }
+                }
+                let Some(size) = attr.data_size().filter(|_| attr.is_unnamed()) else { continue };
                 if is_ext {
                     out.ext_sizes.push((owner, size));
                 } else {
@@ -121,13 +128,14 @@ pub fn read_file(vol: &Volume, number: u32) -> io::Result<Option<FileState>> {
                 .collect();
             if !file.meta.is_dir {
                 file.meta.size = size;
+                file.meta.allocated = file.meta.allocated.max(usual_allocation(size, vol.info.cluster));
             }
         }
         return Ok(Some(file));
     };
     let pieces: BTreeSet<u32> = ntfs::attribute_list(list)
         .iter()
-        .filter(|e| e.kind == ATTR_FILE_NAME || (e.kind == ATTR_DATA && e.unnamed))
+        .filter(|e| e.kind == ATTR_FILE_NAME || e.kind == ATTR_DATA)
         .filter_map(|e| u32::try_from(e.record).ok())
         .filter(|&r| r != number)
         .collect();
@@ -311,7 +319,7 @@ pub fn scan(letter: char, gentle: bool, finishing: &Mutex<()>) -> io::Result<Sca
     let serial = vol.info.serial;
     let mut source = Source { letter, gentle, vol: Some(vol), opened: start, serial };
 
-    let mut builder = Builder::default();
+    let mut builder = Builder::new(cluster);
     let mut reading = Duration::ZERO;
 
     std::thread::scope(|s| -> io::Result<()> {
@@ -461,6 +469,44 @@ mod tests {
         );
         assert_eq!(rows(&ix), [(101, 5, "big.bin".into(), 9 << 32, false)]);
         assert_eq!(ix.meta(0).modified, 1);
+    }
+
+    #[test]
+    fn counts_what_files_take_on_disk() {
+        let data = |size: u64, allocated: u64, named: bool| {
+            let mut a = non_resident(ATTR_DATA, 0, size, &[0x11, 1, 2, 0]);
+            a[0x28..0x30].copy_from_slice(&allocated.to_le_bytes());
+            if named {
+                a[9] = 1;
+                a[0x0A..0x0C].copy_from_slice(&0x40u16.to_le_bytes());
+            }
+            a
+        };
+        let name = |s: &str| file_name(5, &utf16(s), 1);
+        let ix = build(
+            100,
+            vec![
+                record(1, 0, &[name("small"), resident(ATTR_DATA, b"hello")]),
+                // Compressed by Windows: the data is in a named stream, partly in an extension record.
+                record(1, 0, &[name("system.dll"), data(5000, 0, false), data(0, 4096, true)]),
+                record(1, 101 | 3 << 48, &[data(0, 8192, true)]),
+                record(1, 0, &[name("plain"), data(5000, 8192, false)]),
+                record(1, 0, &[name("empty")]),
+            ],
+        );
+        let on_disk: Vec<(String, u64, u64)> = (0..ix.len() as u32)
+            .map(|e| (String::from_utf8(ix.name(e).to_vec()).unwrap(), ix.meta(e).size, ix.meta(e).allocated))
+            .collect();
+        assert_eq!(
+            on_disk,
+            [
+                ("small".into(), 5, 0),
+                ("system.dll".into(), 5000, 12288),
+                ("plain".into(), 5000, 8192),
+                ("empty".into(), 0, 0)
+            ]
+        );
+        assert_eq!((ix.unallocated.iter().count(), ix.odd_entries.len()), (1, 1));
     }
 
     #[test]

@@ -11,6 +11,8 @@ mod modal;
 mod options;
 pub(crate) mod text;
 pub mod tray;
+mod treemap;
+mod usage;
 mod worker;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -57,6 +59,8 @@ const WM_RENAME: u32 = WM_APP + 6;
 const WM_SHOW: u32 = WM_APP + 3;
 /// Sent by the installer: really exit.
 pub const WM_EXIT: u32 = WM_APP + 4;
+/// The Disk Usage window was closed.
+const WM_USAGE_CLOSED: u32 = WM_APP + 7;
 const HOTKEY: i32 = 1;
 const TIMER: usize = 1;
 /// How often to look for changes while the window is visible.
@@ -102,6 +106,8 @@ const ID_SELECT_ALL: u16 = 117;
 const ID_COPY_FILES: u16 = 118;
 const ID_DELETE: u16 = 119;
 const ID_RENAME: u16 = 120;
+const ID_USAGE: u16 = 121;
+const ID_SHOW_USAGE: u16 = 122;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -153,6 +159,7 @@ struct App {
     /// Started for development: leaves no traces and does not take over keys.
     dev: bool,
     shot: Option<String>,
+    pipe: String,
 }
 
 thread_local! {
@@ -167,6 +174,7 @@ pub fn run() {
     let mut pipe = PIPE.to_string();
     let mut query = String::new();
     let mut shot = None;
+    let mut usage: Option<String> = None;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -179,6 +187,8 @@ pub fn run() {
             "--offscreen" => offscreen = true,
             "--background" => background = true,
             "--shot" => shot = args.next(),
+            // Opens Disk Usage at a folder, or at the system drive for "".
+            "--usage" => usage = Some(args.next().unwrap_or_default()),
             text => query = text.to_string(),
         }
     }
@@ -237,7 +247,7 @@ pub fn run() {
         }
 
         let target = window as isize;
-        let worker = Worker::start(pipe, move |event| {
+        let worker = Worker::start(pipe.clone(), move |event| {
             let boxed = Box::into_raw(Box::new(event));
             if PostMessageW(target as HWND, WM_EVENT, 0, boxed as LPARAM) == 0 {
                 drop(Box::from_raw(boxed));
@@ -275,11 +285,22 @@ pub fn run() {
             bookmarks_menu: Cell::new(bookmarks_menu),
             dev,
             shot,
+            pipe,
         };
         APP.with(|a| a.set(app).ok().expect("set once"));
         with_app(|a| {
             a.create_controls(&query);
             a.show_bookmarks();
+            if let Some(path) = &usage {
+                let path = Some(path.as_str()).filter(|p| !p.is_empty());
+                usage::open(&a.pipe, path, None, dev, offscreen);
+                if offscreen {
+                    if a.shot.is_some() {
+                        SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS * 2, None);
+                    }
+                    return;
+                }
+            }
             if offscreen {
                 ShowWindow(window, SW_SHOWNOACTIVATE);
                 a.search(false);
@@ -303,7 +324,9 @@ pub fn run() {
         let keys = accelerators();
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if TranslateAcceleratorW(window, keys, &message) == 0 {
+            // The keys are for the main window only, not for Disk Usage.
+            let for_main = GetAncestor(message.hwnd, GA_ROOT) == window;
+            if !for_main || TranslateAcceleratorW(window, keys, &message) == 0 {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -379,6 +402,8 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (ID_SORT_MODIFIED, "Sort by &Date Modified"),
                 (0, ""),
                 (ID_REFRESH, "&Refresh\tF5"),
+                (0, ""),
+                (ID_USAGE, "Disk &Usage\tCtrl+U"),
             ],
         );
         let search =
@@ -421,6 +446,7 @@ unsafe fn accelerators() -> HACCEL {
         key(FCONTROL | FSHIFT, b'C' as u16, ID_COPY_PATH),
         key(FCONTROL, b'F' as u16, ID_FOCUS),
         key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
+        key(FCONTROL, b'U' as u16, ID_USAGE),
         key(0, VK_F2, ID_RENAME),
         key(0, VK_F3, ID_FOCUS),
         key(0, VK_F5, ID_REFRESH),
@@ -604,7 +630,12 @@ impl App {
     unsafe fn close(&self) {
         unsafe {
             if self.dev || !self.config.borrow().background {
-                DestroyWindow(self.window.get());
+                // Disk Usage keeps the program running while it is open.
+                if usage::is_visible() {
+                    self.hide();
+                } else {
+                    DestroyWindow(self.window.get());
+                }
                 return;
             }
             self.hide();
@@ -744,7 +775,13 @@ impl App {
             let window = self.window.get();
             let mut p: POINT = std::mem::zeroed();
             GetCursorPos(&mut p);
-            let menu = popup(&[(ID_SHOW, "&Show issai"), (ID_OPTIONS, "&Options..."), (0, ""), (ID_EXIT, "E&xit")]);
+            let menu = popup(&[
+                (ID_SHOW, "&Show issai"),
+                (ID_USAGE, "Disk &Usage"),
+                (ID_OPTIONS, "&Options..."),
+                (0, ""),
+                (ID_EXIT, "E&xit"),
+            ]);
             SetMenuDefaultItem(menu, ID_SHOW as u32, 0);
             // Required for the menu to close when clicking elsewhere.
             SetForegroundWindow(window);
@@ -1296,6 +1333,8 @@ impl App {
                 SendMessageW(self.edit.get(), EM_SETSEL, 0, -1);
             },
             ID_REFRESH => self.search(true),
+            ID_USAGE => usage::open(&self.pipe, None, None, self.dev, false),
+            ID_SHOW_USAGE => unsafe { self.show_usage() },
             ID_SHOW => unsafe { self.show() },
             ID_OPTIONS => unsafe { self.options() },
             ID_SYNTAX => unsafe {
@@ -1476,6 +1515,7 @@ impl App {
                 (ID_OPEN_FOLDER, "Open Folder\tCtrl+Enter"),
                 (ID_COPY_NAME, "Copy Name"),
                 (ID_COPY_PATH, "Copy Full Path\tCtrl+Shift+C"),
+                (ID_SHOW_USAGE, "Show in Disk &Usage"),
                 (0, ""),
             ];
             let menu;
@@ -1625,39 +1665,63 @@ impl App {
         }
     }
 
-    unsafe fn take_shot(&self, file: &str) {
-        unsafe {
-            let window = self.window.get();
-            let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(window, &mut r);
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let screen = GetDC(null_mut());
-            let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, w, h);
-            let old = SelectObject(dc, bitmap);
-            RedrawWindow(window, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-            PrintWindow(window, dc, 0);
-            SelectObject(dc, old);
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w;
-            info.bmiHeader.biHeight = h;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut pixels = vec![0u8; (w * h * 4) as usize];
-            GetDIBits(dc, bitmap, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
-            let mut out = b"BM".to_vec();
-            out.extend((54 + pixels.len() as u32).to_le_bytes());
-            out.extend([0; 4]);
-            out.extend(54u32.to_le_bytes());
-            let header = &info.bmiHeader as *const _ as *const u8;
-            out.extend_from_slice(std::slice::from_raw_parts(header, 40));
-            out.extend(pixels);
-            let _ = std::fs::write(file, out);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            ReleaseDC(null_mut(), screen);
+    /// Opens Disk Usage at the selected folder, or at the folder of the selected file.
+    unsafe fn show_usage(&self) {
+        let Some(index) = self.selected() else { return };
+        let Some((folder, name, is_dir)) = self.row(index, |r| (r.folder.clone(), r.name.clone(), r.meta.is_dir))
+        else {
+            return;
+        };
+        let path = String::from_utf16_lossy(&full_path(&folder, &name));
+        let folder = String::from_utf8_lossy(&folder).into_owned();
+        match is_dir {
+            true => usage::open(&self.pipe, Some(&path), None, self.dev, false),
+            false => usage::open(&self.pipe, Some(&folder), Some(&path), self.dev, false),
         }
+    }
+
+    /// Shows the search box with this text and its results.
+    unsafe fn search_for(&self, text: &str) {
+        unsafe {
+            self.show();
+            SetWindowTextW(self.edit.get(), wide(text).as_ptr());
+            SendMessageW(self.edit.get(), EM_SETSEL, text.len(), text.len() as LPARAM);
+        }
+    }
+}
+
+/// Saves a picture of a window as a bitmap file.
+unsafe fn shoot(window: HWND, file: &str) {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(window, &mut r);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bitmap);
+        RedrawWindow(window, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        PrintWindow(window, dc, 0);
+        SelectObject(dc, old);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(dc, bitmap, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+        let mut out = b"BM".to_vec();
+        out.extend((54 + pixels.len() as u32).to_le_bytes());
+        out.extend([0; 4]);
+        out.extend(54u32.to_le_bytes());
+        let header = &info.bmiHeader as *const _ as *const u8;
+        out.extend_from_slice(std::slice::from_raw_parts(header, 40));
+        out.extend(pixels);
+        let _ = std::fs::write(file, out);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
     }
 }
 
@@ -1851,7 +1915,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_TIMER if wparam == SHOT_TIMER => {
                 with_app(|a| {
                     if let Some(file) = &a.shot {
-                        a.take_shot(file);
+                        if usage::is_visible() { usage::shoot(file) } else { shoot(window, file) }
                     }
                 });
                 DestroyWindow(window);
@@ -1922,6 +1986,15 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_CLOSE => {
                 with_app(|a| a.close());
+                return 0;
+            }
+            WM_USAGE_CLOSED => {
+                with_app(|a| {
+                    let gone = IsWindowVisible(window) == 0;
+                    if gone && (a.dev || !a.config.borrow().background) {
+                        DestroyWindow(window);
+                    }
+                });
                 return 0;
             }
             WM_EXIT => {

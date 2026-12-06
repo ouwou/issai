@@ -14,10 +14,12 @@ use crate::mapped::MappedFile;
 use crate::names::Names;
 use crate::state::{Added, Overlay, State};
 
-const BASE_MAGIC: u64 = u64::from_le_bytes(*b"ISSAIBS2");
-const DELTA_MAGIC: u64 = u64::from_le_bytes(*b"ISSAIDL1");
+const BASE_MAGIC: u64 = u64::from_le_bytes(*b"ISSAIBS3");
+const DELTA_MAGIC: u64 = u64::from_le_bytes(*b"ISSAIDL2");
 const ALIGN: usize = 4096;
-const SECTIONS: usize = 15;
+const SECTIONS: usize = 19;
+/// Words before the sections in a base file's header.
+const HEAD: usize = 7;
 
 /// Where in a volume's history an index belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +199,10 @@ fn write_base(f: &mut File, serial: u64, generation: u64, ix: &Index, position: 
         ix.dirs.0.as_bytes(),
         ix.big_entries.as_bytes(),
         ix.big_sizes.as_bytes(),
+        ix.unallocated.0.as_bytes(),
+        ix.odd.0.as_bytes(),
+        ix.odd_entries.as_bytes(),
+        ix.odd_allocated.as_bytes(),
         ix.extra_records.as_bytes(),
         ix.order.as_bytes(),
         ix.order_starts.as_bytes(),
@@ -204,7 +210,9 @@ fn write_base(f: &mut File, serial: u64, generation: u64, ix: &Index, position: 
         ix.names.blocks.as_bytes(),
         &frequency,
     ];
-    let mut head = vec![BASE_MAGIC, serial, generation, position.journal, position.usn as u64, ix.names.count as u64];
+    let mut head =
+        vec![BASE_MAGIC, serial, generation, position.journal, position.usn as u64, ix.names.count as u64, ix.cluster];
+    assert_eq!(head.len(), HEAD);
     let mut offset = ALIGN;
     for s in sections {
         f.seek(SeekFrom::Start(offset as u64))?;
@@ -226,19 +234,19 @@ fn write_base(f: &mut File, serial: u64, generation: u64, ix: &Index, position: 
 fn read_base(path: &Path, map: bool) -> io::Result<(Index, u64, u64, Position)> {
     // Sharing delete lets a superseded file be removed while it is still mapped elsewhere.
     let file = Arc::new(MappedFile::open(&File::open(path)?)?);
-    const WORDS: usize = 6 + 3 * SECTIONS;
+    const WORDS: usize = HEAD + 3 * SECTIONS;
     let head = file.bytes().get(..WORDS * 8 + 8).ok_or_else(|| bad("truncated"))?;
     let w: Vec<u64> = head.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     if w[0] != BASE_MAGIC || w[WORDS] != checksum(&head[..WORDS * 8]) {
         return Err(bad("bad header"));
     }
-    for s in w[6..WORDS].chunks_exact(3) {
+    for s in w[HEAD..WORDS].chunks_exact(3) {
         let bytes = file.bytes().get(s[0] as usize..).and_then(|b| b.get(..s[1] as usize));
         if bytes.is_none_or(|b| checksum(b) != s[2]) {
             return Err(bad("bad section"));
         }
     }
-    let mut next = w[6..WORDS].chunks_exact(3);
+    let mut next = w[HEAD..WORDS].chunks_exact(3);
     fn column<'a, T: Plain>(
         (file, map): (&Arc<MappedFile>, bool),
         sections: &mut impl Iterator<Item = &'a [u64]>,
@@ -257,6 +265,11 @@ fn read_base(path: &Path, map: bool) -> io::Result<(Index, u64, u64, Position)> 
         dirs: Bits(column(source, &mut next)?),
         big_entries: column(source, &mut next)?,
         big_sizes: column(source, &mut next)?,
+        unallocated: Bits(column(source, &mut next)?),
+        odd: Bits(column(source, &mut next)?),
+        odd_entries: column(source, &mut next)?,
+        odd_allocated: column(source, &mut next)?,
+        cluster: w[6].max(1),
         extra_records: column(source, &mut next)?,
         order: column(source, &mut next)?,
         order_starts: column(source, &mut next)?,
@@ -277,6 +290,7 @@ fn read_base(path: &Path, map: bool) -> io::Result<(Index, u64, u64, Position)> 
 fn put_meta(out: &mut Vec<u8>, m: Meta) {
     out.extend(m.modified.to_le_bytes());
     out.extend((m.size << 1 | m.is_dir as u64).to_le_bytes());
+    out.extend(m.allocated.to_le_bytes());
 }
 
 fn encode_overlay(o: &Overlay) -> Vec<u8> {
@@ -319,7 +333,8 @@ fn decode_overlay(body: &[u8], base: &Index) -> Option<Overlay> {
         fn meta(&mut self) -> Option<Meta> {
             let modified = self.u32()?;
             let packed = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
-            Some(Meta { modified, size: packed >> 1, is_dir: packed & 1 != 0 })
+            let allocated = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
+            Some(Meta { modified, size: packed >> 1, allocated, is_dir: packed & 1 != 0 })
         }
     }
     let mut r = Reader(body);

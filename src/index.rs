@@ -16,11 +16,21 @@ pub const FIRST_OF_NAME: u32 = 1 << 31;
 pub const ORDER_STEP: usize = 64;
 /// Marks sizes stored in `big_sizes`.
 const BIG: u32 = u32::MAX;
+/// The usual NTFS cluster, assumed where nothing else is known.
+pub const CLUSTER: u64 = 4096;
+
+/// What a file of `size` bytes usually takes on disk.
+pub fn usual_allocation(size: u64, cluster: u64) -> u64 {
+    size.checked_next_multiple_of(cluster.max(1)).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Meta {
     pub modified: u32,
     pub size: u64,
+    /// Bytes taken on disk by all its data, which differs from `size` for files small enough to
+    /// live in the MFT and for compressed, sparse and cloud files.
+    pub allocated: u64,
     pub is_dir: bool,
 }
 
@@ -44,6 +54,8 @@ pub struct Batch {
     pub ext_names: Vec<u8>,
     pub ext_links: Vec<Link>,
     pub ext_sizes: Vec<(u32, u64)>,
+    /// Allocation of data in extension records, to add to the owner's.
+    pub ext_allocated: Vec<(u32, u64)>,
     /// Records that changed while being read.
     pub torn: Vec<u32>,
 }
@@ -73,6 +85,15 @@ pub struct Index {
     /// Entries with sizes that do not fit `size`, sorted, and those sizes.
     pub big_entries: Column<u32>,
     pub big_sizes: Column<u64>,
+    /// Primaries that take nothing on disk although they have data: kept in the MFT, or in
+    /// the cloud.
+    pub unallocated: Bits,
+    /// Primaries that take neither that nor their usual allocation; `odd_entries` lists them,
+    /// sorted, and `odd_allocated` what they take.
+    pub odd: Bits,
+    pub odd_entries: Column<u32>,
+    pub odd_allocated: Column<u64>,
+    pub cluster: u64,
     /// Record of each extra hard link, sorted.
     pub extra_records: Column<u32>,
     /// Named entries in name order. The first entry of each name carries `FIRST_OF_NAME`.
@@ -167,7 +188,21 @@ impl Index {
             }
             small => small as u64,
         };
-        Meta { modified: self.modified[p as usize], size, is_dir: self.dirs.get(p) }
+        let allocated = if self.unallocated.get(p) {
+            0
+        } else if self.odd.get(p) {
+            let i = self.odd_entries.binary_search(&p).expect("odd entries are listed");
+            self.odd_allocated[i]
+        } else {
+            usual_allocation(size, self.cluster)
+        };
+        Meta { modified: self.modified[p as usize], size, allocated, is_dir: self.dirs.get(p) }
+    }
+
+    /// Whether `entry` is the one entry of its file that counts its size, which every file has
+    /// one of however many hard links it has.
+    pub fn is_primary(&self, entry: u32) -> bool {
+        (entry as usize) < self.primaries()
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -179,6 +214,10 @@ impl Index {
             + self.dirs.0.bytes()
             + self.big_entries.bytes()
             + self.big_sizes.bytes()
+            + self.unallocated.0.bytes()
+            + self.odd.0.bytes()
+            + self.odd_entries.bytes()
+            + self.odd_allocated.bytes()
             + self.extra_records.bytes()
             + self.order.bytes()
             + self.order_starts.bytes()
@@ -186,8 +225,8 @@ impl Index {
     }
 }
 
-#[derive(Default)]
 pub struct Builder {
+    cluster: u64,
     present: Bits,
     last_record: Option<u32>,
     parent: Column<u32>,
@@ -196,6 +235,10 @@ pub struct Builder {
     size: Column<u32>,
     dirs: Bits,
     big_sizes: Vec<(u32, u64)>,
+    unallocated: Bits,
+    /// Later items replace earlier ones; `USUAL` takes an entry off the list.
+    odd: Vec<(u32, u64)>,
+    ext_allocated: Vec<(u32, u64)>,
     extras: Vec<Extra>,
     ext_links: Vec<Extra>,
     ext_sizes: Vec<(u32, u64)>,
@@ -210,7 +253,39 @@ struct Extra {
     name: u32,
 }
 
+/// Stands for the usual allocation in `Builder::odd`.
+const USUAL: u64 = u64::MAX;
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new(CLUSTER)
+    }
+}
+
 impl Builder {
+    pub fn new(cluster: u64) -> Self {
+        Self {
+            cluster: cluster.max(1),
+            present: Bits::default(),
+            last_record: None,
+            parent: Column::default(),
+            name: Column::default(),
+            modified: Column::default(),
+            size: Column::default(),
+            dirs: Bits::default(),
+            big_sizes: Vec::new(),
+            unallocated: Bits::default(),
+            odd: Vec::new(),
+            ext_allocated: Vec::new(),
+            extras: Vec::new(),
+            ext_links: Vec::new(),
+            ext_sizes: Vec::new(),
+            names: NameBuilder::default(),
+            torn: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
+
     /// Batches must arrive in record order.
     pub fn add(&mut self, batch: Batch) {
         let mut links = batch.links.iter().peekable();
@@ -223,6 +298,7 @@ impl Builder {
             self.modified.push(meta.modified);
             self.size.push(0);
             self.set_size(entry, meta.size);
+            self.set_allocated(entry, meta.size, meta.allocated, false);
             if meta.is_dir {
                 self.dirs.set(entry);
             }
@@ -250,6 +326,7 @@ impl Builder {
             self.ext_links.push(Extra { record: link.record, parent: link.parent, name });
         }
         self.ext_sizes.extend(batch.ext_sizes);
+        self.ext_allocated.extend(batch.ext_allocated);
         self.torn.extend(batch.torn);
     }
 
@@ -268,12 +345,63 @@ impl Builder {
         };
     }
 
+    /// `again` when the entry may already be on the odd list.
+    fn set_allocated(&mut self, entry: u32, size: u64, allocated: u64, again: bool) {
+        self.unallocated.clear(entry);
+        let usual = allocated == usual_allocation(size, self.cluster);
+        if allocated == 0 && size > 0 {
+            self.unallocated.set(entry);
+        } else if !usual || again {
+            self.odd.push((entry, if usual { USUAL } else { allocated }));
+        }
+    }
+
+    /// Sizes of entries so far, before any from extension records.
+    fn size_of(&self, entry: u32) -> u64 {
+        match self.size[entry as usize] {
+            BIG => self.big_sizes.iter().rev().find(|b| b.0 == entry).map_or(0, |b| b.1),
+            small => small as u64,
+        }
+    }
+
     pub fn finish(mut self) -> Index {
         let present = Ranked::new(std::mem::take(&mut self.present));
+        // Data in extension records adds to what the base record holds, which was judged against
+        // the size the base record gave.
+        let mut extra: Vec<(u32, u64)> = std::mem::take(&mut self.ext_allocated)
+            .into_iter()
+            .filter_map(|(record, allocated)| Some((present.rank(record)?, allocated)))
+            .collect();
+        extra.sort_unstable_by_key(|e| e.0);
+        extra.dedup_by(|later, first| {
+            let same = later.0 == first.0;
+            if same {
+                first.1 = first.1.saturating_add(later.1);
+            }
+            same
+        });
+        let odd: std::collections::HashMap<u32, u64> = match extra.is_empty() {
+            true => Default::default(),
+            false => self.odd.iter().copied().collect(),
+        };
+        let mut totals = Vec::with_capacity(extra.len());
+        for (entry, more) in extra {
+            let size = self.size_of(entry);
+            let base = match odd.get(&entry) {
+                _ if self.unallocated.get(entry) => 0,
+                Some(&a) if a != USUAL => a,
+                _ => usual_allocation(size, self.cluster),
+            };
+            totals.push((entry, base.saturating_add(more)));
+        }
         for (record, size) in std::mem::take(&mut self.ext_sizes) {
             if let Some(entry) = present.rank(record) {
                 self.set_size(entry, size);
             }
+        }
+        for (entry, allocated) in totals {
+            let size = self.size_of(entry);
+            self.set_allocated(entry, size, allocated, true);
         }
         for link in std::mem::take(&mut self.ext_links) {
             let Some(entry) = present.rank(link.record) else { continue };
@@ -302,6 +430,17 @@ impl Builder {
             big_entries.push(entry);
             big_sizes.push(size);
         }
+        let mut odd = std::mem::take(&mut self.odd);
+        odd.reverse();
+        odd.sort_by_key(|o| o.0);
+        odd.dedup_by_key(|o| o.0);
+        let (mut odd_bits, mut odd_entries, mut odd_allocated) =
+            (Bits::default(), Column::default(), Column::default());
+        for &(entry, allocated) in odd.iter().filter(|o| o.1 != USUAL && !self.unallocated.get(o.0)) {
+            odd_bits.set(entry);
+            odd_entries.push(entry);
+            odd_allocated.push(allocated);
+        }
         let mut extra_records = Column::default();
         self.extras.iter().for_each(|x| extra_records.push(x.record));
         let (order, order_starts) = name_order(&self.name, names.len());
@@ -314,6 +453,11 @@ impl Builder {
             dirs: self.dirs,
             big_entries,
             big_sizes,
+            unallocated: self.unallocated,
+            odd: odd_bits,
+            odd_entries,
+            odd_allocated,
+            cluster: self.cluster,
             extra_records,
             order,
             order_starts,

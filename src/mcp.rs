@@ -1,6 +1,8 @@
 //! Lets Claude search through issai: an MCP server on standard input and output, which Claude
 //! starts by itself once issai is added to its settings.
 
+mod room;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -83,23 +85,52 @@ impl Server {
         Some(match method {
             "initialize" => success(id, initialized(&params)),
             "ping" => success(id, Value::Object(Vec::new())),
-            "tools/list" => success(id, object([("tools", Value::Array(vec![search_tool()]))])),
-            "tools/call" => match params.get("name").and_then(Value::as_str) {
-                Some("search") => {
-                    let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
-                    success(id, self.search(&arguments))
+            "tools/list" => {
+                let tools = [vec![search_tool()], room::tools()].concat();
+                success(id, object([("tools", Value::Array(tools))]))
+            }
+            "tools/call" => {
+                let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
+                match params.get("name").and_then(Value::as_str) {
+                    Some("search") => success(id, self.search(&arguments)),
+                    Some(name) => match room::call(self, name, &arguments) {
+                        Some(result) => success(id, result),
+                        None => failure(id, INVALID_PARAMS, "there is no such tool"),
+                    },
+                    None => failure(id, INVALID_PARAMS, "there is no such tool"),
                 }
-                _ => failure(id, INVALID_PARAMS, "there is no such tool"),
-            },
+            }
             _ => failure(id, NO_SUCH_METHOD, "unknown method"),
         })
     }
 
+    /// Runs `f` with a connection to the service, connecting again once if the service was
+    /// restarted since. Answers from the service, such as a folder that does not exist, are not
+    /// tried again.
+    fn with_client<T>(&mut self, mut f: impl FnMut(&mut Client) -> io::Result<T>) -> io::Result<T> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let fresh = self.client.is_none();
+            let client = match &mut self.client {
+                Some(c) => c,
+                None => self.client.insert(Client::connect(&self.pipe)?),
+            };
+            match f(client) {
+                Ok(value) => return Ok(value),
+                Err(e) if e.raw_os_error().is_none() && e.kind() == io::ErrorKind::Other => return Err(e),
+                Err(e) => {
+                    self.client = None;
+                    if fresh || tries > 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
     fn search(&mut self, arguments: &Value) -> Value {
-        let text = |text: String, error: bool| {
-            let content = object([("type", "text".into()), ("text", text.into())]);
-            object([("content", Value::Array(vec![content])), ("isError", error.into())])
-        };
+        let text = tool_text;
         let request = match Request::parse(arguments) {
             Ok(r) => r,
             Err(e) => return text(e, true),
@@ -133,6 +164,36 @@ impl Server {
     }
 }
 
+/// A tool's answer.
+fn tool_text(text: String, error: bool) -> Value {
+    let content = object([("type", "text".into()), ("text", text.into())]);
+    object([("content", Value::Array(vec![content])), ("isError", error.into())])
+}
+
+fn string_property(description: &str) -> Value {
+    object([("type", "string".into()), ("description", description.into())])
+}
+
+/// A whole number from 1 to `max`, also when written as "50" or 50.0, which some clients send.
+fn whole_number(value: &Value, max: u64) -> Option<u64> {
+    let text = match value {
+        Value::Number(n) => n.as_str(),
+        other => other.as_str()?.trim(),
+    };
+    let n = text.parse::<f64>().ok()?;
+    (n.fract() == 0.0 && (1.0..=max as f64).contains(&n)).then_some(n as u64)
+}
+
+/// A search, but never on these drives.
+fn without_drives(query: &str, hidden: &[char]) -> String {
+    if hidden.is_empty() {
+        return query.to_string();
+    }
+    let not: String = hidden.iter().map(|l| format!(r" !{l}:\")).collect();
+    // The space ends a regular expression, which would otherwise take in the bracket.
+    format!("<{query} >{not}")
+}
+
 fn initialized(params: &Value) -> Value {
     // Only tools are offered, and those have not changed since the first version: whichever the
     // client speaks will do.
@@ -144,7 +205,9 @@ fn initialized(params: &Value) -> Value {
         date modified: anywhere on the computer, under a large folder, outside the current project, or when you do \
         not know where something is. Examples: the largest files under a folder, files changed in the last week, \
         where a project or file lives. It only lists names and never opens files, so it needs no access to the \
-        folders it searches.";
+        folders it searches. Its disk_usage, space_by_type, space_of_matches and cleanup_candidates tools answer \
+        what takes room on disk just as fast, from the same index, without walking any folder: use them, rather \
+        than scripts, PowerShell or WizTree, when the user wants to know what fills a drive or how to free space.";
     object([
         ("protocolVersion", version.into()),
         ("capabilities", object([("tools", object([("listChanged", false.into())]))])),
@@ -246,14 +309,7 @@ impl Request {
         let query = arguments.get("query").and_then(Value::as_str).ok_or("query is missing")?;
         let limit = match arguments.get("limit") {
             None | Some(Value::Null) => DEFAULT_LIMIT,
-            // Also "50" and 50.0, which some clients send.
-            Some(n) => n
-                .as_str()
-                .map(str::trim)
-                .or(if let Value::Number(n) = n { Some(n.as_str()) } else { None })
-                .and_then(|n| n.parse::<f64>().ok())
-                .filter(|n| n.fract() == 0.0 && (1.0..=MAX_LIMIT as f64).contains(n))
-                .ok_or("limit must be a whole number from 1 to 500")? as u64,
+            Some(n) => whole_number(n, MAX_LIMIT).ok_or("limit must be a whole number from 1 to 500")?,
         };
         let sort = match arguments.get("sort").and_then(Value::as_str) {
             None | Some("name") => Sort::Name,
@@ -268,12 +324,7 @@ impl Request {
 
     /// The search, but never on these drives.
     fn query_without(&self, hidden: &[char]) -> String {
-        if hidden.is_empty() {
-            return self.query.clone();
-        }
-        let not: String = hidden.iter().map(|l| format!(r" !{l}:\")).collect();
-        // The space ends a regular expression, which would otherwise take in the bracket.
-        format!("<{} >{not}", self.query)
+        without_drives(&self.query, hidden)
     }
 }
 
@@ -305,7 +356,7 @@ fn looks_like_regex(query: &str) -> bool {
 
 /// What Claude may write for the user's folders: the service runs as another account, so it
 /// cannot know them. %NAME% for environment variables, and ~ at the start of a path.
-fn expand(query: &str) -> String {
+pub fn expand(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
     while let Some(start) = rest.find('%') {
@@ -637,6 +688,66 @@ mod tests {
         let wrong = call(&mut server, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm"}}"#);
         assert!(wrong.get("error").is_some());
         assert!(server.answer(&Value::parse(r#"{"jsonrpc":"2.0","id":8,"result":{}}"#).unwrap()).is_none());
+    }
+
+    #[test]
+    fn answers_about_space() {
+        let pipe = format!(r"\\.\pipe\issai-test-{}-room", std::process::id());
+        let names: Vec<String> = (0..300).map(|i| format!("Файл {i:03}.txt")).collect();
+        let volumes: Vec<std::sync::Arc<Shared>> = vec![volume("C:", &names), volume("K:", &names)];
+        let _pipe = PipeServer::start(&pipe, Fixed(volumes)).unwrap();
+        let mut server = Server { pipe: pipe.clone(), client: None };
+        let ask = |server: &mut Server, tool: &str, arguments: &str| {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+            );
+            text_of(&call(server, &line))
+        };
+
+        let tools = call(&mut server, r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#).compact();
+        for name in ["search", "disk_usage", "space_by_type", "space_of_matches", "cleanup_candidates"] {
+            assert!(tools.contains(&format!(r#""name":"{name}""#)), "{name}");
+        }
+
+        let (text, error) = ask(&mut server, "disk_usage", "{}");
+        assert!(!error && text.starts_with("drive | size | free"), "{text}");
+        assert!(text.contains("\nC: | ") && text.contains("\nK: | "), "{text}");
+
+        let (text, error) = ask(&mut server, "disk_usage", r#"{"path":"c:/","measure":"size","limit":"5"}"#);
+        let total: u64 = (100..400).sum();
+        assert!(!error, "{text}");
+        assert!(
+            text.starts_with(&format!(
+                r"C:\: 0 bytes on disk, {} of data, 300 files, 1 folder.",
+                crate::space::human(total)
+            )),
+            "{text}"
+        );
+        assert!(text.contains(r"| 100% | C:\dir\ | 300 files"), "{text}");
+        let (text, _) = ask(&mut server, "disk_usage", r#"{"path":"C:\\dir","measure":"size","limit":2}"#);
+        assert!(text.contains(r"C:\dir\Файл 299.txt") && text.contains("(298 more items)"), "{text}");
+        let (text, error) = ask(&mut server, "disk_usage", r#"{"path":"C:\\nope"}"#);
+        assert!(error && text.contains("does not exist"), "{text}");
+        let (text, error) = ask(&mut server, "disk_usage", r#"{"path":"C:\\","measure":"bytes"}"#);
+        assert!(error && text.contains("measure"), "{text}");
+
+        let (text, error) = ask(&mut server, "space_by_type", r#"{"measure":"size"}"#);
+        assert!(!error && text.contains("\n.txt | ") && text.contains("| 600\n"), "{text}");
+        let (text, _) = ask(&mut server, "space_by_type", r#"{"path":"K:\\"}"#);
+        assert!(text.contains("Files by type in K:\\: "), "{text}");
+
+        let (text, error) = ask(&mut server, "space_of_matches", r#"{"query":"007|008","measure":"size"}"#);
+        assert!(!error && text.starts_with("4 matches take 0 bytes on disk (430 bytes of data)"), "{text}");
+        let (text, error) = ask(&mut server, "space_of_matches", r#"{"query":"size:big"}"#);
+        assert!(error && text.contains("did not understand"), "{text}");
+        let (text, _) = ask(&mut server, "space_of_matches", r#"{"query":"zzz"}"#);
+        assert_eq!(text, "Nothing matches.");
+
+        let (text, error) = ask(&mut server, "cleanup_candidates", r#"{"drive":"c"}"#);
+        assert!(!error && text.starts_with("C: ") && text.contains("Nothing was deleted."), "{text}");
+        assert!(!text.contains("\nK: "), "{text}");
+        let (text, error) = ask(&mut server, "cleanup_candidates", r#"{"drive":"%%"}"#);
+        assert!(error && text.contains("drive must be"), "{text}");
     }
 
     #[test]

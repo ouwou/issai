@@ -1085,8 +1085,8 @@ mod tests {
 
     fn files() -> Vec<File> {
         let day = |y, m, d| days(y, m, d) as u32 * 86_400 + 3600;
-        let f = |p, size, modified| File(p, Meta { modified, size, is_dir: false });
-        let d = |p| File(p, Meta { modified: day(2020, 1, 1), size: 0, is_dir: true });
+        let f = |p, size, modified| File(p, Meta { modified, size, is_dir: false, ..Default::default() });
+        let d = |p| File(p, Meta { modified: day(2020, 1, 1), is_dir: true, ..Default::default() });
         vec![
             f(r"C:\Music\Song One.mp3", 5 << 20, day(2026, 11, 30)),
             f(r"C:\Music\live\song two.FLAC", 40 << 20, day(2026, 11, 29)),
