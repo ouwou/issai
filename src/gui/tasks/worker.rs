@@ -17,8 +17,10 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::model::{Detail, Task};
+use super::model::{Detail, GENERATIONS, Task};
 use super::programs::{Program, Programs};
+use super::scripts;
+use super::starter::{self, agent};
 use crate::performance::gpu::{self, Counters};
 use crate::performance::{self, Attached, Disk, Hardware, Machine, Network};
 use crate::pipe::Client;
@@ -366,6 +368,11 @@ fn watch_services(running: &AtomicBool, to: &Mutex<Services>) {
     }
 }
 
+fn is_of_windows(folder: &str) -> bool {
+    let windows = crate::admin::windows_dir().to_string_lossy().to_lowercase();
+    folder.to_lowercase().starts_with(&windows)
+}
+
 /// What is known about the processes.
 struct Details {
     devices: Devices,
@@ -375,6 +382,8 @@ struct Details {
     programs: Programs,
     /// By process, as far as they were when its detail was made.
     services: Services,
+    /// What to call those that are agents, or were.
+    agents: HashMap<Id, String>,
 }
 
 impl Details {
@@ -385,6 +394,7 @@ impl Details {
             waiting: HashSet::new(),
             programs,
             services: HashMap::new(),
+            agents: HashMap::new(),
         }
     }
 
@@ -404,11 +414,8 @@ impl Details {
             for (id, detail) in &mut self.known {
                 let now = services.get(&id.pid).map_or(&[][..], |s| s);
                 if now != detail.services {
-                    let (title, icon) = (detail.title.clone(), detail.icon);
-                    let program = Program { title, icon, ..Program::default() };
-                    let new =
-                        Detail { path: detail.path.clone(), command: detail.command.clone(), ..Detail::default() };
-                    *detail = Arc::new(Detail { services: now.to_vec(), ..new }.with(&program));
+                    let program = Program { title: detail.title.clone(), icon: detail.icon, ..Program::default() };
+                    *detail = Arc::new(Detail { services: now.to_vec(), ..(**detail).clone() }.with(&program));
                 }
             }
         }
@@ -432,18 +439,55 @@ impl Details {
             self.known.insert(p.id, Arc::new(detail));
             new.push((p.cpu, p.id));
         }
-        new.sort_by(|a, b| b.cmp(a));
+        // Agents come before what they started.
+        let is_agent = |id: &Id| agent(self.known[id].path.rsplit('\\').next().unwrap_or_default(), None).is_some();
+        new.sort_by_key(|(cpu, id)| std::cmp::Reverse((is_agent(id), *cpu, *id)));
         new.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Reads what a process was started with. That is in its own memory, which Windows may have
     /// to get from a disk first.
-    fn read_command(&mut self, id: Id) {
-        if let (Some(command), Some(detail)) = (processes::command_line(id.pid), self.known.get(&id)) {
-            let new = Detail { path: detail.path.clone(), services: detail.services.clone(), ..Detail::default() };
-            let detail = self.complete(&Detail { command, ..new });
-            self.known.insert(id, Arc::new(detail));
+    fn read_command(&mut self, id: Id, by_pid: &HashMap<u32, &Process>) {
+        let Some(detail) = self.known.get(&id).cloned() else { return };
+        let Some(command) = processes::command_line(id.pid) else { return };
+        let file = detail.path.rsplit('\\').next().unwrap_or_default();
+        let mut folder = String::new();
+        if let Some(agent) = agent(file, scripts::run(file, &detail.path, &command).as_ref()) {
+            // That of the program itself says nothing.
+            let own = detail.path.strip_suffix(file).unwrap_or_default().trim_end_matches('\\');
+            let says = |f: &String| !f.eq_ignore_ascii_case(own) && !is_of_windows(f);
+            folder = processes::folder(id.pid).filter(says).unwrap_or_default();
+            self.agents.insert(id, starter::label(agent, &folder));
         }
+        let agent = self.agent_of(id, by_pid);
+        let detail = self.complete(&Detail { command, folder, agent, ..(*detail).clone() });
+        self.known.insert(id, Arc::new(detail));
+    }
+
+    /// The agent that started a process, now that it can still be told.
+    fn agent_of(&self, id: Id, by_pid: &HashMap<u32, &Process>) -> Option<(Id, String)> {
+        let called = |id: Id| self.agents.get(&id).map(|label| (id, label.clone()));
+        let mut at = *by_pid.get(&id.pid)?;
+        for _ in 0..GENERATIONS {
+            match by_pid.get(&at.parent) {
+                Some(p) if p.id.started <= at.id.started && p.id.pid != at.id.pid => at = p,
+                _ if at.parent == IDLE => return None,
+                // Someone in between has ended.
+                _ => {
+                    let runs = |id: &Id| by_pid.get(&id.pid).is_some_and(|p| p.id == *id);
+                    if !self.agents.keys().any(runs) {
+                        return None;
+                    }
+                    let pid = processes::variable(id.pid, "CLAUDE_PID")?.parse().ok()?;
+                    let known = by_pid.get(&pid).filter(|p| p.id.started <= id.started).and_then(|p| called(p.id));
+                    return Some(known.unwrap_or((Id { pid: 0, started: 0 }, "Claude".into())));
+                }
+            }
+            if let Some(found) = called(at.id) {
+                return Some(found);
+            }
+        }
+        None
     }
 }
 
@@ -470,9 +514,10 @@ fn look(inbox: Receiver<Vec<Process>>, slow: &Slow, programs: Programs, deliver:
         let wanted = new.iter().map(|id| details.known[id].path.clone()).collect();
         let to = deliver.clone();
         programs.read(wanted, move |found| to(Event::Programs(found)));
+        let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.id.pid, p)).collect();
         let mut told = Instant::now();
         for (i, &id) in new.iter().enumerate() {
-            details.read_command(id);
+            details.read_command(id, &by_pid);
             if told.elapsed() > OFTEN || i + 1 == new.len() {
                 told = Instant::now();
                 found = Found { details: details.known.clone(), windows: windows.clone() };

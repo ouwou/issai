@@ -3,14 +3,16 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::programs::Program;
 use super::query::{Facts, Query};
+use super::scripts::{self, Run};
+use super::starter::{self, agent, starter};
 use crate::processes::{IDLE, Id};
 
 /// What does not change while a process runs.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Detail {
     /// Empty if unknown, as for Windows itself.
     pub path: String,
@@ -22,6 +24,12 @@ pub struct Detail {
     pub icon: i32,
     /// All of the above in lowercase, to search in.
     pub search: String,
+    /// Where it works, of those where that matters.
+    pub folder: String,
+    /// The agent that started it, and what to call that. The number is 0 if it had ended already.
+    pub agent: Option<(Id, String)>,
+    /// The script it runs, found out when first asked for.
+    pub run: OnceLock<Option<Run>>,
 }
 
 impl Detail {
@@ -29,14 +37,7 @@ impl Detail {
     pub fn with(&self, program: &Program) -> Self {
         let Self { path, command, services, .. } = self;
         let search = format!("{path}\n{}\n{command}\n{}", program.title, services.join("\n")).to_lowercase();
-        Self {
-            path: path.clone(),
-            title: program.title.clone(),
-            command: command.clone(),
-            services: services.clone(),
-            icon: program.icon,
-            search,
-        }
+        Self { title: program.title.clone(), icon: program.icon, search, run: OnceLock::new(), ..self.clone() }
     }
 }
 
@@ -73,11 +74,13 @@ pub enum Column {
     Disk,
     Gpu,
     Started,
+    /// What started it.
+    By,
     Command,
 }
 
 impl Column {
-    pub const ALL: [Column; 8] = [
+    pub const ALL: [Column; 9] = [
         Column::Name,
         Column::Pid,
         Column::Cpu,
@@ -85,6 +88,7 @@ impl Column {
         Column::Disk,
         Column::Gpu,
         Column::Started,
+        Column::By,
         Column::Command,
     ];
 
@@ -106,6 +110,8 @@ pub struct Item {
     pub disk: u64,
     pub gpu: f64,
     pub started: i64,
+    /// What started it.
+    pub by: String,
     /// Its command line, or what it uses when that was asked.
     pub command: String,
     /// The processes it stands for.
@@ -113,6 +119,8 @@ pub struct Item {
     pub window: isize,
     pub hung: bool,
     pub services: bool,
+    /// Not all started by the first of them, so that ending one says nothing about the others.
+    pub apart: bool,
     /// Gone, but still shown so that what is below it does not move.
     pub ended: bool,
     /// The processes of an app, also when it is only one.
@@ -145,23 +153,85 @@ pub struct View<'a> {
 /// Programs that show web pages inside others, and belong to those.
 const EMBEDDED: &str = "msedgewebview2.exe";
 
-/// What a process is listed under.
+/// Parents are followed no further, in case they go in circles.
+pub const GENERATIONS: usize = 20;
+
+pub fn parent<'a>(task: &Task, by_pid: &HashMap<u32, &'a Task>) -> Option<&'a Task> {
+    // Its number may have gone to another process since.
+    by_pid.get(&task.parent).copied().filter(|p| p.id.started <= task.id.started && p.id.pid != task.id.pid)
+}
+
+pub fn run_of(task: &Task) -> Option<&Run> {
+    let d = task.detail.as_deref()?;
+    d.run.get_or_init(|| scripts::run(&task.name, &d.path, &d.command)).as_ref()
+}
+
+fn arguments_of(task: &Task) -> Option<&str> {
+    task.detail.as_deref().map(|d| scripts::arguments(&d.command, &d.path))
+}
+
+/// What a process is listed under, and what to call that if not after its program.
+fn place(task: &Task, by_pid: &HashMap<u32, &Task>) -> (String, Option<String>) {
+    let mut at = task;
+    for _ in 0..GENERATIONS {
+        match run_of(at) {
+            Some(Run::Worker) => match parent(at, by_pid) {
+                Some(p) => at = p,
+                None => return (format!("workers|{}", at.parent), Some("Python: left-over workers".into())),
+            },
+            Some(run) => return script_place(at, run, by_pid),
+            None => break,
+        }
+    }
+    (app_of(at, by_pid), None)
+}
+
+fn script_place(task: &Task, run: &Run, by_pid: &HashMap<u32, &Task>) -> (String, Option<String>) {
+    let Run::Script { language, title, path } = run else { return (app_of(task, by_pid), None) };
+    let mut key = format!("script|{language}|{path}");
+    if !run.is_certain() {
+        // Another "main.py" is another script, unless one only starts the other, as "py.exe" does.
+        let mut first = task;
+        for _ in 0..GENERATIONS {
+            match parent(first, by_pid) {
+                Some(p) if run_of(p) == Some(run) => first = p,
+                _ => break,
+            }
+        }
+        key += &format!("|{}|{}", first.id.pid, first.id.started);
+    }
+    (key, Some(format!("{language}: {title}")))
+}
+
+/// The program that a process belongs to.
 fn app_of(task: &Task, by_pid: &HashMap<u32, &Task>) -> String {
     let mut owner = task;
-    for _ in 0..20 {
+    for _ in 0..GENERATIONS {
         if !owner.name.eq_ignore_ascii_case(EMBEDDED) {
             break;
         }
-        // The parent's number may have gone to another process since.
-        match by_pid.get(&owner.parent) {
-            Some(p) if p.id.started <= owner.id.started && p.id.pid != owner.id.pid => owner = p,
-            _ => break,
-        }
+        let Some(p) = parent(owner, by_pid) else { break };
+        owner = p;
     }
     match &owner.detail {
         Some(d) if !d.path.is_empty() => d.path.to_lowercase(),
         _ => owner.name.to_lowercase(),
     }
+}
+
+/// Whether the others were started by the first one, or by those that it started.
+fn is_family(first: &Task, all: &[&Task], by_pid: &HashMap<u32, &Task>) -> bool {
+    all.iter().all(|t| {
+        let mut at = *t;
+        for _ in 0..GENERATIONS {
+            if at.id == first.id {
+                return true;
+            }
+            let Some(p) = parent(at, by_pid) else { return false };
+            at = p;
+        }
+        false
+    })
 }
 
 /// Percent of a graphics card that several processes use. Each may use another part of it.
@@ -193,15 +263,25 @@ impl View<'_> {
         out
     }
 
-    fn process(&self, task: &Task, uses: Vec<String>) -> Item {
+    fn process(&self, task: &Task, uses: Vec<String>, by: &str) -> Item {
         let d = task.detail.as_deref();
+        let folder = d.map(|d| d.folder.as_str()).filter(|f| !f.is_empty());
         let services = d.map(|d| d.services.join(", ")).filter(|s| !s.is_empty());
         let name = match (services, d.and_then(|d| role(&d.command))) {
             // The app that it is below has the name already.
             (Some(services), _) if self.grouped => services,
             (Some(services), _) => format!("{} ({services})", task.name),
             (None, Some(role)) => format!("{} ({role})", task.name),
-            (None, None) => task.name.clone(),
+            (None, None) => match run_of(task) {
+                // Several may be open, each for something else.
+                run if folder.is_some() && agent(&task.name, run).is_some() => {
+                    format!("{} ({})", task.name, folder.unwrap_or_default())
+                }
+                Some(Run::Worker) => format!("{} (worker)", task.name),
+                // What it is below is called after the script already.
+                Some(Run::Script { title, .. }) if !self.grouped => format!("{} ({title})", task.name),
+                _ => task.name.clone(),
+            },
         };
         Item {
             key: Key::Process(task.id),
@@ -213,6 +293,7 @@ impl View<'_> {
             disk: task.disk,
             gpu: task.gpu,
             started: task.id.started,
+            by: by.to_string(),
             command: if self.query.using.is_some() {
                 uses.join(", ")
             } else {
@@ -222,14 +303,23 @@ impl View<'_> {
             window: task.window,
             hung: task.hung,
             services: d.is_some_and(|d| !d.services.is_empty()),
+            apart: false,
             ended: false,
             children: Vec::new(),
         }
     }
 
-    fn facts<'a>(&'a self, texts: &'a [&'a str], tasks: &[&Task], pids: &'a [u32], uses: bool) -> Facts<'a> {
+    fn facts<'a>(
+        &'a self,
+        texts: &'a [&'a str],
+        tasks: &[&Task],
+        pids: &'a [u32],
+        by: &'a [&'a str],
+        uses: bool,
+    ) -> Facts<'a> {
         Facts {
             texts,
+            by,
             cpu: tasks.iter().map(|t| t.cpu).sum(),
             memory: tasks.iter().map(|t| t.memory).sum(),
             disk: tasks.iter().map(|t| t.disk).sum(),
@@ -240,39 +330,54 @@ impl View<'_> {
         }
     }
 
-    /// An app with those of its processes that match, or all if it matches as a whole.
-    fn app(&self, key: Key, tasks: &[&Task]) -> Option<Item> {
+    /// An app with those of its processes that match, or all if it matches as a whole. `called` is
+    /// its name if that is not the one of its program.
+    fn app(
+        &self,
+        key: Key,
+        called: Option<String>,
+        tasks: &[&Task],
+        by_pid: &HashMap<u32, &Task>,
+        starters: &HashMap<u32, String>,
+    ) -> Option<Item> {
+        let by: Vec<&str> = tasks.iter().map(|t| starters.get(&t.id.pid).map_or("", |s| s)).collect();
         let uses: Vec<Vec<String>> = tasks.iter().map(|t| self.uses(t)).collect();
         let names: Vec<String> = tasks.iter().map(|t| t.name.to_lowercase()).collect();
         let texts = |i: usize| [names[i].as_str(), tasks[i].detail.as_deref().map_or("", |d| d.search.as_str())];
-        let matching =
-            |i: usize| self.query.matches(&self.facts(&texts(i), &[tasks[i]], &[tasks[i].id.pid], !uses[i].is_empty()));
+        let matching = |i: usize| {
+            let pid = [tasks[i].id.pid];
+            self.query.matches(&self.facts(&texts(i), &[tasks[i]], &pid, &by[i..=i], !uses[i].is_empty()))
+        };
         let mut which: Vec<usize> = (0..tasks.len()).filter(|&i| matching(i)).collect();
         // Big only all together. Who uses a file is about single processes.
         if which.is_empty() && tasks.len() > 1 && self.query.using.is_none() {
             let all: Vec<&str> = (0..tasks.len()).flat_map(texts).collect();
             let pids: Vec<u32> = tasks.iter().map(|t| t.id.pid).collect();
-            if self.query.matches(&self.facts(&all, tasks, &pids, false)) {
+            if self.query.matches(&self.facts(&all, tasks, &pids, &by, false)) {
                 which = (0..tasks.len()).collect();
             }
         }
         // The oldest is the one that was started, and the others by it.
         let first = *which.iter().min_by_key(|&&i| tasks[i].id.started)?;
-        let mut children: Vec<Item> = which.iter().map(|&i| self.process(tasks[i], uses[i].clone())).collect();
+        let mut children: Vec<Item> = which.iter().map(|&i| self.process(tasks[i], uses[i].clone(), by[i])).collect();
         self.sort(&mut children);
-        let main = self.process(tasks[first], uses[first].clone());
+        let main = self.process(tasks[first], uses[first].clone(), by[first]);
         let title = tasks.iter().filter_map(|t| t.detail.as_deref()).map(|d| d.title.as_str()).find(|t| !t.is_empty());
         // An embedded program is not what the app is called after.
         let owner = tasks.iter().find(|t| !t.name.eq_ignore_ascii_case(EMBEDDED)).and_then(|t| t.detail.as_deref());
         let title = owner.map(|d| d.title.as_str()).filter(|t| !t.is_empty()).or(title);
         let window = tasks.iter().find(|t| t.window != 0).map_or(0, |t| t.window);
-        let name = match title.filter(|_| self.grouped) {
+        let name = match called.as_deref().or(title).filter(|_| self.grouped) {
             // Windows runs its services in many processes with the same title.
             Some(t) if children.len() == 1 && main.services => format!("{t}: {}", main.name),
             Some(t) => t.to_string(),
             None if self.grouped => tasks[first].name.clone(),
             None => main.name.clone(),
         };
+        let shown: Vec<&Task> = which.iter().map(|&i| tasks[i]).collect();
+        let apart = !is_family(tasks[first], &shown, by_pid);
+        // That of one of them is only that of all if it says the same.
+        let same = !apart || shown.iter().all(|t| arguments_of(t) == arguments_of(tasks[first]));
         Some(Item {
             key,
             name,
@@ -286,21 +391,32 @@ impl View<'_> {
             path: owner.map(|d| d.path.clone()).filter(|p| !p.is_empty()).unwrap_or(main.path),
             icon: owner.map(|d| d.icon).filter(|&i| i >= 0).unwrap_or(main.icon),
             window,
+            by: starter::together(which.iter().map(|&i| by[i])),
             children,
             started: main.started,
-            command: main.command,
+            command: if same { main.command } else { String::new() },
+            apart,
             ended: false,
         })
     }
 
     pub fn build(&self, tasks: &[Task]) -> Vec<Item> {
         let by_pid: HashMap<u32, &Task> = tasks.iter().map(|t| (t.id.pid, t)).collect();
-        let mut apps: HashMap<Key, Vec<&Task>> = HashMap::new();
-        for t in tasks.iter().filter(|t| t.id.pid != IDLE) {
-            let key = if self.grouped { Key::App(app_of(t, &by_pid)) } else { Key::Process(t.id) };
-            apps.entry(key).or_default().push(t);
+        let mut apps: HashMap<Key, (Option<String>, Vec<&Task>)> = HashMap::new();
+        let listed: Vec<&Task> = tasks.iter().filter(|t| t.id.pid != IDLE).collect();
+        let places: Vec<(String, Option<String>)> = listed.iter().map(|t| place(t, &by_pid)).collect();
+        let place_of: HashMap<u32, &str> = listed.iter().zip(&places).map(|(t, p)| (t.id.pid, p.0.as_str())).collect();
+        let starters: HashMap<u32, String> =
+            listed.iter().map(|t| (t.id.pid, starter(t, &by_pid, &place_of))).collect();
+        for (t, (place, called)) in listed.into_iter().zip(&places) {
+            let (key, called) =
+                if self.grouped { (Key::App(place.clone()), called.clone()) } else { (Key::Process(t.id), None) };
+            apps.entry(key).or_insert((called, Vec::new())).1.push(t);
         }
-        let mut out: Vec<Item> = apps.into_iter().filter_map(|(key, tasks)| self.app(key, &tasks)).collect();
+        let mut out: Vec<Item> = apps
+            .into_iter()
+            .filter_map(|(key, (called, tasks))| self.app(key, called, &tasks, &by_pid, &starters))
+            .collect();
         self.sort(&mut out);
         out
     }
@@ -323,6 +439,7 @@ impl View<'_> {
                 Column::Gpu => tenths(a.gpu).cmp(&tenths(b.gpu)),
                 Column::Pid => a.ids.iter().min().cmp(&b.ids.iter().min()),
                 Column::Started => a.started.cmp(&b.started),
+                Column::By => a.by.to_lowercase().cmp(&b.by.to_lowercase()),
                 Column::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
                 Column::Name => Ordering::Equal,
             };
@@ -473,6 +590,140 @@ mod tests {
         assert_eq!(held[0].children.iter().map(|i| i.ended).collect::<Vec<_>>(), [true, false]);
         assert_eq!((held[0].ids.len(), held[1].cpu), (1, 51.5));
         assert_eq!(names(&view.build(&now))[..2], ["New", "Editor"]);
+    }
+
+    fn script(pid: u32, parent: u32, path: &str, arguments: &str) -> Task {
+        let mut out = task(pid, parent, path, "Python", 1.0);
+        let detail =
+            Detail { command: format!("\"{path}\" {arguments}"), ..Arc::into_inner(out.detail.unwrap()).unwrap() };
+        out.detail = Some(Arc::new(detail));
+        out
+    }
+
+    #[test]
+    fn groups_by_script() {
+        let (python, launcher) = (r"C:\Python\python.exe", r"C:\Windows\py.exe");
+        let worker = r#"-c "from multiprocessing.spawn import spawn_main; spawn_main(parent_pid=1)""#;
+        let all = [
+            script(10, 1, python, "rzip.py index"),
+            script(11, 10, python, worker),
+            script(12, 11, python, worker),
+            // One tool that several others started, through the Python of its own.
+            script(20, 2, r"C:\t\python.exe", r"C:\t\mcp.py"),
+            script(21, 20, python, r"C:\t\mcp.py"),
+            script(22, 3, r"C:\t\python.exe", r"C:\t\mcp.py"),
+            script(23, 22, python, r"C:\t\mcp.py"),
+            // Two that only have the same name.
+            script(30, 4, launcher, "main.py"),
+            script(31, 30, python, "main.py"),
+            script(32, 5, python, "main.py"),
+            // What started it is gone.
+            script(40, 999, python, worker),
+            script(41, 999, python, worker),
+            // Nothing to tell them apart by.
+            script(50, 6, python, "-c 1"),
+            script(51, 7, python, "-c 2"),
+        ];
+        let (query, ports, used) = (Query::default(), HashSet::new(), HashMap::new());
+        let view = |grouped| {
+            View { query: &query, ports: &ports, used: &used, grouped, sort: Column::Pid, descending: false }
+                .build(&all)
+        };
+        let items = view(true);
+        let listed: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.ids.len(), i.apart)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Python: rzip.py", 3, false),
+                ("Python: mcp.py", 4, true),
+                ("Python: main.py", 2, false),
+                ("Python: main.py", 1, false),
+                ("Python: left-over workers", 2, true),
+                ("Python", 2, true),
+            ]
+        );
+        // The command line of one is only shown for all if it is true of all.
+        let commands: Vec<_> = items.iter().map(|i| scripts::arguments(&i.command, "")).collect();
+        assert_eq!(commands[..4], ["rzip.py index", r"C:\t\mcp.py", "main.py", "main.py"]);
+        assert_eq!(items[5].command, "");
+        assert_eq!(names(&items[0].children), ["python.exe", "python.exe (worker)", "python.exe (worker)"]);
+        assert_eq!(view(false)[0].name, "python.exe (rzip.py)");
+    }
+
+    #[test]
+    fn tells_what_started_it() {
+        let agent = |pid, parent, folder: &str| {
+            let mut out = task(pid, parent, r"C:\bin\claude.exe", "Claude", 0.0);
+            let detail = Detail {
+                folder: folder.into(),
+                command: String::new(),
+                ..Arc::into_inner(out.detail.unwrap()).unwrap()
+            };
+            out.detail = Some(Arc::new(detail));
+            out
+        };
+        let plain = |pid, parent, path: &str, title: &str| {
+            let mut out = task(pid, parent, path, title, 0.0);
+            let detail = Detail { command: path.into(), ..Arc::into_inner(out.detail.unwrap()).unwrap() };
+            out.detail = Some(Arc::new(detail));
+            out
+        };
+        let remembered = |mut task: Task, pid, label: &str| {
+            let agent = Some((Id { pid, started: pid as i64 }, label.to_string()));
+            let detail = Detail { agent, ..Arc::into_inner(task.detail.unwrap()).unwrap() };
+            task.detail = Some(Arc::new(detail));
+            task
+        };
+        let python = r"C:\Python\python.exe";
+        let all = [
+            plain(2, 999, r"C:\Windows\explorer.exe", "Windows Explorer"),
+            plain(3, 2, r"C:\t\WindowsTerminal.exe", "Terminal"),
+            plain(4, 3, r"C:\Windows\cmd.exe", "Command Processor"),
+            agent(10, 4, r"H:\game"),
+            agent(11, 4, r"H:\site"),
+            plain(12, 10, r"C:\git\bash.exe", "Git"),
+            script(13, 12, python, "rzip.py index"),
+            plain(14, 13, r"C:\x\ffmpeg.exe", ""),
+            script(15, 10, python, r"C:\t\mcp.py"),
+            script(16, 11, python, r"C:\t\mcp.py"),
+            // Without an agent, it is the script.
+            script(20, 4, python, "all.py"),
+            plain(21, 20, r"C:\x\7z.exe", "7-Zip"),
+            // Its own processes do not count.
+            plain(30, 2, r"C:\chrome.exe", "Chrome"),
+            plain(31, 30, r"C:\chrome.exe", "Chrome"),
+            plain(40, 999, r"C:\left.exe", ""),
+            // What was in between has ended, but not been forgotten.
+            remembered(plain(41, 999, r"C:\late.exe", ""), 11, r"Claude in H:\site"),
+            remembered(plain(42, 999, r"C:\later.exe", ""), 998, r"Claude in H:\old"),
+        ];
+        let (ports, used) = (HashSet::new(), HashMap::new());
+        let list = |query: &str, grouped| -> Vec<(String, String)> {
+            let query = Query::parse(query);
+            let view =
+                View { query: &query, ports: &ports, used: &used, grouped, sort: Column::Pid, descending: false };
+            view.build(&all).into_iter().map(|i| (i.name, i.by)).collect()
+        };
+        let items = list("", true);
+        let by = |name: &str| items.iter().find(|i| i.0 == name).unwrap().1.as_str();
+        assert_eq!(by("Claude"), "Terminal");
+        assert_eq!(by("Python: rzip.py"), r"Claude in H:\game");
+        assert_eq!(by("ffmpeg.exe"), r"Claude in H:\game");
+        assert_eq!(by("Python: mcp.py"), "Claude (2)");
+        assert_eq!(by("Python: all.py"), "Terminal");
+        assert_eq!(by("7-Zip"), "Python: all.py");
+        assert_eq!(by("Chrome"), "Windows Explorer");
+        assert_eq!(by("left.exe"), starter::ENDED);
+        assert_eq!(by("late.exe"), r"Claude in H:\site");
+        assert_eq!(by("later.exe"), r"Claude in H:\old (ended)");
+
+        let names: Vec<_> = list(r"by:h:\GAME", true).into_iter().map(|i| i.0).collect();
+        assert_eq!(names, ["Git", "Python: rzip.py", "ffmpeg.exe", "Python: mcp.py"]);
+        let names: Vec<_> = list("by:claude !by:game", true).into_iter().map(|i| i.0).collect();
+        assert_eq!(names, ["Python: mcp.py", "late.exe", "later.exe"]);
+        let names: Vec<_> = list("by:\"in H:\\site\"", false).into_iter().map(|i| i.0).collect();
+        assert_eq!(names, ["python.exe (mcp.py)", "late.exe"]);
+        assert!(list("claude", false).iter().any(|i| i.0 == r"claude.exe (H:\game)"));
     }
 
     #[test]

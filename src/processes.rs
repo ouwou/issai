@@ -9,6 +9,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, GetExtendedUdpTable};
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::*;
 
@@ -24,6 +25,7 @@ const PROCESSES: i32 = 5;
 const PROCESSES_IN_FULL: i32 = 148;
 const IMAGE_OF_PROCESS: i32 = 88;
 const COMMAND_LINE: i32 = 60;
+const BASIC: i32 = 0;
 const PROCESSES_USING_FILE: i32 = 47;
 
 /// The idle process, whose time is that during which nothing ran.
@@ -301,6 +303,70 @@ pub fn command_line(pid: u32) -> Option<String> {
     }
 }
 
+/// What a process was given when it started, which only its own memory tells. Not that of programs
+/// that run as someone else.
+struct Given {
+    process: Handle,
+    /// Where its RTL_USER_PROCESS_PARAMETERS are.
+    at: usize,
+}
+
+impl Given {
+    // As they are in 64-bit Windows.
+    const IN_PEB: usize = 0x20;
+    const FOLDER: usize = 0x38;
+    const VARIABLES: usize = 0x80;
+    const VARIABLES_SIZE: usize = 0x3F0;
+
+    fn open(pid: u32) -> Option<Self> {
+        let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ).ok()?;
+        // PROCESS_BASIC_INFORMATION, the second of which is where the PEB is.
+        let (mut basic, mut needed) = ([0usize; 6], 0);
+        let size = size_of_val(&basic) as u32;
+        let status =
+            unsafe { NtQueryInformationProcess(process.0, BASIC, basic.as_mut_ptr().cast(), size, &mut needed) };
+        if status < 0 || basic[1] == 0 {
+            return None;
+        }
+        let mut out = Self { process, at: 0 };
+        let [at] = out.read(basic[1] + Self::IN_PEB, 1)?[..] else { return None };
+        out.at = at;
+        Some(out)
+    }
+
+    fn read<T: Copy + Default>(&self, from: usize, count: usize) -> Option<Vec<T>> {
+        let (mut out, mut got) = (vec![T::default(); count], 0);
+        let size = count * size_of::<T>();
+        let ok = unsafe {
+            ReadProcessMemory(self.process.0, from as *const c_void, out.as_mut_ptr().cast(), size, &mut got)
+        };
+        (ok != 0 && got == size).then_some(out)
+    }
+}
+
+/// The folder a process works in.
+pub fn folder(pid: u32) -> Option<String> {
+    let given = Given::open(pid)?;
+    // A UNICODE_STRING: its size in bytes, and where it is.
+    let text: Vec<usize> = given.read(given.at + Given::FOLDER, 2)?;
+    let units: Vec<u16> = given.read(text[1], (text[0] & 0xFFFF) / 2)?;
+    let path = String::from_utf16_lossy(&units);
+    let short = path.trim_end_matches('\\');
+    Some(if short.ends_with(':') { format!(r"{short}\") } else { short.to_string() })
+}
+
+/// One of the environment variables a process was started with. The others may be secret, and are
+/// forgotten at once.
+pub fn variable(pid: u32, name: &str) -> Option<String> {
+    const MOST: usize = 1 << 20;
+    let given = Given::open(pid)?;
+    let start: Vec<usize> = given.read(given.at + Given::VARIABLES, 1)?;
+    let size: Vec<usize> = given.read(given.at + Given::VARIABLES_SIZE, 1)?;
+    let units: Vec<u16> = given.read(start[0], size[0].min(MOST) / 2)?;
+    let mut all = units.split(|&u| u == 0).map(String::from_utf16_lossy);
+    all.find_map(|v| v.split_once('=').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.into()))
+}
+
 /// Whether Windows stops when this process does.
 pub fn is_critical(pid: u32) -> bool {
     if pid <= SYSTEM {
@@ -553,6 +619,11 @@ mod tests {
         let mut devices = Devices::read();
         assert!(image(me, &mut devices).unwrap().eq_ignore_ascii_case(exe.to_str().unwrap()));
         assert!(command_line(me).unwrap().contains("issai"));
+        let here = std::env::current_dir().unwrap();
+        assert!(folder(me).unwrap().eq_ignore_ascii_case(here.to_str().unwrap()));
+        assert_eq!(folder(SYSTEM), None);
+        assert_eq!(variable(me, "SystemRoot"), std::env::var("SystemRoot").ok());
+        assert_eq!(variable(me, "issai no such"), None);
         assert_eq!(image(SYSTEM, &mut devices), None);
         assert!(!is_critical(me) && is_critical(SYSTEM));
     }

@@ -21,6 +21,8 @@ enum Term {
     Pid(u32),
     Port(u16),
     Using,
+    /// Lowercase, in what started it.
+    By(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,6 +44,8 @@ pub struct Facts<'a> {
     pub memory: u64,
     pub disk: u64,
     pub pids: &'a [u32],
+    /// What started them.
+    pub by: &'a [&'a str],
     pub ports: &'a HashSet<(u16, u32)>,
     pub uses: bool,
 }
@@ -117,6 +121,7 @@ impl Query {
                             q.using = Some(if short.ends_with(':') { format!(r"{short}\") } else { short.to_string() });
                             Term::Using
                         }),
+                        "by" => (!value.is_empty()).then(|| Term::By(value.to_lowercase())),
                         // Part of a path, for one.
                         _ => Some(Term::Text(body.to_lowercase())),
                     };
@@ -155,6 +160,7 @@ impl Query {
                 Term::Pid(n) => f.pids.contains(n),
                 Term::Port(n) => f.pids.iter().any(|&p| f.ports.contains(&(*n, p))),
                 Term::Using => f.uses,
+                Term::By(t) => f.by.iter().any(|by| by.to_lowercase().contains(t)),
             };
             yes != *not
         })
@@ -173,6 +179,7 @@ mod tests {
             memory: 600 << 20,
             disk: 2 << 20,
             pids: &[1234],
+            by: &[r"Claude in H:\x"],
             ports: &HashSet::from([(3000, 1234), (80, 4)]),
             uses: true,
         })
@@ -200,14 +207,25 @@ mod tests {
             r"using:C:\x",
             r"c:\program",
             "--type=renderer",
+            "by:claude",
+            "by:",
             "cpu:",
             "cpu:>",
         ] {
             assert!(matches(q), "{q}");
         }
-        for q in
-            ["firefox", "chrome firefox", "123", "pid:123", "port:80", "cpu:>12.5", "mem:>1gb", "!chrome", "disk:<1"]
-        {
+        for q in [
+            "firefox",
+            "chrome firefox",
+            "123",
+            "pid:123",
+            "port:80",
+            "cpu:>12.5",
+            "mem:>1gb",
+            "!chrome",
+            "disk:<1",
+            "by:chrome",
+        ] {
             assert!(!matches(q), "{q}");
         }
     }

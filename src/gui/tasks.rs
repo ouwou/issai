@@ -11,6 +11,8 @@ mod page;
 mod programs;
 mod query;
 mod ready;
+mod scripts;
+mod starter;
 mod startup;
 mod worker;
 
@@ -81,7 +83,7 @@ const CMD_COPY_COMMAND: u16 = 724;
 const CMD_PROPERTIES: u16 = 725;
 
 /// In the order of `Column::ALL`: title, alignment, width at 96 DPI.
-const COLUMNS: [(&str, i32, i32); 8] = [
+const COLUMNS: [(&str, i32, i32); 9] = [
     ("Name", LVCFMT_LEFT, 300),
     ("PID", LVCFMT_RIGHT, 60),
     ("CPU", LVCFMT_RIGHT, 64),
@@ -89,6 +91,7 @@ const COLUMNS: [(&str, i32, i32); 8] = [
     ("Disk", LVCFMT_RIGHT, 92),
     ("GPU", LVCFMT_RIGHT, 64),
     ("Started", LVCFMT_LEFT, 130),
+    ("Started By", LVCFMT_LEFT, 220),
     ("Command Line", LVCFMT_LEFT, 420),
 ];
 
@@ -287,7 +290,7 @@ unsafe fn create(pipe: &str, offscreen: bool) -> bool {
         bars::add_tabs(tabs, &["Processes", "Performance", "Details", "Startup"]);
         SetWindowSubclass(tabs, Some(bars::tabs_proc), 1, 0);
         let search = child("EDIT", "", WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_SEARCH);
-        let hint = wide("Search by name or path, or cpu:>5  mem:>1gb  disk:>1mb  port:3000  using:C:\\file");
+        let hint = wide("Search by name or path, or cpu:>5  mem:>1gb  disk:>1mb  port:3000  by:claude  using:C:\\file");
         SendMessageW(search, EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
         SetWindowSubclass(search, Some(search_proc), 1, 0);
         let end = child("BUTTON", "&End Task", 0, WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON as u32, ID_END);
@@ -975,6 +978,7 @@ impl Tasks {
             Column::Disk => rate(i.disk),
             Column::Gpu => percent(i.gpu),
             Column::Started => date(unix(i.started)),
+            Column::By => i.by.clone(),
             Column::Command if i.can_expand() && self.query.borrow().using.is_some() => String::new(),
             Column::Command => i.command.clone(),
         })
@@ -1054,7 +1058,7 @@ impl Tasks {
                 FillRect(dc, &RECT { bottom: r.bottom - 1, ..r }, brush);
                 DeleteObject(brush);
             }
-            let quiet = ended || matches!(text.as_str(), "0" | "0 %");
+            let quiet = ended || matches!(text.as_str(), "0" | "0 %" | starter::ENDED);
             let red = if super::theme::is_dark() { 0x006E_6EFF } else { 0x0020_20C0 };
             SetTextColor(
                 dc,
@@ -1179,10 +1183,9 @@ impl Tasks {
     // ---- doing something about it
 
     unsafe fn end_selected(&self) {
-        let Some(Some((ids, name, services))) = self
-            .selected_row()
-            .map(|r| self.row(r, |i| (!i.ended).then(|| (i.ids.clone(), i.name.clone(), i.services))).flatten())
-        else {
+        let Some(Some((ids, name, services, apart))) = self.selected_row().map(|r| {
+            self.row(r, |i| (!i.ended).then(|| (i.ids.clone(), i.name.clone(), i.services, i.apart))).flatten()
+        }) else {
             return;
         };
         unsafe {
@@ -1195,6 +1198,18 @@ impl Tasks {
                     &format!(
                         "End {name} ({count})?\n\nIt runs services in the background, which other programs may need \
                          until they are started again."
+                    ),
+                    MB_ICONWARNING,
+                )
+            {
+                return;
+            }
+            if apart
+                && !services
+                && !self.ask(
+                    &format!(
+                        "End all of {name} ({count})?\n\nThey were started separately, so they may belong to \
+                         different things. To end only one, open the group with the arrow in front of it."
                     ),
                     MB_ICONWARNING,
                 )
