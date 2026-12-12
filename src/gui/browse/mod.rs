@@ -347,8 +347,11 @@ impl Store {
     }
 
     fn load() -> Self {
+        Self::parse(&Self::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
         let mut s = Store { tree: 220, ..Default::default() };
-        let Some(text) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) else { return s };
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             match key {
@@ -359,7 +362,8 @@ impl Store {
                     }
                 }
                 "maximized" => s.maximized = value == "1",
-                "columns" => {
+                // 0.3.0 saved none when it was first used.
+                "columns" if !value.is_empty() => {
                     s.columns = value
                         .split(',')
                         .filter_map(Column::from_code)
@@ -2256,6 +2260,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                             // Taking a while: show that, rather than what was there before.
                             b.entries.borrow_mut().clear();
                             *b.listed.borrow_mut() = b.location.borrow().clone();
+                            b.set_columns();
                             b.show_rows(false);
                         }
                     }
@@ -2475,6 +2480,14 @@ fn with_browser_dropped(b: Rc<Browser>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_has_columns() {
+        for saved in ["", "maximized=1\ncolumns=\n"] {
+            assert_eq!(Store::parse(saved).columns, DEFAULT_COLUMNS);
+        }
+        assert_eq!(Store::parse(&format!("columns={}", Column::Size.code())).columns, [Column::Name, Column::Size]);
+    }
 
     #[test]
     fn reads_typed_addresses_as_explorer_does() {

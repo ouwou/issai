@@ -27,6 +27,8 @@
 - Optionally, Ctrl+Shift+Esc opens it instead of the Task Manager of Windows (Options). Another
   option replaces that one everywhere, such as in the taskbar's menu and after Ctrl+Alt+Del. It
   still opens from Tools > Windows' Own Task Manager, and uninstalling issai brings it back.
+- Fixed: the File Browser showed no files the first time it was used, and the wrong columns when
+  the first folder took a while to read.
 
 ## 0.3.0
 
