@@ -1,8 +1,21 @@
 <p align="center"><img src="assets/icon.svg" width="112" alt=""></p>
 <h1 align="center">issai</h1>
-<p align="center">Instant file search for Windows, with a file browser, disk usage and a task manager.<br>Small, fast and private.</p>
+<p align="center">Instant file search for Windows, with a file browser, disk usage and a task manager.<br>Small, fast and private. Claude, Codex and other AI assistants can use it too.</p>
 
-![Searching for "report": a list of files with the matching text in bold](assets/search.png)
+<table>
+<tr>
+<td width="50%" valign="top"><b><a href="#use">Search</a></b>: any file on your drives, as you type<br><a href="#use"><img src="assets/search.png" alt="Search: any file on your drives, as you type"></a></td>
+<td width="50%" valign="top"><b><a href="#file-browser">File Browser</a></b>: like Explorer, with the size of every folder<br><a href="#file-browser"><img src="assets/file-browser.png" alt="File Browser: like Explorer, with the size of every folder"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b><a href="#disk-usage">Disk Usage</a></b>: what takes up space, without a scan<br><a href="#disk-usage"><img src="assets/disk-usage.png" alt="Disk Usage: what takes up space, without a scan"></a></td>
+<td width="50%" valign="top"><b><a href="#task-manager">Task Manager</a></b>: what is slowing the computer down<br><a href="#task-manager"><img src="assets/task-manager.png" alt="Task Manager: what is slowing the computer down"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b><a href="#task-manager">Performance</a></b>: every core, disk, network and graphics card<br><a href="#task-manager"><img src="assets/performance.png" alt="Performance: every core, disk, network and graphics card"></a></td>
+<td width="50%" valign="top"><b><a href="#task-manager">Startup</a></b>: what starts by itself, and turning it off<br><a href="#task-manager"><img src="assets/startup.png" alt="Startup: what starts by itself, and turning it off"></a></td>
+</tr>
+</table>
 
 issai lists every file on your NTFS drives as you type. It reads the file table of each drive
 directly instead of walking folders, then follows Windows' change journal to stay up to date.
@@ -38,6 +51,8 @@ Actions; `gh attestation verify issai-setup.exe --repo ouwou/issai` checks that 
 - **From a script:** `issai-setup.exe /quiet` shows nothing and does not open issai.
 
 ## Use
+
+![Searching for "report": a list of files with the matching text in bold](assets/search.png)
 
 Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to show or hide the window; the hotkey can be
 changed in Tools > Options. Closing the window keeps it in the notification area. Files can be
