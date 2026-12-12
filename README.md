@@ -1,28 +1,26 @@
 <p align="center"><img src="assets/icon.svg" width="112" alt=""></p>
 <h1 align="center">issai</h1>
-<p align="center">Instant file name search for Windows, with a small footprint.</p>
+<p align="center">Instant file search for Windows, with a file browser, disk usage and a task manager.<br>Small, fast and private.</p>
 
-![The issai window: a search box above a list of files, with matching text in bold](assets/screenshot.png)
+![Searching for "report": a list of files with the matching text in bold](assets/search.png)
 
 issai lists every file on your NTFS drives as you type. It reads the file table of each drive
 directly instead of walking folders, then follows Windows' change journal to stay up to date.
 
 - **Fast.** Most searches of 15.5 million files take under 10 ms.
-- **Small.** One dependency, and 2 MB to download. Saved indexes are mapped from
+- **Small.** One dependency, and 4 MB to download. Saved indexes are mapped from
   disk, so they only take up memory while you search.
 - **Familiar.** The window and the search syntax follow those of
   [Everything](https://www.voidtools.com/), which inspired it.
 - **Private.** No telemetry, and no network access except to look for updates, when you ask or if
   you turn that on. A drive's file names are never written to another drive.
-- **Browses folders too.** A File Browser that works like Explorer's, with folder sizes from the
-  index, in light or dark.
-- **Shows what takes up space.** Disk Usage opens instantly from the same index: folders, file
-  types and a map of every drive, without scanning anything.
-- **Knows what is running.** A Task Manager you can search, with graphs of the processor, memory,
-  disks, network and graphics card, which also tells what is using a file that cannot be deleted,
-  and turns off what starts by itself. It opens at once even when the computer is at its limit.
-- **Useful to Claude.** Claude Code and Claude Desktop can search with it too, and ask what takes
-  up space, if you let them.
+- **[File Browser](#file-browser).** Works like Explorer, with the size of every folder.
+- **[Disk Usage](#disk-usage).** What takes up space, at once instead of after a scan.
+- **[Task Manager](#task-manager).** Searchable, with graphs, startup programs and what is using a
+  file. It opens at once even when the computer is at its limit.
+- **Light and dark**, as Windows is set or as you choose.
+- **[Useful to AI assistants](#ai-assistants).** Claude, Codex and anything else that speaks MCP can
+  search with it too, and ask what takes up space, if you let them.
 
 ## Install
 
@@ -68,7 +66,22 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
 `C:\Program Files\issai`: `issai find TEXT` (with `--sort size --desc`, `--limit N`, `--json`; see
-`issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`), `issai status`, and `issai help` for everything else.
+`issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`),
+`issai status`, and `issai help` for everything else.
+
+## File Browser
+
+![The File Browser in dark mode: a folder tree, an address bar, and folders with their sizes](assets/file-browser.png)
+
+View > File Browser (<kbd>Ctrl</kbd>+<kbd>E</kbd>), or "Show in File Browser" on a result.
+
+- **Works like Explorer:** folder tree, Quick access, address bar, the same right-click menus, and
+  copy, paste, rename, delete and drag and drop.
+- **Knows the size of every folder,** from the index, so they can be sorted by it.
+- **More columns** with a right-click on a header, also from inside files: length, dimensions, date
+  taken, artist, version and others.
+- Tools > Options can open it with <kbd>Win</kbd>+<kbd>E</kbd>, and the search with
+  <kbd>Win</kbd>+<kbd>S</kbd>.
 
 ## Disk Usage
 
@@ -89,24 +102,69 @@ and keeps up as files change.
 Sizes are what files take on disk, counting compression and each hard link once; clicking the Size
 column shows the size of their data instead.
 
-## Claude
+## Task Manager
 
-If Claude Code or Claude Desktop is installed, setup adds issai to them as an MCP server, so that
-Claude can find files anywhere on your computer in milliseconds instead of walking folders. Claude
-Code picks it up in new conversations, Claude Desktop once it is restarted.
+![The Task Manager in dark mode: apps with their processor, memory, disk and graphics card use](assets/task-manager.png)
 
-The paths that Claude finds go into your conversations, and so to Anthropic. issai itself still
-sends nothing anywhere. Tools > Options turns this off, or leaves out drives that may be encrypted
-or removed (USB, VeraCrypt, virtual disks; BitLocker on an internal disk is not recognised there).
-Turning it off takes issai out of Claude's settings again, and later updates leave it out.
+View > Task Manager (<kbd>Ctrl</kbd>+<kbd>T</kbd>), or the notification area icon.
 
-Besides searching, Claude can ask what takes up space (`disk_usage`, `space_by_type`,
+- **Processes** are grouped by app, the heaviest first, with the total of each column above it.
+  Rows hold still while you point at them. **Details** lists every process by itself.
+- **Search** by name, path, service or command line, and with `cpu:>5`, `mem:>1gb`, `disk:>1mb`,
+  `gpu:>10`, `pid:4242`, `port:3000` or `using:C:\path`, which finds what keeps a file from being
+  deleted. "What's Using This?" on any file or folder does the same.
+- **In place of Windows' own,** if you turn that on in Tools > Options: with
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, or everywhere, such as in the taskbar's menu and
+  after <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd>. Uninstalling issai brings the other one back.
+- **For emergencies.** It is then kept ready in memory, and opens within milliseconds even when
+  every processor is busy or no memory is left. While closed it uses no processor time.
+
+![Performance: the last minute of every core of the processor](assets/performance.png)
+
+**Performance** shows the last minute of the processor and each of its cores, the memory, and every
+disk, network and graphics card, with their temperature, speed and model.
+
+![Startup: programs, services and tasks that start by themselves, each with a box to turn it off](assets/startup.png)
+
+**Startup** lists everything that starts by itself: the registry's Run keys, startup folders, Store
+apps, scheduled tasks, services and drivers. Each can be turned off and on again. Nothing is
+deleted, and what Windows cannot start without stays on. Parts of Windows are hidden unless you
+want to see them.
+
+## AI assistants
+
+issai is also an [MCP](https://modelcontextprotocol.io) server, so Claude, Codex, Cursor, Gemini CLI
+and any other assistant that can start one can find files anywhere on your computer in milliseconds
+instead of walking folders. They can also ask what takes up space (`disk_usage`, `space_by_type`,
 `space_of_matches`) and for places that commonly waste it, such as caches, build folders, old
 Windows updates and the recycle bin, with how to clean each (`cleanup_candidates`). So "how can I
-free up space on C:?" gets an answer in about a second, without Claude writing scripts. issai never
-deletes anything itself.
+free up space on C:?" gets an answer in about a second, without any scripts. issai never deletes
+anything itself.
 
-By hand: `claude mcp add --scope user issai -- "C:\Program Files\issai\issai.exe" mcp`.
+**Claude Code and Claude Desktop** are set up for you if they are installed. Claude Code picks it up
+in new conversations, Claude Desktop once it is restarted. Tools > Options turns this off, which takes
+issai out of Claude's settings again, and later updates leave it out. By hand:
+
+```
+claude mcp add --scope user issai -- "C:\Program Files\issai\issai.exe" mcp
+```
+
+**Codex:**
+
+```
+codex mcp add issai -- "C:\Program Files\issai\issai.exe" mcp
+```
+
+**Others** start the same command, `issai.exe mcp`, over standard input and output. Many, such as
+Cursor and Gemini CLI, take this in their settings:
+
+```json
+{ "mcpServers": { "issai": { "command": "C:\\Program Files\\issai\\issai.exe", "args": ["mcp"] } } }
+```
+
+The paths that an assistant finds go into your conversation with it, and so to the company behind it.
+issai itself still sends nothing anywhere. Tools > Options can leave out drives that may be encrypted
+or removed (USB, VeraCrypt, virtual disks; BitLocker on an internal disk is not recognised there).
 
 ## Which drives are indexed, and where the index is kept
 
@@ -131,14 +189,14 @@ search too, whether elevated or not.
 
 ## Measurements
 
-From one computer with three NVMe drives and two encrypted hard disks, 15.5 million entries:
+From one computer with NVMe drives and hard disks, 15.5 million entries:
 
 | | |
 |---|---|
 | First scan | 3 to 7 s per NVMe drive, 3 to 9 s per hard disk |
 | Start with a saved index | 0.05 to 0.2 s |
 | Index | 30 bytes per entry |
-| Service memory | 58 MB private, with the NVMe drives' indexes saved and the hard disks' in RAM |
+| Service memory | 60 to 80 MB private, with the NVMe drives' indexes saved and the hard disks' in RAM |
 | Typical search | 6 to 13 ms; 54 ms for a single letter with 10.8 million results |
 
 `issai bench` in an administrator terminal measures yours.
@@ -172,6 +230,8 @@ folder of its own. It needs an administrator terminal. To work on the window wit
 issai serve \\.\pipe\issai-dev C:\some\folder
 issai-gui --pipe \\.\pipe\issai-dev
 ```
+
+The computer in the pictures is made up.
 
 ## License
 
