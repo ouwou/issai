@@ -209,7 +209,7 @@ impl Browser {
         self.focused().and_then(|r| self.entry(r, |e| e.name.clone()))
     }
 
-    fn selected_paths(&self) -> Vec<Vec<u16>> {
+    pub(super) fn selected_paths(&self) -> Vec<Vec<u16>> {
         self.selected_rows().into_iter().filter_map(|r| self.row_path(r)).collect()
     }
 
@@ -1246,6 +1246,9 @@ impl Browser {
                     }
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                     AppendMenuW(menu, MF_STRING, C_COPY_PATH as usize, z(&wide("Copy as &path")).as_ptr());
+                    if paths.len() == 1 {
+                        AppendMenuW(menu, MF_STRING, C_USERS as usize, z(&wide("What's using this?")).as_ptr());
+                    }
                     m.track(menu, x, y, self.window)
                 }
                 Err(_) => {

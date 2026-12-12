@@ -457,6 +457,38 @@ mod tests {
         assert!(store.load(7).is_none());
     }
 
+    /// 0.1.3 marked its files differently. They are valid otherwise, but not used.
+    #[test]
+    fn replaces_those_of_older_versions() {
+        let dir = TempDir::new("older");
+        let store = Store::new(dir.0.clone(), true);
+        let mut rng = Rng(3);
+        let model: Model = (0..100).map(|_| (rng.below(300), random_file(&mut rng))).collect();
+        let old = store.save_base(7, &build(&model), AT).unwrap();
+        store.save_delta(7, old.generation, &old.state.overlay, AT).unwrap();
+        drop(old);
+        let path = store.base_path(7, 1);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[..8].copy_from_slice(b"ISSAIBS2");
+        let end = (HEAD + 3 * SECTIONS) * 8;
+        let sum = checksum(&bytes[..end]).to_le_bytes();
+        bytes[end..end + 8].copy_from_slice(&sum);
+        fs::write(&path, bytes).unwrap();
+        let mut delta = fs::read(store.delta_path(7)).unwrap();
+        delta[..8].copy_from_slice(b"ISSAIDL1");
+        fs::write(store.delta_path(7), delta).unwrap();
+        assert!(store.load(7).is_none());
+
+        // After the drive is scanned again.
+        let new = store.save_base(7, &build(&model), Position { usn: 5678, ..AT }).unwrap();
+        store.remove_old(7, new.generation);
+        assert!(!path.exists());
+        drop(new);
+        let loaded = store.load(7).unwrap();
+        assert_eq!((loaded.generation, loaded.position.usn), (2, 5678));
+        check(&loaded.state, &model);
+    }
+
     #[test]
     fn only_one_instance() {
         let dir = TempDir::new("lock");

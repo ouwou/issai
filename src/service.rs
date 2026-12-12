@@ -541,6 +541,10 @@ pub fn wait_until_indexed() -> io::Result<()> {
 
 pub fn uninstall() -> io::Result<()> {
     let manager = manager()?;
+    // First of all, as Windows would be left without any Task Manager.
+    if let Err(e) = gui::replace::set(false) {
+        println!("could not bring back Windows' Task Manager: {e}");
+    }
     // Even without the service, there may be leftovers to clean up.
     match existing(&manager)? {
         Some(service) => {

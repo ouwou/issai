@@ -79,7 +79,8 @@ pub fn starts_with_windows() -> bool {
             null_mut(),
         )
     };
-    status == ERROR_SUCCESS
+    // It can be turned off in the Task Manager too, also in that of Windows.
+    status == ERROR_SUCCESS && crate::startup::is_approved(VALUE)
 }
 
 pub fn start_with_windows(on: bool) {
@@ -96,6 +97,9 @@ pub fn start_with_windows(on: bool) {
                 command.as_ptr().cast(),
                 (command.len() * 2) as u32,
             );
+            if !crate::startup::is_approved(VALUE) {
+                let _ = crate::startup::approve_for_user(VALUE);
+            }
         }
     }
 }

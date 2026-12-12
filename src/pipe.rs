@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::index::Meta;
+use crate::processes::{DiskUse, Sampler};
 use crate::results::{Results, Row, Sort};
 use crate::space::{self, Drive, Item, Listing, Measure, Node, NodeKind, Sum, Type};
 use crate::state::Shared;
@@ -38,6 +39,7 @@ const OP_TYPES: u8 = 8;
 const OP_MATCHES: u8 = 9;
 const OP_STAMP: u8 = 10;
 const OP_SIZES: u8 = 11;
+const OP_DISK: u8 = 12;
 /// Most items of a listing, nodes of a map, and so on, which keeps replies within bounds.
 pub const MAX_ITEMS: u32 = 100_000;
 
@@ -331,6 +333,7 @@ struct Session {
     /// What was still being indexed when the results were found.
     indexing: String,
     results: Results,
+    sampler: Sampler,
 }
 
 impl Session {
@@ -473,6 +476,15 @@ impl Session {
                 for size in &sizes {
                     out.push(size.is_some() as u8);
                     put_sum(&mut out, &size.unwrap_or_default());
+                }
+            }
+            OP_DISK => {
+                let all = self.sampler.disk()?;
+                put_count(&mut out, all.len());
+                for d in &all {
+                    out.extend(d.pid.to_le_bytes());
+                    out.extend(d.read.to_le_bytes());
+                    out.extend(d.written.to_le_bytes());
                 }
             }
             _ => return Err(malformed()),
@@ -627,6 +639,13 @@ impl Client {
     /// Something that changes whenever what is on the drives does.
     pub fn stamp(&mut self) -> io::Result<u64> {
         Reader(&self.request(OP_STAMP, &[])?).u64()
+    }
+
+    /// What each running process did with drives so far, which Windows tells only the service.
+    pub fn disk_use(&mut self) -> io::Result<Vec<DiskUse>> {
+        let reply = self.request(OP_DISK, &[])?;
+        let mut r = Reader(&reply);
+        (0..r.u32()?).map(|_| Ok(DiskUse { pid: r.u32()?, read: r.u64()?, written: r.u64()? })).collect()
     }
 
     pub fn status(&mut self) -> io::Result<String> {

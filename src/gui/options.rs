@@ -19,6 +19,9 @@ const ID_EVERYWHERE: i32 = 14;
 const ID_WIN_S: i32 = 15;
 const ID_WIN_E: i32 = 16;
 const ID_THEME: i32 = 17;
+const ID_CTRL_SHIFT_ESC: i32 = 18;
+const ID_UPDATES: i32 = 19;
+const ID_REPLACE: i32 = 20;
 
 #[derive(Clone, Copy)]
 pub struct Choices {
@@ -29,6 +32,10 @@ pub struct Choices {
     pub claude_everywhere: bool,
     pub win_s: bool,
     pub win_e: bool,
+    pub ctrl_shift_esc: bool,
+    /// Wherever else Windows would open its Task Manager. Changing it takes administrator rights.
+    pub replace: bool,
+    pub updates: bool,
     pub theme: super::theme::Choice,
 }
 
@@ -42,7 +49,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
             font,
             dpi,
             "Options - issai",
-            (388, 298),
+            (388, 376),
             |d| {
                 let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
                 d.add("STATIC", "Show or hide &hotkey:", 0, -1, [16, 19, 150, 20]);
@@ -71,16 +78,25 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                 let text = "Windows+&E opens issai's File Browser instead of File Explorer";
                 d.add("BUTTON", text, check, ID_WIN_E, [16, 182, 360, 22]);
                 d.send(ID_WIN_E, BM_SETCHECK, now.win_e as usize, 0);
-                d.add("STATIC", "&Theme:", 0, -1, [16, 219, 150, 20]);
+                let text = "Ctrl+Shift+Esc opens issai's Task &Manager instead of Windows'";
+                d.add("BUTTON", text, check, ID_CTRL_SHIFT_ESC, [16, 208, 360, 22]);
+                d.send(ID_CTRL_SHIFT_ESC, BM_SETCHECK, now.ctrl_shift_esc as usize, 0);
+                let text = "&Replace Windows' Task Manager on the taskbar and elsewhere";
+                d.add("BUTTON", text, check, ID_REPLACE, [16, 234, 360, 22]);
+                d.send(ID_REPLACE, BM_SETCHECK, now.replace as usize, 0);
+                let text = "Check for &updates every day, on GitHub";
+                d.add("BUTTON", text, check, ID_UPDATES, [16, 260, 360, 22]);
+                d.send(ID_UPDATES, BM_SETCHECK, now.updates as usize, 0);
+                d.add("STATIC", "&Theme:", 0, -1, [16, 297, 150, 20]);
                 let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
-                d.add("COMBOBOX", "", list, ID_THEME, [172, 215, 200, 200]);
+                d.add("COMBOBOX", "", list, ID_THEME, [172, 293, 200, 200]);
                 for c in super::theme::Choice::ALL {
                     d.send(ID_THEME, CB_ADDSTRING, 0, super::wide(c.title()).as_ptr() as isize);
                 }
                 let at = super::theme::Choice::ALL.iter().position(|&c| c == now.theme).unwrap_or(0);
                 d.send(ID_THEME, CB_SETCURSEL, at, 0);
-                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 260, 80, 26]);
-                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 260, 80, 26]);
+                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 338, 80, 26]);
+                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 338, 80, 26]);
                 hotkey
             },
             move |d, id, _| {
@@ -97,6 +113,9 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                         claude_everywhere: d.send(ID_EVERYWHERE, BM_GETCHECK, 0, 0) != 0,
                         win_s: d.send(ID_WIN_S, BM_GETCHECK, 0, 0) != 0,
                         win_e: d.send(ID_WIN_E, BM_GETCHECK, 0, 0) != 0,
+                        updates: d.send(ID_UPDATES, BM_GETCHECK, 0, 0) != 0,
+                        replace: d.send(ID_REPLACE, BM_GETCHECK, 0, 0) != 0,
+                        ctrl_shift_esc: d.send(ID_CTRL_SHIFT_ESC, BM_GETCHECK, 0, 0) != 0,
                         theme: {
                             let at = d.send(ID_THEME, CB_GETCURSEL, 0, 0).max(0) as usize;
                             super::theme::Choice::ALL.get(at).copied().unwrap_or_default()

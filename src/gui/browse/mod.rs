@@ -110,6 +110,7 @@ const C_NAV_PANE: u16 = 125;
 const C_SELECT_NONE: u16 = 126;
 const C_INVERT: u16 = 127;
 const C_FIT_COLUMNS: u16 = 128;
+const C_USERS: u16 = 129;
 const C_MODE: u16 = 200;
 const C_SORT_BY: u16 = 220;
 /// Each of `Column::CHOICES`, shown or not.
@@ -2045,6 +2046,11 @@ impl Browser {
                         shell_open(wide("wt.exe"), Some(folder), Some(quoted));
                     } else {
                         shell_open(wide("cmd.exe"), Some(folder), None);
+                    }
+                }
+                C_USERS => {
+                    if let [path] = &self.selected_paths()[..] {
+                        super::tasks::show_users(&self.pipe, &text(path));
                     }
                 }
                 C_USAGE => {

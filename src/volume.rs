@@ -305,7 +305,7 @@ impl Volume {
     }
 }
 
-fn open_device(path: &str, access: u32) -> io::Result<Handle> {
+pub(crate) fn open_device(path: &str, access: u32) -> io::Result<Handle> {
     let handle = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
@@ -320,7 +320,7 @@ fn open_device(path: &str, access: u32) -> io::Result<Handle> {
     if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(Handle(handle)) }
 }
 
-fn ioctl(handle: HANDLE, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn ioctl(handle: HANDLE, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
     let mut got = 0u32;
     let ok = unsafe {
         DeviceIoControl(
@@ -352,7 +352,7 @@ fn read_at(handle: HANDLE, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {

@@ -5,7 +5,7 @@
 //! What has none (the text of column headers and checkboxes, status bars, the menu bar) is drawn
 //! here, and everything issai draws itself takes its colours from `palette`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -183,6 +183,17 @@ pub fn init(chosen: Choice) {
     let dark = wanted();
     DARK.store(dark, Ordering::Relaxed);
     set_app_mode(dark);
+    begin_thread();
+}
+
+thread_local! {
+    /// How the windows of this thread look.
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For every other thread with windows, before it has any.
+pub fn begin_thread() {
+    SHOWN.set(is_dark());
 }
 
 /// After Options; whether it looks different now.
@@ -191,11 +202,12 @@ pub fn choose(chosen: Choice) -> bool {
     refresh()
 }
 
-/// After a change of Windows' settings: whether it looks different now. Then all windows have
-/// been made to match.
+/// After a change of Windows' settings: whether it looks different now. Then all windows of this
+/// thread have been made to match.
 pub fn refresh() -> bool {
     let dark = wanted();
-    if DARK.swap(dark, Ordering::Relaxed) == dark {
+    DARK.store(dark, Ordering::Relaxed);
+    if SHOWN.replace(dark) == dark {
         return false;
     }
     set_app_mode(dark);
@@ -411,7 +423,7 @@ unsafe fn apply_control(control: HWND) {
                 SetWindowSubclass(control, Some(status_proc), SUBCLASS, 0);
             }
             "toolbarwindow32" => tooltips(SendMessageW(control, TB_GETTOOLTIPS, 0, 0) as HWND),
-            "scrollbar" => set_theme(control, Some("Explorer")),
+            "scrollbar" | "listbox" => set_theme(control, Some("Explorer")),
             "msctls_hotkey32" => {
                 SetWindowSubclass(control, Some(hotkey_proc), SUBCLASS, 0);
             }

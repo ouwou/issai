@@ -10,10 +10,13 @@ mod explorer;
 mod highlight;
 mod modal;
 mod options;
+pub mod replace;
+mod tasks;
 pub(crate) mod text;
 pub mod theme;
 pub mod tray;
 mod treemap;
+mod updates;
 mod usage;
 mod winkeys;
 mod worker;
@@ -23,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -34,7 +38,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Ole::{CF_UNICODETEXT, OleFlushClipboard, OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -64,6 +68,8 @@ const WM_SHOW: u32 = WM_APP + 3;
 pub const WM_EXIT: u32 = WM_APP + 4;
 /// The Disk Usage window was closed.
 const WM_USAGE_CLOSED: u32 = WM_APP + 7;
+/// Opens a folder window, with the boxed path of a file or folder in `lparam`.
+const WM_BROWSE_TO: u32 = WM_APP + 9;
 const HOTKEY: i32 = 1;
 const TIMER: usize = 1;
 /// How often to look for changes while the window is visible.
@@ -113,8 +119,13 @@ const ID_USAGE: u16 = 121;
 const ID_SHOW_USAGE: u16 = 122;
 const ID_BROWSE: u16 = 123;
 const ID_SHOW_BROWSE: u16 = 124;
-/// Sent by a second instance with a folder to open, in `COPYDATASTRUCT`.
+const ID_TASKS: u16 = 125;
+const ID_USERS: u16 = 126;
+const ID_UPDATE: u16 = 127;
+const ID_WINDOWS_TASKS: u16 = 128;
+/// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
+const COPY_TASKS: usize = 0x746D;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -161,16 +172,38 @@ struct App {
     /// Index into `FILTERS`.
     filter: Cell<usize>,
     bookmarks: RefCell<Vec<Bookmark>>,
+    /// A newer version that the user was told of.
+    update: RefCell<Option<crate::update::Release>>,
+    /// It is being installed.
+    updating: Cell<bool>,
     search_menu: Cell<HMENU>,
     bookmarks_menu: Cell<HMENU>,
     /// Started for development: leaves no traces and does not take over keys.
     dev: bool,
+    offscreen: bool,
     shot: Option<String>,
     pipe: String,
 }
 
 thread_local! {
     static APP: OnceCell<App> = const { OnceCell::new() };
+}
+
+/// The main window, for other threads, which cannot get at the rest.
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+
+fn main_window() -> HWND {
+    MAIN.load(Ordering::Relaxed) as HWND
+}
+
+/// Opens a folder window from any thread.
+fn browse_to(path: &str) {
+    let path = Box::into_raw(Box::new(path.to_string()));
+    unsafe {
+        if PostMessageW(main_window(), WM_BROWSE_TO, 0, path as LPARAM) == 0 {
+            drop(Box::from_raw(path));
+        }
+    }
 }
 
 fn with_app<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
@@ -208,8 +241,10 @@ pub fn run() {
     let mut shot = None;
     let mut usage: Option<String> = None;
     let mut browse: Option<String> = None;
+    let mut tasks: Option<String> = None;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
     let mut theme_arg = None;
+    let mut instead = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -225,6 +260,24 @@ pub fn run() {
             "--usage" => usage = Some(args.next().unwrap_or_default()),
             // Opens a folder window, at This PC for "".
             "--browse" => browse = Some(args.next().unwrap_or_default()),
+            // Opens the Task Manager, with a search unless it is "".
+            "--tasks" => tasks = Some(args.next().unwrap_or_default()),
+            // Run as administrator by the Task Manager, only to end something.
+            tasks::END => std::process::exit(tasks::end_listed(&args.next().unwrap_or_default())),
+            // The same, to turn one thing that starts by itself on or off.
+            tasks::SET_STARTUP => {
+                let (on, id) = (args.next().unwrap_or_default(), args.next().unwrap_or_default());
+                std::process::exit(tasks::set_startup_as_told(&on, &id))
+            }
+            // Run as administrator by the options, only to change that one thing.
+            replace::SET => std::process::exit(replace::set_as_told(&args.next().unwrap_or_default())),
+            // Started by Windows in place of its Task Manager. The rest was meant for that.
+            replace::INSTEAD => {
+                (instead, background, tasks) = (true, true, Some(String::new()));
+                // Whatever made someone look for it may leave little for anything else.
+                unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+                break;
+            }
             // For development: light or dark, whatever Windows is set to.
             "--theme" => theme_arg = args.next().and_then(|t| theme::Choice::from_code(&t)),
             text => query = text.to_string(),
@@ -236,7 +289,11 @@ pub fn run() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if !dev && already_running(!background && browse.is_none()) {
             if let Some(path) = &browse {
-                forward_browse(path);
+                forward(COPY_BROWSE, path);
+            }
+            // Someone who needs a Task Manager gets one, even when issai is what is stuck.
+            if instead && !forward(COPY_TASKS, "") {
+                let _ = replace::open_windows_own();
             }
             return;
         }
@@ -245,7 +302,7 @@ pub fn run() {
         OleInitialize(null());
         let classes = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_HOTKEY_CLASS,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_HOTKEY_CLASS | ICC_TAB_CLASSES,
         };
         InitCommonControlsEx(&classes);
 
@@ -288,6 +345,7 @@ pub fn run() {
             return;
         }
 
+        MAIN.store(window as isize, Ordering::Relaxed);
         let target = window as isize;
         let worker = Worker::start(pipe.clone(), move |event| {
             let boxed = Box::into_raw(Box::new(event));
@@ -295,7 +353,7 @@ pub fn run() {
                 drop(Box::from_raw(boxed));
             }
         });
-        let config = if dev { Config::default() } else { Config::load() };
+        let config = if dev { Config { background, ..Config::default() } } else { Config::load() };
         let request = Request { sort: config.sort, descending: config.descending, ..Request::default() };
         let app = App {
             window: Cell::new(window),
@@ -323,9 +381,12 @@ pub fn run() {
             config: RefCell::new(config),
             filter: Cell::new(0),
             bookmarks: RefCell::new(if dev { Vec::new() } else { bookmarks::load() }),
+            update: RefCell::default(),
+            updating: Cell::new(false),
             search_menu: Cell::new(search_menu),
             bookmarks_menu: Cell::new(bookmarks_menu),
             dev,
+            offscreen,
             shot,
             pipe,
         };
@@ -360,6 +421,18 @@ pub fn run() {
                     return;
                 }
             }
+            if let Some(search) = &tasks {
+                tasks::open(&a.pipe, Some(search), offscreen);
+                if offscreen {
+                    if a.shot.is_some() {
+                        SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS * 2, None);
+                    }
+                    return;
+                }
+            }
+            if offscreen && background {
+                return tasks::prepare(&a.pipe, offscreen);
+            }
             if offscreen {
                 ShowWindow(window, SW_SHOWNOACTIVATE);
                 a.search(false);
@@ -372,6 +445,8 @@ pub fn run() {
                 a.restore_place();
                 tray::add(window);
                 a.take_windows_keys();
+                crate::update::clean();
+                a.schedule_updates();
                 if !a.register_hotkey() && !background {
                     tray::notify(window, "The hotkey is used by another program. Choose one in Tools, Options.");
                 }
@@ -425,21 +500,34 @@ unsafe fn already_running(show: bool) -> bool {
     }
 }
 
-/// Hands a folder to open to the instance that runs already.
-unsafe fn forward_browse(path: &str) {
+/// Hands something to open to the instance that runs already. Returns whether it did so.
+unsafe fn forward(what: usize, text: &str) -> bool {
     unsafe {
-        let other = FindWindowW(wide(TITLE).as_ptr(), null());
+        let find = || {
+            // The Task Manager answers by itself, if it is there already.
+            let tasks = FindWindowW(wide(tasks::CLASS).as_ptr(), null());
+            if what == COPY_TASKS && !tasks.is_null() { tasks } else { FindWindowW(wide(TITLE).as_ptr(), null()) }
+        };
+        let mut other = find();
+        // It may have only just started.
+        for _ in 0..20 {
+            if !other.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            other = find();
+        }
         if other.is_null() {
-            return;
+            return false;
         }
         let mut process = 0;
         GetWindowThreadProcessId(other, &mut process);
         AllowSetForegroundWindow(process);
-        let text: Vec<u16> = path.encode_utf16().collect();
-        let data =
-            COPYDATASTRUCT { dwData: COPY_BROWSE, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let data = COPYDATASTRUCT { dwData: what, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
         let mut result = 0;
-        SendMessageTimeoutW(other, WM_COPYDATA, 0, &data as *const _ as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut result);
+        let data = &data as *const _ as LPARAM;
+        SendMessageTimeoutW(other, WM_COPYDATA, 0, data, SMTO_ABORTIFHUNG, 3000, &mut result) != 0 && result != 0
     }
 }
 
@@ -486,6 +574,7 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (0, ""),
                 (ID_USAGE, "Disk &Usage\tCtrl+U"),
                 (ID_BROWSE, "File &Browser\tCtrl+E"),
+                (ID_TASKS, "&Task Manager\tCtrl+T"),
             ],
         );
         let search =
@@ -504,7 +593,15 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
             "&Bookmarks",
             &[(ID_ADD_BOOKMARK, "&Add to Bookmarks...\tCtrl+D"), (ID_ORGANIZE, "&Organize Bookmarks...")],
         );
-        add("&Tools", &[(ID_OPTIONS, "&Options...")]);
+        add(
+            "&Tools",
+            &[
+                (ID_OPTIONS, "&Options..."),
+                (ID_UPDATE, "Check for &Updates..."),
+                (0, ""),
+                (ID_WINDOWS_TASKS, "&Windows' Own Task Manager"),
+            ],
+        );
         (bar, search, bookmarks)
     }
 }
@@ -530,6 +627,7 @@ unsafe fn accelerators() -> HACCEL {
         key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
         key(FCONTROL, b'U' as u16, ID_USAGE),
         key(FCONTROL, b'E' as u16, ID_BROWSE),
+        key(FCONTROL, b'T' as u16, ID_TASKS),
         key(0, VK_F2, ID_RENAME),
         key(0, VK_F3, ID_FOCUS),
         key(0, VK_F5, ID_REFRESH),
@@ -713,8 +811,8 @@ impl App {
     unsafe fn close(&self) {
         unsafe {
             if self.dev || !self.config.borrow().background {
-                // Disk Usage and folder windows keep the program running while open.
-                if usage::is_visible() || browse::is_open() {
+                // Disk Usage, folder windows and the Task Manager keep the program running while open.
+                if usage::is_visible() || browse::is_open() || tasks::is_visible() {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -730,11 +828,15 @@ impl App {
         }
     }
 
-    /// Win+S and Win+E, as chosen. A test window leaves them alone.
+    /// Win+S, Win+E and Ctrl+Shift+Esc, as chosen. A test window leaves them alone.
     fn take_windows_keys(&self) {
         let c = self.config.borrow();
         if !self.dev {
-            winkeys::set(self.window.get(), c.win_s, c.win_e);
+            winkeys::set(self.window.get(), c.win_s, c.win_e, c.ctrl_shift_esc);
+            // Those who open it like that need it to be there at once.
+            if c.ctrl_shift_esc || replace::is_on() {
+                tasks::prepare(&self.pipe, self.offscreen);
+            }
         }
     }
 
@@ -766,6 +868,9 @@ impl App {
                     claude_everywhere: c.claude_everywhere,
                     win_s: c.win_s,
                     win_e: c.win_e,
+                    updates: c.updates,
+                    ctrl_shift_esc: c.ctrl_shift_esc,
+                    replace: replace::is_on(),
                     theme: c.theme,
                 }
             };
@@ -785,12 +890,19 @@ impl App {
                     config.claude_everywhere = c.claude_everywhere;
                     config.win_s = c.win_s;
                     config.win_e = c.win_e;
+                    config.updates = c.updates;
+                    config.ctrl_shift_esc = c.ctrl_shift_esc;
                     config.theme = c.theme;
                 }
                 theme::choose(c.theme);
+                tasks::theme_chosen();
+                self.schedule_updates();
                 self.take_windows_keys();
                 if c.claude != now.claude {
                     connect_claude(c.claude);
+                }
+                if c.replace != now.replace {
+                    replace_task_manager(c.replace);
                 }
                 if c.startup != now.startup {
                     tray::start_with_windows(c.startup);
@@ -877,6 +989,7 @@ impl App {
             let menu = popup(&[
                 (ID_SHOW, "&Show issai"),
                 (ID_BROWSE, "File &Browser"),
+                (ID_TASKS, "&Task Manager"),
                 (ID_USAGE, "Disk &Usage"),
                 (ID_OPTIONS, "&Options..."),
                 (0, ""),
@@ -1437,6 +1550,15 @@ impl App {
             ID_SHOW_USAGE => unsafe { self.show_usage() },
             ID_BROWSE => browse::open(&self.pipe, self.dev, self.window.get(), None, false),
             ID_SHOW_BROWSE => unsafe { self.show_browse() },
+            ID_TASKS => tasks::open(&self.pipe, None, false),
+            ID_WINDOWS_TASKS => {
+                if let Err(e) = replace::open_windows_own() {
+                    let text = wide(&format!("Windows' Task Manager did not open: {e}"));
+                    unsafe { MessageBoxW(self.window.get(), text.as_ptr(), wide(TITLE).as_ptr(), MB_ICONWARNING) };
+                }
+            }
+            ID_USERS => self.show_users(),
+            ID_UPDATE => self.check_for_updates(true),
             ID_SHOW => unsafe { self.show() },
             ID_OPTIONS => unsafe { self.options() },
             ID_SYNTAX => unsafe {
@@ -1619,6 +1741,7 @@ impl App {
                 (ID_COPY_PATH, "Copy Full Path\tCtrl+Shift+C"),
                 (ID_SHOW_BROWSE, "Show in File &Browser"),
                 (ID_SHOW_USAGE, "Show in Disk &Usage"),
+                (ID_USERS, "What's Using This?"),
                 (0, ""),
             ];
             let menu;
@@ -1783,6 +1906,13 @@ impl App {
         }
     }
 
+    /// Opens the Task Manager with whatever has the selected file or folder open.
+    fn show_users(&self) {
+        let Some(index) = self.selected() else { return };
+        let Some((folder, name)) = self.row(index, |r| (r.folder.clone(), r.name.clone())) else { return };
+        tasks::show_users(&self.pipe, &String::from_utf16_lossy(&full_path(&folder, &name)));
+    }
+
     /// Opens a folder window with the selected file in it.
     unsafe fn show_browse(&self) {
         let Some(index) = self.selected() else { return };
@@ -1861,6 +1991,19 @@ fn connect_claude(on: bool) {
         };
         let icon = if outcome.problems.is_empty() { MB_ICONINFORMATION } else { MB_ICONWARNING };
         unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide(TITLE).as_ptr(), icon | MB_SETFOREGROUND) };
+    });
+}
+
+/// In the background, as Windows asks the user about it first.
+fn replace_task_manager(on: bool) {
+    std::thread::spawn(move || {
+        let Err(e) = replace::set_asking(on) else { return };
+        if e.raw_os_error() != Some(ERROR_CANCELLED as i32) {
+            let what = if on { "was not replaced" } else { "was not brought back" };
+            let text = wide(&format!("Windows' Task Manager {what}: {e}"));
+            let style = MB_ICONWARNING | MB_SETFOREGROUND;
+            unsafe { MessageBoxW(null_mut(), text.as_ptr(), wide(TITLE).as_ptr(), style) };
+        }
     });
 }
 
@@ -2031,6 +2174,15 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| a.tick());
                 return 0;
             }
+            WM_TIMER if wparam == updates::TIMER => {
+                with_app(|a| a.update_timer());
+                return 0;
+            }
+            updates::WM_UPDATE => {
+                let event = Box::from_raw(lparam as *mut updates::Event);
+                with_app(|a| a.update_event(*event));
+                return 0;
+            }
             WM_TIMER if wparam == SHOT_TIMER => {
                 with_app(|a| {
                     if let Some(file) = &a.shot {
@@ -2038,6 +2190,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                             browse::shoot(file)
                         } else if usage::is_visible() {
                             usage::shoot(file)
+                        } else if tasks::is_visible() {
+                            tasks::shoot(file)
                         } else {
                             shoot(window, file)
                         }
@@ -2097,6 +2251,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| a.show());
                 return 0;
             }
+            WM_BROWSE_TO => {
+                let path = Box::from_raw(lparam as *mut String);
+                with_app(|a| browse::open(&a.pipe, a.dev, window, Some(&path), false));
+                return 0;
+            }
             WM_HOTKEY => {
                 with_app(|a| a.toggle());
                 return 0;
@@ -2105,6 +2264,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| {
                     if wparam == b'S' as usize {
                         a.toggle();
+                    } else if wparam == VK_ESCAPE as usize {
+                        tasks::open(&a.pipe, None, a.offscreen);
                     } else {
                         browse::open(&a.pipe, a.dev, window, None, false);
                     }
@@ -2115,6 +2276,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 match lparam as u32 {
                     WM_LBUTTONUP => with_app(|a| a.show()),
                     WM_RBUTTONUP => with_app(|a| a.tray_menu()),
+                    NIN_BALLOONUSERCLICK => with_app(|a| a.update_clicked()),
                     _ => None,
                 };
                 return 0;
@@ -2134,11 +2296,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     });
                     return 1;
                 }
+                if data.dwData == COPY_TASKS {
+                    with_app(|a| tasks::open(&a.pipe, None, false));
+                    return 1;
+                }
             }
             WM_USAGE_CLOSED => {
                 with_app(|a| {
-                    let gone = IsWindowVisible(window) == 0 && !usage::is_visible() && !browse::is_open();
-                    if gone && (a.dev || !a.config.borrow().background) {
+                    let gone = IsWindowVisible(window) == 0
+                        && !usage::is_visible()
+                        && !browse::is_open()
+                        && !tasks::is_visible();
+                    if gone && !a.config.borrow().background {
                         DestroyWindow(window);
                     }
                 });

@@ -12,18 +12,21 @@ directly instead of walking folders, then follows Windows' change journal to sta
   disk, so they only take up memory while you search.
 - **Familiar.** The window and the search syntax follow those of
   [Everything](https://www.voidtools.com/), which inspired it.
-- **Private.** No network access and no telemetry. A drive's file names are never written to
-  another drive.
+- **Private.** No telemetry, and no network access except to look for updates, when you ask or if
+  you turn that on. A drive's file names are never written to another drive.
 - **Browses folders too.** A File Browser that works like Explorer's, with folder sizes from the
   index, in light or dark.
 - **Shows what takes up space.** Disk Usage opens instantly from the same index: folders, file
   types and a map of every drive, without scanning anything.
+- **Knows what is running.** A Task Manager you can search, with graphs of the processor, memory,
+  disks, network and graphics card, which also tells what is using a file that cannot be deleted,
+  and turns off what starts by itself. It opens at once even when the computer is at its limit.
 - **Useful to Claude.** Claude Code and Claude Desktop can search with it too, and ask what takes
   up space, if you let them.
 
 ## Install
 
-You need 64-bit Windows 10 (1607 or later) or Windows 11, and an administrator account.
+You need 64-bit Windows 10 (1703 or later) or Windows 11, and an administrator account.
 
 Download
 **[issai-setup.exe](https://github.com/ouwou/issai/releases/latest/download/issai-setup.exe)** and run
@@ -32,7 +35,7 @@ it. Windows asks for permission, and issai opens when it is installed.
 It is not signed, so SmartScreen may warn about an unknown publisher. Releases are built by GitHub
 Actions; `gh attestation verify issai-setup.exe --repo ouwou/issai` checks that yours was.
 
-- **Update:** run the new `issai-setup.exe`.
+- **Update:** Tools > Check for Updates, or run the new `issai-setup.exe`.
 - **Uninstall:** Settings > Apps. This also deletes the saved indexes.
 - **From a script:** `issai-setup.exe /quiet` shows nothing and does not open issai.
 

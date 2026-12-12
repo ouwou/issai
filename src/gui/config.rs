@@ -30,7 +30,15 @@ pub struct Config {
     pub win_s: bool,
     /// Win+E opens a folder window instead of File Explorer.
     pub win_e: bool,
+    /// Ctrl+Shift+Esc opens the Task Manager here instead of that of Windows.
+    pub ctrl_shift_esc: bool,
     pub theme: super::theme::Choice,
+    /// Whether to ask GitHub once a day for a newer version.
+    pub updates: bool,
+    /// When that was last done, in seconds since 1970.
+    pub update_checked: u64,
+    /// The version the user was last told of.
+    pub update_told: String,
 }
 
 const CONTROL_ALT: u16 = 6 << 8;
@@ -52,7 +60,12 @@ impl Default for Config {
             // Keys Windows has its own use for are taken only when asked.
             win_s: false,
             win_e: false,
+            ctrl_shift_esc: false,
             theme: super::theme::Choice::System,
+            // Nothing goes over the network unless asked.
+            updates: false,
+            update_checked: 0,
+            update_told: String::new(),
         }
     }
 }
@@ -106,7 +119,11 @@ impl Config {
                 "claude" => c.claude = yes,
                 "claude_everywhere" => c.claude_everywhere = yes,
                 "win_s" => c.win_s = yes,
+                "updates" => c.updates = yes,
+                "update_checked" => c.update_checked = value.trim().parse().unwrap_or(0),
+                "update_told" => c.update_told = value.trim().to_string(),
                 "win_e" => c.win_e = yes,
+                "ctrl_shift_esc" => c.ctrl_shift_esc = yes,
                 "theme" => c.theme = super::theme::Choice::from_code(value).unwrap_or_default(),
                 _ => {}
             }
@@ -126,6 +143,7 @@ impl Config {
         out += &format!("theme={}\n", self.theme.code());
         out +=
             &format!("widths={}\norder={}\nsort={sort}\nhotkey={}\n", list(self.widths), list(self.order), self.hotkey);
+        out += &format!("update_checked={}\nupdate_told={}\n", self.update_checked, self.update_told);
         for (key, value) in [
             ("maximized", self.maximized),
             ("descending", self.descending),
@@ -134,7 +152,9 @@ impl Config {
             ("claude", self.claude),
             ("claude_everywhere", self.claude_everywhere),
             ("win_s", self.win_s),
+            ("updates", self.updates),
             ("win_e", self.win_e),
+            ("ctrl_shift_esc", self.ctrl_shift_esc),
         ] {
             out += &format!("{key}={}\n", value as u8);
         }
@@ -162,10 +182,38 @@ mod tests {
             claude_everywhere: false,
             win_s: true,
             win_e: true,
+            ctrl_shift_esc: true,
             theme: crate::gui::theme::Choice::Dark,
+            updates: true,
+            update_checked: 1_800_000_000,
+            update_told: "0.4.0".into(),
         };
         assert_eq!(Config::parse(&c.format()), c);
         assert_eq!(Config::parse(&Config::default().format()), Config::default());
+    }
+
+    /// As 0.1.3 wrote them, which knew nothing of what came later.
+    #[test]
+    fn keeps_those_of_older_versions() {
+        let text = "place=10,20,910,620\nwidths=301,302,103,104\norder=0,2,1,3\nsort=size\nhotkey=1606\n\
+                    maximized=0\ndescending=1\nbackground=1\ntold=1\nclaude=1\nclaude_everywhere=0\n";
+        let old = Config {
+            place: Some([10, 20, 910, 620]),
+            widths: [301, 302, 103, 104],
+            order: [0, 2, 1, 3],
+            sort: Sort::Size,
+            hotkey: 1606,
+            descending: true,
+            background: true,
+            told: true,
+            claude: true,
+            claude_everywhere: false,
+            ..Config::default()
+        };
+        let read = Config::parse(text);
+        assert_eq!(read, old);
+        assert!(!read.updates && !read.win_s && !read.win_e && !read.ctrl_shift_esc);
+        assert_eq!(Config::parse(&read.format()), old);
     }
 
     #[test]

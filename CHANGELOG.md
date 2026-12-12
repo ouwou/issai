@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0
+
+- A Task Manager (View > Task Manager, Ctrl+T, or the tray icon): processes by app with their
+  processor, memory, disk and graphics card use, the heaviest first, and the total of each above
+  its column. Rows stay in place while you point at them.
+- Its Details tab lists every process by itself, under the name of its .exe.
+- Its Performance tab shows the last minute of the processor and each of its cores, the memory,
+  and every disk, network and graphics card, with their temperature, speed and model. Point at a
+  graph to see what it was at that moment.
+- Its Startup tab lists everything that starts by itself, with a box to turn it off and on: the
+  registry's Run keys, startup folders, Store apps, scheduled tasks, services, drivers and what
+  signs you in. What belongs to Windows is hidden unless you want to see it, and what Windows
+  cannot start without stays on. Nothing is deleted: things are turned off where Windows, or else
+  Autoruns, does it, so those agree, and what they or NirSoft's tools turned off can be turned on.
+- It is made for when the computer is in trouble. With Ctrl+Shift+Esc or in place of Windows' own,
+  it is ready before you need it, kept in memory, goes before other programs, and opens even when
+  there is no memory left or the rest of issai is stuck. While closed it uses no processor time.
+- It is searched as files are, by name, path, services or command line, and with `cpu:>5`,
+  `mem:>1gb`, `disk:>1mb`, `gpu:>10`, `pid:`, `port:3000` and `!` for not.
+- "What's Using This?" on a file or folder lists the programs that have it open, also anything
+  inside a folder, so that they can be ended. The same as searching for `using:C:\path`.
+- Tools > Check for Updates shows what is new in the latest version and installs it. Options can
+  do that check every day and tell you; it is off unless you turn it on, and never installs
+  anything by itself.
+- Optionally, Ctrl+Shift+Esc opens it instead of the Task Manager of Windows (Options). Another
+  option replaces that one everywhere, such as in the taskbar's menu and after Ctrl+Alt+Del. It
+  still opens from Tools > Windows' Own Task Manager, and uninstalling issai brings it back.
+
 ## 0.3.0
 
 - A File Browser (View > File Browser, Ctrl+E, or "Show in File Browser" on a result): folders

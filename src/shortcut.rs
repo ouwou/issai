@@ -18,9 +18,12 @@ const ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_0000000000
 const IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
 
 // Positions of the methods used in each interface's table.
+const LINK_GET_PATH: usize = 3;
 const LINK_SET_DESCRIPTION: usize = 7;
+const LINK_GET_ARGUMENTS: usize = 10;
 const LINK_SET_ARGUMENTS: usize = 11;
 const LINK_SET_PATH: usize = 20;
+const FILE_LOAD: usize = 5;
 const FILE_SAVE: usize = 6;
 
 unsafe fn set(object: &Object, index: usize, text: &[u16]) -> io::Result<()> {
@@ -38,6 +41,31 @@ fn wide(p: &Path) -> Vec<u16> {
 /// The entry for all users.
 pub fn start_menu_path() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_CommonPrograms)?.join("issai.lnk"))
+}
+
+/// What a shortcut opens, and with what arguments. COM has to be initialised.
+pub fn read(link: &Path) -> io::Result<(String, String)> {
+    type Load = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT;
+    type GetPath = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> HRESULT;
+    type GetArguments = unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> HRESULT;
+    let until_end = |text: &[u16]| {
+        let len = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        String::from_utf16_lossy(&text[..len])
+    };
+    unsafe {
+        let shell_link = Object::from_call(|raw| {
+            CoCreateInstance(&SHELL_LINK, null_mut(), CLSCTX_INPROC_SERVER, &ISHELL_LINK_W, raw)
+        })?;
+        let file = shell_link.query(&IPERSIST_FILE)?;
+        let load: Load = std::mem::transmute(file.method(FILE_LOAD));
+        check(load(file.0, wide(link).as_ptr(), STGM_READ))?;
+        let (mut path, mut arguments) = ([0u16; 1024], [0u16; 2048]);
+        let get: GetPath = std::mem::transmute(shell_link.method(LINK_GET_PATH));
+        check(get(shell_link.0, path.as_mut_ptr(), path.len() as i32, null_mut(), 0))?;
+        let get: GetArguments = std::mem::transmute(shell_link.method(LINK_GET_ARGUMENTS));
+        check(get(shell_link.0, arguments.as_mut_ptr(), arguments.len() as i32))?;
+        Ok((until_end(&path), until_end(&arguments)))
+    }
 }
 
 pub fn create(link: &Path, target: &Path, description: &str) -> io::Result<()> {
@@ -72,6 +100,8 @@ mod tests {
         let link = std::env::temp_dir().join(format!("issai-test-{}.lnk", std::process::id()));
         let target = Path::new(r"C:\Windows\notepad.exe");
         create_with(&link, target, "--background", "Описание").unwrap();
+        let (path, arguments) = read(&link).unwrap();
+        assert!(path.eq_ignore_ascii_case(target.to_str().unwrap()) && arguments == "--background");
         let bytes = std::fs::read(&link).unwrap();
         std::fs::remove_file(&link).unwrap();
         let text: Vec<u8> = "Описание".encode_utf16().flat_map(u16::to_le_bytes).collect();
