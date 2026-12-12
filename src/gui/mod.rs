@@ -8,6 +8,7 @@ mod browse;
 pub mod config;
 mod explorer;
 mod highlight;
+mod launch;
 mod modal;
 mod options;
 pub mod replace;
@@ -242,6 +243,7 @@ pub fn run() {
     let mut usage: Option<String> = None;
     let mut browse: Option<String> = None;
     let mut tasks: Option<String> = None;
+    let mut launcher = false;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
     let mut theme_arg = None;
     let mut instead = false;
@@ -260,6 +262,8 @@ pub fn run() {
             "--usage" => usage = Some(args.next().unwrap_or_default()),
             // Opens a folder window, at This PC for "".
             "--browse" => browse = Some(args.next().unwrap_or_default()),
+            // For development: only the Quick Launcher, next to an installed issai.
+            "--launcher" => (launcher, dev) = (true, true),
             // Opens the Task Manager, with a search unless it is "".
             "--tasks" => tasks = Some(args.next().unwrap_or_default()),
             // Run as administrator by the Task Manager, only to end something.
@@ -429,6 +433,13 @@ pub fn run() {
                     }
                     return;
                 }
+            }
+            if launcher {
+                launch::prepare(&a.pipe, dev, offscreen);
+                if !background {
+                    launch::toggle();
+                }
+                return;
             }
             if offscreen && background {
                 return tasks::prepare(&a.pipe, offscreen);
@@ -812,7 +823,7 @@ impl App {
         unsafe {
             if self.dev || !self.config.borrow().background {
                 // Disk Usage, folder windows and the Task Manager keep the program running while open.
-                if usage::is_visible() || browse::is_open() || tasks::is_visible() {
+                if usage::is_visible() || browse::is_open() || tasks::is_visible() || launch::is_ready() {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -2060,6 +2071,16 @@ unsafe fn shell(owner: HWND, path: &[u16], verb: *const u16) {
         info.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut info);
     }
+}
+
+/// Shows the main window with a search.
+fn search_for(text: &str) {
+    with_app(|a| unsafe {
+        a.show();
+        SetWindowTextW(a.edit.get(), wide(text).as_ptr());
+        let end = text.encode_utf16().count();
+        SendMessageW(a.edit.get(), EM_SETSEL, end, end as LPARAM);
+    });
 }
 
 unsafe fn show_in_folder(path: &[u16]) {

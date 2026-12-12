@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// Sent to the window with the key, `S`, `E` or Escape, in `wparam`.
+/// Sent to the window with the key, `S`, `E`, Escape or the space bar, in `wparam`.
 pub const WM_WIN_KEY: u32 = WM_APP + 40;
 
 /// Sent to the hook's thread when a key came late. Windows stops calling a hook after some of
@@ -29,6 +29,8 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static SEARCH: AtomicBool = AtomicBool::new(false);
 static FILES: AtomicBool = AtomicBool::new(false);
 static TASKS: AtomicBool = AtomicBool::new(false);
+/// The window that gets Alt+Space, or 0.
+static LAUNCHER: AtomicIsize = AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// The key taken, so that its repeats and its release are taken too.
 static TAKEN: AtomicU32 = AtomicU32::new(0);
@@ -43,7 +45,19 @@ pub fn set(window: HWND, search: bool, files: bool, tasks: bool) {
     SEARCH.store(search, Relaxed);
     FILES.store(files, Relaxed);
     TASKS.store(tasks, Relaxed);
-    if (search || files || tasks) && !STARTED.swap(true, Relaxed) {
+    if search || files || tasks {
+        start();
+    }
+}
+
+/// `window` gets Alt+Space from now on, even where another program has registered it.
+pub fn set_launcher(window: HWND) {
+    LAUNCHER.store(window as isize, Relaxed);
+    start();
+}
+
+fn start() {
+    if !STARTED.swap(true, Relaxed) {
         std::thread::spawn(watch);
     }
 }
@@ -84,11 +98,17 @@ fn control_shift_alone() -> bool {
     is_down(VK_CONTROL) && is_down(VK_SHIFT) && !is_down(VK_MENU) && !is_down(VK_LWIN) && !is_down(VK_RWIN)
 }
 
+/// AltGr is Ctrl and Alt.
+fn alt_alone() -> bool {
+    is_down(VK_MENU) && !is_down(VK_SHIFT) && !is_down(VK_CONTROL) && !is_down(VK_LWIN) && !is_down(VK_RWIN)
+}
+
 fn wanted(key: u32) -> bool {
     match key {
         k if k == b'S' as u32 => SEARCH.load(Relaxed) && windows_key_alone(),
         k if k == b'E' as u32 => FILES.load(Relaxed) && windows_key_alone(),
         k if k == VK_ESCAPE as u32 => TASKS.load(Relaxed) && control_shift_alone(),
+        k if k == VK_SPACE as u32 => LAUNCHER.load(Relaxed) != 0 && alt_alone(),
         _ => false,
     }
 }
@@ -127,7 +147,8 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     press_nothing();
                     // The Task Manager opens by itself, even when the rest of issai is stuck.
                     if k.vkCode != VK_ESCAPE as u32 || !super::tasks::open_now() {
-                        PostMessageW(TARGET.load(Relaxed) as HWND, WM_WIN_KEY, k.vkCode as WPARAM, 0);
+                        let target = if k.vkCode == VK_SPACE as u32 { &LAUNCHER } else { &TARGET };
+                        PostMessageW(target.load(Relaxed) as HWND, WM_WIN_KEY, k.vkCode as WPARAM, 0);
                     }
                     return 1;
                 }

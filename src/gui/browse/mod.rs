@@ -10,7 +10,7 @@ mod list;
 mod listing;
 mod nav;
 mod ops;
-mod pictures;
+pub(super) mod pictures;
 mod places;
 mod service;
 mod toolbar;
