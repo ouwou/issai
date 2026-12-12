@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0
+## 0.4.2
 
 - A Task Manager (View > Task Manager, Ctrl+T, or the tray icon): processes by app with their
   processor, memory, disk and graphics card use, the heaviest first, and the total of each above
