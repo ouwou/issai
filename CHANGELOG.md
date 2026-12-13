@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0
+
+- A Quick Launcher, if you turn it on in Tools > Options. Alt+Space opens a box to start apps,
+  switch to open windows, open files, folders and pages of Windows' settings, calculate, and lock,
+  restart or shut down the computer. Typing part of a name or its initials is enough.
+- It learns: what you pick after typing something comes first the next time, and fades when you
+  stop using it. This stays on your computer, and neither names nor what you typed are written down.
+- The Task Manager lists each Python, Node.js, PowerShell or other script by itself, instead of all
+  of them as one app. Ending several that were started separately asks first.
+- Its new "Started By" column tells which app, script or AI assistant is behind a process, and for
+  assistants such as Claude Code the folder they work in. `by:claude` finds all that Claude started.
+
 ## 0.4.2
 
 - A Task Manager (View > Task Manager, Ctrl+T, or the tray icon): processes by app with their
