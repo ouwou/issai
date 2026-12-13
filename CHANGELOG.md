@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+- The Task Manager's Memory column now shows what ending an app gives back, wherever Windows has put
+  it. Before, it only counted what was in RAM, so the biggest apps looked small when RAM ran out.
+- A new In RAM column shows that part, and memory that belongs to no app has a row of its own, so
+  both columns add up to the total above them. `ram:>1gb` searches by it.
+- Selecting an app says how much memory ending it frees.
+
 ## 0.6.0
 
 - What Changed (View > What Changed, Ctrl+H, or the tray icon) shows what filled your drives lately
