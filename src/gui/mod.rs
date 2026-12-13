@@ -823,7 +823,7 @@ impl App {
         unsafe {
             if self.dev || !self.config.borrow().background {
                 // Disk Usage, folder windows and the Task Manager keep the program running while open.
-                if usage::is_visible() || browse::is_open() || tasks::is_visible() || launch::is_ready() {
+                if usage::is_visible() || browse::is_open() || tasks::is_visible() || (self.dev && launch::is_ready()) {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -839,7 +839,7 @@ impl App {
         }
     }
 
-    /// Win+S, Win+E and Ctrl+Shift+Esc, as chosen. A test window leaves them alone.
+    /// Win+S, Win+E, Ctrl+Shift+Esc and Alt+Space, as chosen. A test window leaves them alone.
     fn take_windows_keys(&self) {
         let c = self.config.borrow();
         if !self.dev {
@@ -847,6 +847,11 @@ impl App {
             // Those who open it like that need it to be there at once.
             if c.ctrl_shift_esc || replace::is_on() {
                 tasks::prepare(&self.pipe, self.offscreen);
+            }
+            if c.launcher {
+                launch::prepare(&self.pipe, false, self.offscreen);
+            } else {
+                launch::rest();
             }
         }
     }
@@ -881,6 +886,7 @@ impl App {
                     win_e: c.win_e,
                     updates: c.updates,
                     ctrl_shift_esc: c.ctrl_shift_esc,
+                    launcher: c.launcher,
                     replace: replace::is_on(),
                     theme: c.theme,
                 }
@@ -903,6 +909,7 @@ impl App {
                     config.win_e = c.win_e;
                     config.updates = c.updates;
                     config.ctrl_shift_esc = c.ctrl_shift_esc;
+                    config.launcher = c.launcher;
                     config.theme = c.theme;
                 }
                 theme::choose(c.theme);
@@ -2071,6 +2078,11 @@ unsafe fn shell(owner: HWND, path: &[u16], verb: *const u16) {
         info.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut info);
     }
+}
+
+/// Ends issai, as its Exit does.
+fn quit() {
+    with_app(|a| unsafe { PostMessageW(a.window.get(), WM_EXIT, 0, 0) });
 }
 
 /// Shows the main window with a search.

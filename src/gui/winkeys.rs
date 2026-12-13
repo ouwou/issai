@@ -50,10 +50,13 @@ pub fn set(window: HWND, search: bool, files: bool, tasks: bool) {
     }
 }
 
-/// `window` gets Alt+Space from now on, even where another program has registered it.
+/// `window` gets Alt+Space from now on, even where another program has registered it. Null leaves
+/// it alone again.
 pub fn set_launcher(window: HWND) {
     LAUNCHER.store(window as isize, Relaxed);
-    start();
+    if !window.is_null() {
+        start();
+    }
 }
 
 fn start() {

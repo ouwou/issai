@@ -29,6 +29,8 @@ directly instead of walking folders, then follows Windows' change journal to sta
   you turn that on. A drive's file names are never written to another drive.
 - **[File Browser](#file-browser).** Works like Explorer, with the size of every folder.
 - **[Disk Usage](#disk-usage).** What takes up space, at once instead of after a scan.
+- **[Quick Launcher](#quick-launcher).** Apps, windows, files and settings from one box, which learns
+  what you pick.
 - **[Task Manager](#task-manager).** Searchable, with graphs, startup programs and what is using a
   file. It opens at once even when the computer is at its limit.
 - **Light and dark**, as Windows is set or as you choose.
@@ -84,6 +86,19 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 `issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`),
 `issai status`, and `issai help` for everything else.
 
+## Quick Launcher
+
+Turn it on in Tools > Options, and <kbd>Alt</kbd>+<kbd>Space</kbd> opens a box over whatever you are
+doing.
+
+- **Finds** apps, open windows, files, folders and pages of Windows' settings, by part of their name
+  or its initials. It also calculates, opens web addresses, and can lock, restart or shut down the
+  computer.
+- **Learns.** What you pick after typing something comes first the next time. This stays on your
+  computer, and neither names nor what you typed are written down.
+- <kbd>Enter</kbd> opens, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> shows it in its folder, and
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> runs it as administrator.
+
 ## File Browser
 
 ![The File Browser in dark mode: a folder tree, an address bar, and folders with their sizes](assets/file-browser.png)
@@ -124,10 +139,14 @@ column shows the size of their data instead.
 View > Task Manager (<kbd>Ctrl</kbd>+<kbd>T</kbd>), or the notification area icon.
 
 - **Processes** are grouped by app, the heaviest first, with the total of each column above it.
-  Rows hold still while you point at them. **Details** lists every process by itself.
+  Rows hold still while you point at them. Scripts, such as those of Python and Node.js, are listed
+  one by one. **Details** lists every process by itself.
+- **Started By** tells which app, script or AI assistant is behind a process, and for assistants
+  such as Claude Code the folder they work in.
 - **Search** by name, path, service or command line, and with `cpu:>5`, `mem:>1gb`, `disk:>1mb`,
-  `gpu:>10`, `pid:4242`, `port:3000` or `using:C:\path`, which finds what keeps a file from being
-  deleted. "What's Using This?" on any file or folder does the same.
+  `gpu:>10`, `pid:4242`, `port:3000`, `by:claude` for what Claude started, or `using:C:\path`,
+  which finds what keeps a file from being deleted. "What's Using This?" on any file or folder does
+  the same.
 - **In place of Windows' own,** if you turn that on in Tools > Options: with
   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, or everywhere, such as in the taskbar's menu and
   after <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd>. Uninstalling issai brings the other one back.

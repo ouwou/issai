@@ -169,6 +169,9 @@ fn now() -> u32 {
 
 /// Makes it ready, for Alt+Space to open it.
 pub fn prepare(pipe: &str, dev: bool, offscreen: bool) {
+    if is_ready() {
+        return;
+    }
     if LAUNCHER.with(|l| l.borrow().is_none()) {
         unsafe { create(pipe, dev, offscreen) };
     }
@@ -186,6 +189,16 @@ pub fn prepare(pipe: &str, dev: bool, offscreen: bool) {
                 l.keys.set("Alt+Space");
             }
         }
+    });
+}
+
+/// Nothing opens it any more.
+pub fn rest() {
+    with(|l| unsafe {
+        l.hide(true);
+        UnregisterHotKey(l.window, HOTKEY);
+        super::winkeys::set_launcher(null_mut());
+        l.keys.set("");
     });
 }
 

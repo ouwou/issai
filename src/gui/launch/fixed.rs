@@ -32,7 +32,7 @@ pub const COMMANDS: &[(&str, &str, Command, char)] = &[
     ("Disk Usage", "space full issai", Command::Usage, '\u{E9F9}'),
     ("Task Manager", "issai processes cpu memory", Command::Tasks, '\u{E9D9}'),
     ("File Browser", "issai explorer folders", Command::Files, '\u{E8B7}'),
-    ("Quit issai", "exit close demo", Command::Quit, '\u{E8BB}'),
+    ("Quit issai", "exit close", Command::Quit, '\u{E8BB}'),
 ];
 
 /// Title, other words for it, and where it is.

@@ -32,6 +32,8 @@ pub struct Config {
     pub win_e: bool,
     /// Ctrl+Shift+Esc opens the Task Manager here instead of that of Windows.
     pub ctrl_shift_esc: bool,
+    /// Alt+Space opens the Quick Launcher.
+    pub launcher: bool,
     pub theme: super::theme::Choice,
     /// Whether to ask GitHub once a day for a newer version.
     pub updates: bool,
@@ -61,6 +63,7 @@ impl Default for Config {
             win_s: false,
             win_e: false,
             ctrl_shift_esc: false,
+            launcher: false,
             theme: super::theme::Choice::System,
             // Nothing goes over the network unless asked.
             updates: false,
@@ -124,6 +127,7 @@ impl Config {
                 "update_told" => c.update_told = value.trim().to_string(),
                 "win_e" => c.win_e = yes,
                 "ctrl_shift_esc" => c.ctrl_shift_esc = yes,
+                "launcher" => c.launcher = yes,
                 "theme" => c.theme = super::theme::Choice::from_code(value).unwrap_or_default(),
                 _ => {}
             }
@@ -155,6 +159,7 @@ impl Config {
             ("updates", self.updates),
             ("win_e", self.win_e),
             ("ctrl_shift_esc", self.ctrl_shift_esc),
+            ("launcher", self.launcher),
         ] {
             out += &format!("{key}={}\n", value as u8);
         }
@@ -183,6 +188,7 @@ mod tests {
             win_s: true,
             win_e: true,
             ctrl_shift_esc: true,
+            launcher: true,
             theme: crate::gui::theme::Choice::Dark,
             updates: true,
             update_checked: 1_800_000_000,
@@ -212,7 +218,7 @@ mod tests {
         };
         let read = Config::parse(text);
         assert_eq!(read, old);
-        assert!(!read.updates && !read.win_s && !read.win_e && !read.ctrl_shift_esc);
+        assert!(!read.updates && !read.win_s && !read.win_e && !read.ctrl_shift_esc && !read.launcher);
         assert_eq!(Config::parse(&read.format()), old);
     }
 

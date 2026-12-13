@@ -5,13 +5,14 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows_sys::Win32::System::Power::SetSuspendState;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::fixed::Command;
 use super::{Action, Launcher, now};
-use crate::gui::{browse_to, copy, search_for, shell, show_in_folder, tasks, usage, wide};
+use crate::gui::{browse_to, copy, quit, search_for, shell, show_in_folder, tasks, usage, wide};
 
 fn apart(what: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || unsafe {
@@ -106,7 +107,10 @@ impl Launcher {
                 Command::Lock => {
                     LockWorkStation();
                 }
-                Command::Sleep => system("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0"),
+                // Through rundll32 it would hibernate, where that is turned on.
+                Command::Sleep => apart(|| {
+                    SetSuspendState(false, false, false);
+                }),
                 Command::Restart => system("shutdown.exe", "/r /t 0"),
                 Command::ShutDown => system("shutdown.exe", "/s /t 0"),
                 Command::SignOut => system("shutdown.exe", "/l"),
@@ -117,7 +121,7 @@ impl Launcher {
                 Command::Files => browse_to(""),
                 Command::Usage => usage::open(&self.pipe, None, None, self.dev, false),
                 Command::Tasks => tasks::open(&self.pipe, None, false),
-                Command::Quit => PostQuitMessage(0),
+                Command::Quit => quit(),
             }
         }
     }
