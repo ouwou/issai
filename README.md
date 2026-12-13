@@ -85,7 +85,7 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
 `C:\Program Files\issai`: `issai find TEXT` (with `--sort size --desc`, `--limit N`, `--json`; see
 `issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`),
-`issai changes [FOLDER]` (with `--since 7d`; see `issai changes --help`),
+`issai changes [FOLDER]` (with `--since 7d` or `--until yesterday`; see `issai changes --help`),
 `issai status`, and `issai help` for everything else.
 
 ## Quick Launcher
@@ -143,14 +143,17 @@ go?" when a drive is suddenly full.
 - **The chart** has what was added above the line and what was freed below it, by hour for a few days
   and by day for longer. Clicking a bar lists only what happened then.
 - **The list** names the folders and big files that account for most of it, also those deleted since.
-  Double-clicking a folder looks inside it.
+  Double-clicking a folder looks inside it, and a right-click shows it in Disk Usage.
 
 There is nothing to turn on or set up. issai follows every change anyway, so recording them adds next
-to nothing: 0.06 s of processor time for an hour with 56,000 changed files. Files of 16 MB and more are
-kept by name, and smaller ones are added up for their folder. Hours are kept for three days and days
-after that, in at most 2 MB for each drive. It begins when issai is installed, cannot tell which
-program wrote a file, and counts a file that was moved to another folder as freed in one and new in
-the other.
+to nothing: 0.06 s of processor time for an hour with 56,000 changed files. Files of 16 MB and more
+are kept by name, and smaller ones are added up for their folder. Hours are kept for three days and
+days after that, in at most 2 MB for each drive, next to its index. For drives whose index is only in
+RAM this is too, and starts over when they are mounted.
+
+It begins when issai is installed and cannot tell which program wrote a file. A file counts once the
+program writing it closes it. Moving a file to another folder frees space in one and takes it in the
+other; moving a whole folder is not recorded.
 
 ## Task Manager
 

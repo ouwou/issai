@@ -184,7 +184,7 @@ impl Store {
     }
 }
 
-fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let temp = path.with_extension("tmp");
     let mut f = File::create(&temp)?;
     write(&mut f)?;

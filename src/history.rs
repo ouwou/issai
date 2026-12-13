@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::space;
 use crate::state::{FileState, Shared, State};
+use crate::store::write_atomically;
 
 const MAGIC: &[u8; 8] = b"ISSAIHS1";
 const HOUR: u32 = 3600;
@@ -151,6 +152,12 @@ fn number(from: &mut &[u8]) -> Option<u64> {
 }
 
 impl Period {
+    /// Tells which hour or day it is, also where days begin a little earlier or later since it was
+    /// written, as they do in summer.
+    fn middle(&self) -> u32 {
+        self.start.saturating_add(self.length / 2)
+    }
+
     /// Each path without what it has in common with the one before.
     fn write(&self, out: &mut Vec<u8>) {
         let mut rows: Vec<_> = self.rows.iter().collect();
@@ -199,17 +206,21 @@ fn read_all(mut from: &[u8]) -> Vec<Period> {
     out
 }
 
-/// Puts older hours together to days, as days are where `offset` seconds have to be added to the
-/// time, and forgets the oldest when there is more than `most` bytes. Returns the oldest first.
+/// When the day began that `time` is in, where `offset` has to be added to get the time on clocks.
+pub fn day_start(time: u32, offset: i64) -> u32 {
+    let day = DAY as i64;
+    ((time as i64 + offset).div_euclid(day) * day - offset).clamp(0, u32::MAX as i64) as u32
+}
+
+/// Puts the hours of older days together, and forgets the oldest when there is more than `most`
+/// bytes. Returns the oldest first.
 fn age(periods: Vec<Period>, now: u32, offset: i64, most: usize) -> Vec<u8> {
     let mut groups: HashMap<(u32, u32), (usize, Rows)> = HashMap::new();
     for p in periods {
-        let key = if p.length >= DAY || p.start >= now.saturating_sub(HOURS) {
-            (p.start, p.length)
-        } else {
-            let day = DAY as i64;
-            (((p.start as i64 + offset).div_euclid(day) * day - offset).max(0) as u32, DAY)
-        };
+        let day = day_start(p.middle(), offset);
+        // Only whole days, so that hours are never part of two things.
+        let is_old = day.saturating_add(DAY) <= now.saturating_sub(HOURS);
+        let key = if p.length < DAY && is_old { (day, DAY) } else { (p.start, p.length) };
         let (count, rows) = groups.entry(key).or_default();
         *count += 1;
         p.rows.iter().for_each(|(path, row)| put(rows, path, row.is_file, &row.change));
@@ -257,7 +268,8 @@ pub struct Before {
 
 impl History {
     pub fn open(file: Option<PathBuf>, now: u32) -> Self {
-        let began = file.as_ref().and_then(load).map_or(now, |(began, _)| began);
+        let known = file.as_ref().and_then(|f| load(f).ok().flatten());
+        let began = known.map_or(now, |(began, _)| began);
         Self { file, began, ..Self::default() }
     }
 
@@ -267,8 +279,8 @@ impl History {
 
     fn add(&mut self, time: u32, path: &[u8], is_file: bool, change: &Change) {
         let hour = time - time % HOUR;
-        // Those that come late count for the latest hour.
-        if hour > self.open.start {
+        // Also when the clock was turned back.
+        if hour != self.open.start {
             self.close();
             self.open = Period { start: hour, length: HOUR, rows: Rows::new() };
         }
@@ -285,7 +297,7 @@ impl History {
         fold(&mut self.open.rows, MOST_ROWS);
         self.open.write(&mut self.closed);
         self.open.rows = Rows::new();
-        if self.file.is_none() {
+        if self.file.is_none() || self.closed.len() > MOST_SAVED {
             self.closed = age(read_all(&self.closed), self.open.start, offset(), MOST_IN_MEMORY);
         }
     }
@@ -297,22 +309,24 @@ impl History {
             return Ok(());
         }
         self.close();
-        let mut all = load(&file).map_or(Vec::new(), |(_, periods)| periods);
+        // If it is there but cannot be read right now, it must not be replaced.
+        let (began, mut all) = load(&file)?.unwrap_or((now, Vec::new()));
+        self.began = self.began.min(began);
         all.extend(read_all(&self.closed));
         let body = age(all, now, offset(), MOST_SAVED);
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend(checksum(&body).to_le_bytes());
-        bytes.extend(self.began.to_le_bytes());
-        bytes.extend(body);
-        let temp = file.with_extension("history.tmp");
-        fs::write(&temp, bytes)?;
-        fs::rename(temp, &file)?;
+        write_atomically(&file, |f| {
+            f.write_all(MAGIC)?;
+            f.write_all(&checksum(&body).to_le_bytes())?;
+            f.write_all(&self.began.to_le_bytes())?;
+            f.write_all(&body)
+        })?;
         self.closed = Vec::new();
         Ok(())
     }
 
     fn periods(&self) -> Vec<Period> {
-        let mut all = self.file.as_ref().and_then(load).map_or(Vec::new(), |(_, periods)| periods);
+        let saved = self.file.as_ref().and_then(|f| load(f).ok().flatten());
+        let mut all = saved.map_or(Vec::new(), |(_, periods)| periods);
         all.extend(read_all(&self.closed));
         all.push(self.open.clone());
         all
@@ -386,12 +400,19 @@ fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
-fn load(file: &PathBuf) -> Option<(u32, Vec<Period>)> {
-    let bytes = fs::read(file).ok()?;
-    let (head, body) = bytes.split_at_checked(20)?;
-    let sum = u64::from_le_bytes(head[8..16].try_into().ok()?);
-    let began = u32::from_le_bytes(head[16..].try_into().ok()?);
-    (&head[..8] == MAGIC && sum == checksum(body)).then(|| (began, read_all(body)))
+/// When it began, and what happened. Nothing if there is no such file or it is damaged.
+fn load(file: &Path) -> io::Result<Option<(u32, Vec<Period>)>> {
+    let bytes = match fs::read(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let parse = || {
+        let (head, body) = bytes.split_at_checked(20)?;
+        let sum = u64::from_le_bytes(head[8..16].try_into().ok()?);
+        let began = u32::from_le_bytes(head[16..].try_into().ok()?);
+        (&head[..8] == MAGIC && sum == checksum(body)).then(|| (began, read_all(body)))
+    };
+    Ok(parse())
 }
 
 /// What to add to the time to get that of clocks here, in seconds.
@@ -415,45 +436,59 @@ pub fn now() -> u32 {
 
 // ---- in words
 
-/// When something like `24h`, `7d`, `2w`, `today`, `yesterday` or `2026-12-10` began.
-pub fn since(text: &str, now: u32, offset: i64) -> Option<u32> {
-    let text = text.trim().to_lowercase();
-    let midnight = |days: i64| {
-        let today = (now as i64 + offset).div_euclid(DAY as i64);
-        u32::try_from((today - days) * DAY as i64 - offset).ok()
-    };
-    match text.as_str() {
-        "today" => return midnight(0),
-        "yesterday" => return midnight(1),
-        "all" | "" => return Some(0),
-        _ => {}
-    }
-    if let [year, month, day] = text.split('-').map(|p| p.parse::<i64>().ok()).collect::<Option<Vec<_>>>()?[..]
-        && (1970..2100).contains(&year)
-        && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-    {
-        // Days since 1970, with years that begin in March.
-        let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
-        let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
-        return u32::try_from(days * DAY as i64 - offset).ok();
-    }
-    None
-}
-
-/// The same with lengths of time, which are more common.
-pub fn start_of(text: &str, now: u32, offset: i64) -> Option<u32> {
-    let text = text.trim().to_lowercase();
-    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+/// How long `24h`, `7 days` or `2w` is.
+fn length_of(text: &str) -> Option<u32> {
+    let digits = text.find(|c: char| !c.is_ascii_digit())?;
     let unit = match text[digits..].trim() {
         "h" | "hour" | "hours" => HOUR,
         "d" | "day" | "days" => DAY,
         "w" | "week" | "weeks" => 7 * DAY,
         "mo" | "month" | "months" => 30 * DAY,
-        _ => return since(&text, now, offset),
+        _ => return None,
     };
-    let count: u64 = text[..digits].parse().ok().filter(|&n| n > 0)?;
-    Some(now.saturating_sub((count * unit as u64).min(now as u64) as u32))
+    text[..digits].parse::<u32>().ok().filter(|&n| n > 0).map(|n| n.saturating_mul(unit))
+}
+
+/// When `today`, `yesterday` or `2026-12-10` began.
+fn day_named(text: &str, now: u32, offset: i64) -> Option<u32> {
+    match text {
+        "today" => return Some(day_start(now, offset)),
+        "yesterday" => return Some(day_start(now, offset).saturating_sub(DAY)),
+        _ => {}
+    }
+    let parts = text.split('-').map(|p| p.parse::<i64>().ok()).collect::<Option<Vec<_>>>()?;
+    let [year @ 1970..2100, month @ 1..=12, day @ 1..=31] = parts[..] else { return None };
+    // Days since 1970, with years that begin in March.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let time = u32::try_from(days * DAY as i64 - offset).ok()?;
+    // There is no February 30.
+    clock(time, offset).starts_with(&format!("{year}-{month:02}-{day:02} ")).then_some(time)
+}
+
+/// That long ago, at the hour or, as only days are known of longer ago, at midnight.
+fn ago(length: u32, now: u32, offset: i64) -> u32 {
+    let time = now.saturating_sub(length);
+    if length > HOURS { day_start(time, offset) } else { time - time % HOUR }
+}
+
+/// From when on something like `24h`, `7d`, `yesterday`, `2026-12-10` or `all` means.
+pub fn start_of(text: &str, now: u32, offset: i64) -> Option<u32> {
+    let text = text.trim().to_lowercase();
+    if text.is_empty() || text == "all" {
+        return Some(0);
+    }
+    length_of(&text).map(|l| ago(l, now, offset)).or_else(|| day_named(&text, now, offset))
+}
+
+/// Until when the same means, with the whole of a day that is named.
+pub fn end_of(text: &str, now: u32, offset: i64) -> Option<u32> {
+    let text = text.trim().to_lowercase();
+    if text.is_empty() || text == "now" {
+        return Some(u32::MAX);
+    }
+    let day = || day_named(&text, now, offset).map(|d| d.saturating_add(DAY));
+    length_of(&text).map(|l| ago(l, now, offset)).or_else(day)
 }
 
 /// A time here, such as `2026-12-12 17:00`.
@@ -472,30 +507,58 @@ pub fn clock(time: u32, offset: i64) -> String {
 
 /// `+1.5 GB` or `-300 MB`.
 pub fn signed(bytes: i64) -> String {
-    let sign = if bytes < 0 { "-" } else { "+" };
+    let sign = match bytes {
+        ..0 => "-",
+        0 => "",
+        _ => "+",
+    };
     sign.to_string() + &space::human(bytes.unsigned_abs())
+}
+
+fn count(n: u32, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+impl Change {
+    /// What the net change hides, if anything.
+    fn both_ways(&self) -> String {
+        match self.grown > 0 && self.freed > 0 {
+            true => format!("  ({} more, {} freed)", space::human(self.grown), space::human(self.freed)),
+            false => String::new(),
+        }
+    }
 }
 
 impl Report {
     /// For the console and for Claude.
-    pub fn describe(&self, place: &str, from: u32, now: u32, offset: i64) -> String {
+    pub fn describe(&self, place: &str, from: u32, to: u32, now: u32, offset: i64) -> String {
         let begin = from.max(self.began);
-        let place = if place.trim().is_empty() { "all drives" } else { place.trim() };
-        let mut out = format!("What changed in {place} since {}\n", clock(begin, offset));
-        if from > 0 && self.began > from {
+        let whole = place.trim().is_empty();
+        let place = if whole { "all drives" } else { place.trim() };
+        let mut out = match to {
+            u32::MAX => format!("What changed in {place} since {}\n", clock(begin, offset)),
+            _ => format!("What changed in {place} from {} to {}\n", clock(begin, offset), clock(to, offset)),
+        };
+        if !self.exists {
+            out += "There is no such file or folder now.\n";
+        }
+        if self.began > from && from > 0 {
             out += "issai has only recorded this since then; earlier changes are not known.\n";
+        }
+        for (drive, began) in self.drives.iter().filter(|d| whole && d.1 > begin.saturating_add(HOUR)) {
+            out += &format!("{drive} is only recorded since {}.\n", clock(*began, offset));
         }
         let t = &self.total;
         if t.gross() == 0 {
-            return out + "Nothing grew or shrank.\n";
+            return out + "Nothing is known to have grown or shrunk there.\n";
         }
         out += &format!(
-            "In total {}: {} more and {} freed, {} files new and {} gone\n\n",
+            "In total {}: {} more and {} freed, {} new and {} gone\n\n",
             signed(t.net()),
             space::human(t.grown),
             space::human(t.freed),
-            t.new,
-            t.gone
+            count(t.new, "file"),
+            count(t.gone, "file")
         );
         for i in &self.items {
             let what = match (i.exists, i.rest, i.is_file) {
@@ -504,33 +567,26 @@ impl Report {
                 (_, _, false) if !i.path.ends_with('\\') => "\\",
                 _ => "",
             };
-            let both = i.change.grown > 0 && i.change.freed > i.change.grown / 10;
-            let more = if both {
-                format!("  ({} more, {} freed)", space::human(i.change.grown), space::human(i.change.freed))
-            } else {
-                String::new()
-            };
-            out += &format!("{:>10}  {}{what}{more}\n", signed(i.change.net()), i.path);
+            out += &format!("{:>10}  {}{what}{}\n", signed(i.change.net()), i.path, i.change.both_ways());
         }
-        out += "\nWhen:\n";
-        // Hours of the last day, and whole days before that.
+        out += "\nWhen, the latest first:\n";
+        // Hours of the last day, or all if there are few, and otherwise days.
+        let is_short = to.min(now).saturating_sub(begin) <= 2 * DAY;
         let mut times: Vec<(String, Change)> = Vec::new();
         for s in &self.slots {
-            let hourly = s.length < DAY && s.start + DAY > now;
-            let name = clock(s.start, offset);
+            let hourly = s.length < DAY && (is_short || s.start.saturating_add(DAY) > now);
+            let name = clock(if hourly { s.start } else { s.middle() }, offset);
             let name = if hourly { name } else { name[..10].to_string() };
             match times.last_mut() {
                 Some((last, change)) if *last == name => change.add(&s.change),
                 _ => times.push((name, s.change)),
             }
         }
-        for (name, c) in times.iter().rev().take(40) {
-            out += &format!(
-                "  {name:<16}  {:>10}  ({} more, {} freed)\n",
-                signed(c.net()),
-                space::human(c.grown),
-                space::human(c.freed)
-            );
+        for (name, c) in times.iter().rev().take(MOST_TIMES) {
+            out += &format!("  {name:<16}  {:>10}{}\n", signed(c.net()), c.both_ways());
+        }
+        if times.len() > MOST_TIMES {
+            out += "  and earlier\n";
         }
         out
     }
@@ -557,6 +613,13 @@ pub struct Slot {
     pub change: Change,
 }
 
+impl Slot {
+    /// See there.
+    pub fn middle(&self) -> u32 {
+        self.start.saturating_add(self.length / 2)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     /// When the records begin. The latest of all drives asked about.
@@ -566,12 +629,16 @@ pub struct Report {
     pub items: Vec<Item>,
     /// Hours and days in which something happened, the oldest first.
     pub slots: Vec<Slot>,
-    /// Every drive there is, such as `C:`, also when asked about one.
-    pub drives: Vec<String>,
+    /// Every drive there is, such as `C:`, also when asked about one, and when its history began.
+    pub drives: Vec<(String, u32)>,
+    /// Whether what was asked about is still there.
+    pub exists: bool,
 }
 
 /// Things that did less than this part of it all are not worth a line.
 const FINEST: u64 = 1000;
+/// Most hours and days in words.
+const MOST_TIMES: usize = 40;
 
 #[derive(Default)]
 struct Node {
@@ -583,9 +650,9 @@ struct Node {
     children: Vec<Vec<u8>>,
 }
 
-/// What splitting a folder into more parts than this would tell nobody.
-const MOST_PARTS: usize = 8;
-const MOST_FILES: usize = 3;
+/// What is in a folder is told apart when at least half of what happened there did in no more
+/// things than this. Otherwise it would be a long list that tells nobody more.
+const FEW: usize = 4;
 
 struct Tree(HashMap<Vec<u8>, Node>);
 
@@ -619,20 +686,22 @@ impl Tree {
     /// Goes into folders as long as a few things in them account for what happened there.
     fn pick(&self, at: &[u8], is_start: bool, least: u64, out: &mut Vec<(Vec<u8>, bool, Change)>) {
         let node = &self.0[at];
-        let big: Vec<&Vec<u8>> = node.children.iter().filter(|c| self.0[*c].weight >= least).collect();
-        let files = big.iter().filter(|c| self.0[**c].is_file).count();
-        if big.is_empty() || (!is_start && (big.len() > MOST_PARTS || files > MOST_FILES)) {
-            out.push((at.to_vec(), false, node.change));
-            return;
+        let mut parts: Vec<(u64, &Vec<u8>)> = node.children.iter().map(|c| (self.0[c].weight, c)).collect();
+        parts.sort_unstable_by_key(|&(weight, path)| (std::cmp::Reverse(weight), path));
+        let in_few: u64 = parts.iter().take(FEW).map(|p| p.0).sum();
+        parts.retain(|p| p.0 >= least);
+        let is_whole = parts.is_empty() || (!is_start && in_few < node.weight.div_ceil(2));
+        if is_whole {
+            parts.clear();
         }
         let (mut rest, mut weight) = (node.change, node.weight);
-        for child in big {
+        for (part, child) in parts {
             self.pick(child, false, least, out);
             rest = rest.without(&self.0[child].change);
-            weight = weight.saturating_sub(self.0[child].weight);
+            weight = weight.saturating_sub(part);
         }
         if weight >= least / 2 {
-            out.push((at.to_vec(), true, rest));
+            out.push((at.to_vec(), !is_whole, rest));
         }
     }
 }
@@ -653,18 +722,20 @@ pub fn report(volumes: &[Arc<Shared>], path: &str, from: u32, to: u32, limit: us
         let end = if depth == 0 { 0 } else { ends.take(depth).nth(depth - 1)? };
         (String::from_utf8_lossy(&path[..end]).to_lowercase() == inside.to_lowercase()).then_some(end)
     };
-    let drives = volumes.iter().map(|v| v.prefix.clone()).collect();
-    let mut out = Report { drives, ..Report::default() };
+    let began = |v: &Arc<Shared>| v.history.lock().unwrap().began();
+    let mut out = Report {
+        // Drives that came later must not hide what is known of the others.
+        began: asked.iter().map(|v| began(v)).min().unwrap_or(0),
+        drives: volumes.iter().map(|v| (v.prefix.clone(), began(v))).collect(),
+        exists: inside.is_empty() || asked.iter().any(|v| space::find(&v.state.read().unwrap(), inside).is_some()),
+        ..Report::default()
+    };
     let mut slots: HashMap<(u32, u32), Change> = HashMap::new();
     let mut drives: Vec<(&Arc<Shared>, Rows)> = Vec::new();
     for volume in asked {
-        let (began, periods) = {
-            let history = volume.history.lock().unwrap();
-            (history.began(), history.periods())
-        };
-        out.began = out.began.max(began);
+        let periods = volume.history.lock().unwrap().periods();
         let mut rows = Rows::new();
-        for p in periods.iter().filter(|p| p.start < to && p.start + p.length > from) {
+        for p in periods.iter().filter(|p| (from..to).contains(&p.middle())) {
             for (path, row) in &p.rows {
                 let Some(end) = below(path) else { continue };
                 put(&mut rows, &[inside.as_bytes(), &path[end..]].concat(), row.is_file, &row.change);
@@ -706,7 +777,7 @@ pub fn report(volumes: &[Arc<Shared>], path: &str, from: u32, to: u32, limit: us
             out.items.push(Item { path, is_file, rest, exists, change });
         }
     }
-    out.items.sort_by_key(|i| std::cmp::Reverse(i.change.net()));
+    out.items.sort_by(|a, b| b.change.net().cmp(&a.change.net()).then_with(|| a.path.cmp(&b.path)));
     out.slots = slots.into_iter().map(|((start, length), change)| Slot { start, length, change }).collect();
     out.slots.sort_by_key(|s| (s.start, s.length));
     Ok(out)
@@ -896,8 +967,9 @@ mod tests {
         assert_eq!(clock(951_782_400, 0), "2000-02-29 00:00");
         for (text, want) in [
             ("24h", "2027-01-14 03:00"),
-            ("7 days", "2027-01-08 03:00"),
-            ("2w", "2027-01-01 03:00"),
+            ("3d", "2027-01-12 03:00"),
+            ("7 days", "2027-01-08 00:00"),
+            ("2w", "2027-01-01 00:00"),
             ("today", "2027-01-15 00:00"),
             ("Yesterday", "2027-01-14 00:00"),
             ("2026-12-31", "2026-12-31 00:00"),
@@ -906,9 +978,19 @@ mod tests {
             assert_eq!(clock(start_of(text, now, offset).unwrap(), offset), want, "{text}");
         }
         assert_eq!(start_of("all", now, offset), Some(0));
-        for text in ["x", "0h", "5 parsecs", "2026-13-01", "2026-12", "-3d"] {
+        assert_eq!(start_of("9999999mo", now, offset), Some(0));
+        for text in ["x", "0h", "5 parsecs", "2026-13-01", "2026-02-30", "2026-12", "-3d", "99999999999d"] {
             assert_eq!(start_of(text, now, offset), None, "{text}");
+            assert_eq!(end_of(text, now, offset), None, "{text}");
         }
+        for (text, want) in
+            [("2h", "2027-01-15 01:00"), ("yesterday", "2027-01-15 00:00"), ("2026-12-31", "2027-01-01 00:00")]
+        {
+            assert_eq!(clock(end_of(text, now, offset).unwrap(), offset), want, "{text}");
+        }
+        assert_eq!(end_of("now", now, offset), Some(u32::MAX));
+        // At half past the hour, it is the whole hour that is meant.
+        assert_eq!(start_of("1h", now + 1800, offset), Some(now - HOUR));
     }
 
     fn file(parent: u32, name: &str, allocated: u64) -> FileState {
@@ -965,8 +1047,8 @@ mod tests {
         assert_eq!((other.total.grown, other.total.freed), (150 * MB, 150 * MB));
         assert_eq!(get(r"C:\Oth", 0, u32::MAX).total, Change::default());
         assert!(report(&volumes, r"X:\", 0, 1, 20).is_err());
-        let text = all.describe("", 0, hour + 4 * HOUR, 0);
-        assert!(text.contains("302 MB more and 302 MB freed, 3 files new and 3 gone"), "{text}");
+        let text = all.describe("", 0, u32::MAX, hour + 4 * HOUR, 0);
+        assert!(text.contains("302 MB more and 302 MB freed, 3 files new and 3 files gone"), "{text}");
     }
 
     /// As busy as the busiest hour seen on a Windows drive, every hour for two months.
@@ -1033,6 +1115,91 @@ mod tests {
             all.items.len()
         );
         fs::remove_file(at).unwrap();
+    }
+
+    #[test]
+    fn keeps_drives_apart() {
+        let (c, k) = (Shared::new("C:".into(), State::empty()), Shared::new("K:".into(), State::empty()));
+        let now = 1_800_000_000;
+        *c.history.lock().unwrap() = History { began: now - 20 * DAY, ..History::default() };
+        // Mounted just now.
+        *k.history.lock().unwrap() = History { began: now, ..History::default() };
+        c.history.lock().unwrap().add(now - 9 * DAY, br"\old.bin", true, &grown(100));
+        let both = report(&[c, k], "", now - 10 * DAY, u32::MAX, 20).unwrap();
+        assert_eq!((both.began, both.drives[1].clone()), (now - 20 * DAY, ("K:".into(), now)));
+        let text = both.describe("", now - 10 * DAY, u32::MAX, now, 0);
+        assert!(text.contains("since 2027-01-05 08:00\nK: is only recorded since 2027-01-15 08:00.\n"), "{text}");
+        assert!(!text.contains("not known"), "{text}");
+    }
+
+    #[test]
+    fn says_when_a_folder_is_not_there() {
+        let volumes = sample();
+        let get = |path: &str| report(&volumes, path, 0, u32::MAX, 20).unwrap();
+        assert!(get("").exists && get(r"c:\windows").exists && get(r"C:\").exists);
+        let gone = get(r"H:\code\old\target");
+        assert!(!gone.exists && gone.total.freed > 0);
+        let typo = get(r"C:\Widnows").describe(r"C:\Widnows", 0, u32::MAX, now(), 0);
+        assert!(typo.contains("no such file or folder") && typo.contains("Nothing is known"), "{typo}");
+    }
+
+    #[test]
+    fn survives_clocks_that_change() {
+        let mut history = History::default();
+        let now = 1_800_000_000;
+        // Ahead by a while, and then right again.
+        history.add(now + 5 * HOUR, br"\a.bin", true, &grown(20));
+        history.add(now, br"\b.bin", true, &grown(30));
+        history.add(now + 5 * HOUR, br"\c.bin", true, &grown(40));
+        let mut starts: Vec<u32> = history.periods().iter().map(|p| p.start).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        assert_eq!(starts, [now, now + 5 * HOUR]);
+
+        // Hours become days only once the whole day is old, as days are there at the time.
+        let midnight = day_start(now, 0);
+        let hour = |start: u32| Period { start, length: HOUR, rows: Rows::from([(b"".to_vec(), Row::default())]) };
+        let hours = vec![hour(midnight - 4 * DAY + 23 * HOUR), hour(midnight - 3 * DAY), hour(midnight)];
+        let kept = read_all(&age(hours, now, 0, MOST_SAVED));
+        let kept: Vec<(u32, u32)> = kept.iter().map(|p| (p.start, p.length)).collect();
+        assert_eq!(kept, [(midnight - 4 * DAY, DAY), (midnight - 3 * DAY, HOUR), (midnight, HOUR)]);
+    }
+
+    #[test]
+    fn never_replaces_what_it_cannot_read() {
+        let at = std::env::temp_dir().join(format!("issai-unreadable-{}.history", std::process::id()));
+        // Cannot be read as a file, for any reason but not being there.
+        fs::create_dir_all(&at).unwrap();
+        let mut history = History::open(Some(at.clone()), 1_800_000_000);
+        history.add(1_800_000_000, br"\a.bin", true, &grown(20));
+        assert!(history.save(1_800_000_000).is_err());
+        fs::remove_dir(&at).unwrap();
+        // What could not be saved then is now.
+        history.save(1_800_000_000).unwrap();
+        assert_eq!(load(&at).unwrap().unwrap().1.len(), 1);
+        fs::write(&at, b"damaged").unwrap();
+        assert_eq!(load(&at).unwrap(), None);
+        fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn names_the_culprit_among_many() {
+        let mut rows = Rows::new();
+        for n in 0..30 {
+            rows.insert(format!(r"\Users\sam\Small {n}").into_bytes(), Row { is_file: false, change: grown(10) });
+        }
+        rows.insert(br"\Users\sam\huge.iso".to_vec(), Row { is_file: true, change: grown(5000) });
+        // However much detail is asked for.
+        for least in [1000, 100, 5] {
+            let mut out = Vec::new();
+            Tree::new(&rows, b"").pick(b"", true, least * MB, &mut out);
+            assert!(out.iter().any(|o| o.0 == br"\Users\sam\huge.iso"), "{least}");
+        }
+        // Many alike are one thing.
+        rows.remove(&br"\Users\sam\huge.iso"[..]);
+        let mut out = Vec::new();
+        Tree::new(&rows, b"").pick(b"", true, 5 * MB, &mut out);
+        assert_eq!(out, [(br"\Users\sam".to_vec(), false, Change { grown: 300 * MB, new: 30, ..Change::default() })]);
     }
 
     #[test]

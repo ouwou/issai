@@ -40,13 +40,15 @@ const CMD_UP: u16 = 604;
 
 const HOUR: u32 = 3600;
 const DAY: u32 = 24 * HOUR;
-/// Title, and how far back.
-const SPANS: [(&str, u32); 5] = [
-    ("Last 24 hours", DAY),
-    ("Last 3 days", 3 * DAY),
-    ("Last 7 days", 7 * DAY),
-    ("Last 30 days", 30 * DAY),
-    ("Everything recorded", u32::MAX),
+const WEEK: u32 = 7 * DAY;
+/// Title, and how much time each column of the chart stands for, and how many there are: none for
+/// as many as it takes.
+const SPANS: [(&str, u32, u32); 5] = [
+    ("Last 24 hours", HOUR, 24),
+    ("Last 3 days", HOUR, 72),
+    ("Last 7 days", DAY, 7),
+    ("Last 30 days", DAY, 30),
+    ("Everything recorded", 0, 0),
 ];
 /// Fewer would be too wide to look like a course of time.
 const FEWEST_BARS: u32 = 12;
@@ -65,16 +67,18 @@ const COLUMNS: [(&str, i32, i32); 6] = [
 const GROWN: COLORREF = theme::rgb(70, 130, 220);
 const FREED: COLORREF = theme::rgb(95, 165, 95);
 
+#[derive(Clone, PartialEq)]
 struct Ask {
     path: String,
-    from: u32,
+    /// Which of `SPANS`.
+    span: usize,
     /// Only this time in the list.
     picked: Option<(u32, u32)>,
 }
 
 struct Answer {
-    path: String,
-    picked: Option<(u32, u32)>,
+    ask: Ask,
+    bars: Vec<Bar>,
     whole: Report,
     part: Option<Report>,
 }
@@ -99,10 +103,12 @@ struct Window {
     big: Cell<HFONT>,
     dpi: Cell<u32>,
     dev: bool,
-    ask: Sender<Ask>,
+    /// Nothing lets the service forget about us.
+    ask: Sender<Option<Ask>>,
     /// Empty for every drive.
     path: RefCell<String>,
-    drives: RefCell<Vec<String>>,
+    /// With when their history began.
+    drives: RefCell<Vec<(String, u32)>>,
     span: Cell<usize>,
     picked: Cell<Option<(u32, u32)>>,
     total: Cell<Change>,
@@ -149,29 +155,18 @@ pub fn is_visible() -> bool {
 }
 
 /// Answers on a thread of its own, so that the window never waits.
-fn start(pipe: String, window: HWND) -> Sender<Ask> {
-    let (to, inbox) = channel::<Ask>();
+fn start(pipe: String, window: HWND) -> Sender<Option<Ask>> {
+    let (to, inbox) = channel::<Option<Ask>>();
     let window = window as isize;
     std::thread::spawn(move || {
         let mut client: Option<Client> = None;
         while let Ok(first) = inbox.recv() {
             // Only the latest matters.
-            let ask = inbox.try_iter().last().unwrap_or(first);
-            let mut run = || {
-                let c = match &mut client {
-                    Some(c) => c,
-                    None => client.insert(Client::connect(&pipe)?),
-                };
-                let whole = c.history(&ask.path, ask.from, u32::MAX, ITEMS)?;
-                let part = ask.picked.map(|(from, to)| c.history(&ask.path, from, to, ITEMS)).transpose()?;
-                Ok(Answer { path: ask.path.clone(), picked: ask.picked, whole, part })
+            let Some(ask) = inbox.try_iter().last().unwrap_or(first) else {
+                client = None;
+                continue;
             };
-            let answer = run().map_err(|e: std::io::Error| match e.to_string() {
-                e if e.contains("malformed") => {
-                    "The issai service is older than this and does not record it yet.".into()
-                }
-                e => e,
-            });
+            let answer = answer(&pipe, &mut client, ask).map_err(|e| e.to_string());
             if answer.is_err() {
                 client = None;
             }
@@ -182,6 +177,21 @@ fn start(pipe: String, window: HWND) -> Sender<Ask> {
         }
     });
     to
+}
+
+fn answer(pipe: &str, client: &mut Option<Client>, ask: Ask) -> std::io::Result<Answer> {
+    let client = match client {
+        Some(c) => c,
+        None => client.insert(Client::connect(pipe)?),
+    };
+    let (now, offset) = (now(), offset());
+    let from = first_bar(ask.span, now, offset);
+    let whole = client.history(&ask.path, from.unwrap_or(0), u32::MAX, ITEMS)?;
+    let bars = bars(&whole, ask.span, now, offset);
+    // A time that is no longer shown cannot be picked.
+    let picked = ask.picked.filter(|p| bars.iter().any(|b| (b.start, b.end) == *p));
+    let part = picked.map(|(from, to)| client.history(&ask.path, from, to, ITEMS)).transpose()?;
+    Ok(Answer { ask, bars, whole, part })
 }
 
 unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
@@ -232,7 +242,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         };
         let drop_down = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
         let span_box = child("COMBOBOX", "", drop_down, ID_SPAN);
-        for (title, _) in SPANS {
+        for (title, ..) in SPANS {
             SendMessageW(span_box, CB_ADDSTRING, 0, wide(title).as_ptr() as LPARAM);
         }
         SendMessageW(span_box, CB_SETCURSEL, 0, 0);
@@ -282,7 +292,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         WINDOW.with(|w| w.set(made).ok().expect("set once"));
         theme::apply(window);
         with(|w| {
-            w.fill_drives(Vec::new());
+            w.fill_drives();
             w.apply_dpi();
         });
         true
@@ -303,23 +313,58 @@ fn hour(time: u32, offset: i64) -> String {
     clock(time, offset)[11..].to_string()
 }
 
-/// The columns of the chart: hours for a few days, days for longer, weeks for very long.
-fn bars(report: &Report, from: u32, now: u32, offset: i64) -> Vec<Bar> {
-    let begin = from.max(report.began).min(now);
-    let size = match now - begin {
-        0..=259_200 => HOUR,
-        259_201..=7_776_000 => DAY,
-        _ => 7 * DAY,
+/// Divides time into hours, days from midnight to midnight, or weeks from Monday to Monday.
+struct Scale {
+    size: i64,
+    shift: i64,
+}
+
+impl Scale {
+    fn new(size: u32, offset: i64) -> Self {
+        let shift = match size {
+            HOUR => 0,
+            DAY => offset,
+            // 1970 began on a Thursday.
+            _ => offset + 3 * DAY as i64,
+        };
+        Self { size: size as i64, shift }
+    }
+
+    fn number(&self, time: u32) -> i64 {
+        (time as i64 + self.shift).div_euclid(self.size)
+    }
+
+    fn start(&self, number: i64) -> u32 {
+        (number * self.size - self.shift).clamp(0, u32::MAX as i64) as u32
+    }
+}
+
+/// When the chart begins, unless that depends on what is recorded.
+fn first_bar(span: usize, now: u32, offset: i64) -> Option<u32> {
+    let (_, size, count) = SPANS[span];
+    let scale = (count > 0).then(|| Scale::new(size, offset))?;
+    Some(scale.start(scale.number(now) + 1 - count as i64))
+}
+
+fn bars(report: &Report, span: usize, now: u32, offset: i64) -> Vec<Bar> {
+    let (_, size, count) = SPANS[span];
+    // Nothing at all is known before the first drive is.
+    let began = if report.began == 0 { now } else { report.began };
+    let size = match now.saturating_sub(began) {
+        _ if size > 0 => size,
+        ..=172_800 => HOUR,
+        172_801..=7_776_000 => DAY,
+        _ => WEEK,
     };
-    // In time here, as days begin at midnight here.
-    let local = |t: u32| (t as i64 + offset).div_euclid(size as i64);
-    let last = local(now);
-    let first = local(begin).min(last + 1 - FEWEST_BARS as i64);
-    let time = |n: i64| (n * size as i64 - offset).clamp(0, u32::MAX as i64) as u32;
-    let mut out: Vec<Bar> =
-        (first..=last).map(|n| Bar { start: time(n), end: time(n + 1), change: Change::default() }).collect();
+    let scale = Scale::new(size, offset);
+    let last = scale.number(now);
+    let count = if count > 0 { count as i64 } else { (last + 1 - scale.number(began)).max(FEWEST_BARS as i64) };
+    let first = last + 1 - count;
+    let mut out: Vec<Bar> = (first..=last)
+        .map(|n| Bar { start: scale.start(n), end: scale.start(n + 1), change: Change::default() })
+        .collect();
     for s in &report.slots {
-        let at = (local(s.start) - first).clamp(0, out.len() as i64 - 1);
+        let at = (scale.number(s.middle()) - first).clamp(0, count - 1);
         out[at as usize].change.add(&s.change);
     }
     out
@@ -399,19 +444,20 @@ impl Window {
         }
     }
 
-    fn from(&self) -> u32 {
-        now().saturating_sub(SPANS[self.span.get()].1)
+    fn wanted(&self) -> Ask {
+        Ask { path: self.path.borrow().clone(), span: self.span.get(), picked: self.picked.get() }
     }
 
     fn refresh(&self) {
-        let _ = self.ask.send(Ask { path: self.path.borrow().clone(), from: self.from(), picked: self.picked.get() });
+        let _ = self.ask.send(Some(self.wanted()));
     }
 
     fn go_to(&self, path: String) {
         *self.path.borrow_mut() = path;
+        let is_inside = !self.path.borrow().is_empty();
         unsafe {
-            self.fill_drives(self.drives.borrow().clone());
-            EnableWindow(self.up, !self.path.borrow().is_empty() as i32);
+            self.fill_drives();
+            EnableWindow(self.up, is_inside as i32);
         }
         self.refresh();
     }
@@ -424,13 +470,13 @@ impl Window {
     }
 
     /// All drives, each of them, and the folder being looked at.
-    unsafe fn fill_drives(&self, drives: Vec<String>) {
+    unsafe fn fill_drives(&self) {
         unsafe {
             let path = self.path.borrow().clone();
             SendMessageW(self.drives_box, CB_RESETCONTENT, 0, 0);
             let mut all = vec!["All drives".to_string()];
-            all.extend(drives.iter().map(|d| format!(r"{d}\")));
-            let at = match all.iter().position(|d| *d == path) {
+            all.extend(self.drives.borrow().iter().map(|(d, _)| format!(r"{d}\")));
+            let at = match all.iter().position(|d| d.eq_ignore_ascii_case(&path)) {
                 _ if path.is_empty() => 0,
                 Some(at) => at,
                 None => {
@@ -442,7 +488,6 @@ impl Window {
                 SendMessageW(self.drives_box, CB_ADDSTRING, 0, wide(d).as_ptr() as LPARAM);
             }
             SendMessageW(self.drives_box, CB_SETCURSEL, at, 0);
-            *self.drives.borrow_mut() = drives;
         }
     }
 
@@ -455,18 +500,26 @@ impl Window {
                     return self.show_status();
                 }
             };
-            self.problem.borrow_mut().clear();
-            if answer.path != *self.path.borrow() || answer.picked != self.picked.get() {
+            if answer.ask != self.wanted() {
                 return;
             }
-            if answer.whole.drives != *self.drives.borrow() {
-                self.fill_drives(answer.whole.drives.clone());
+            let Answer { ask, bars, whole, part } = answer;
+            *self.problem.borrow_mut() = match whole.exists {
+                true => String::new(),
+                false => format!("{} is not there any more.", ask.path),
+            };
+            if part.is_none() {
+                self.picked.set(None);
             }
-            self.began.set(answer.whole.began);
-            let new = bars(&answer.whole, self.from(), now(), offset());
-            let shown = answer.part.unwrap_or(answer.whole);
-            if new != *self.bars.borrow() || shown.total != self.total.get() {
-                *self.bars.borrow_mut() = new;
+            self.began.set(whole.began);
+            let same_drives = whole.drives.iter().map(|d| &d.0).eq(self.drives.borrow().iter().map(|d| &d.0));
+            *self.drives.borrow_mut() = whole.drives.clone();
+            if !same_drives {
+                self.fill_drives();
+            }
+            let shown = part.unwrap_or(whole);
+            if bars != *self.bars.borrow() || shown.total != self.total.get() {
+                *self.bars.borrow_mut() = bars;
                 self.total.set(shown.total);
                 InvalidateRect(self.chart, null(), 0);
             }
@@ -500,10 +553,13 @@ impl Window {
             SendMessageW(self.list, LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as LPARAM);
             self.set_state(usize::MAX, false);
             let items = self.items.borrow().clone();
-            for (i, item) in items.iter().enumerate() {
-                if selected.iter().any(|(path, rest)| *path == item.path && *rest == item.rest) {
-                    self.set_state(i, true);
-                }
+            let is_selected =
+                |item: &Item| selected.iter().any(|(path, rest)| *path == item.path && *rest == item.rest);
+            let found: Vec<usize> = (0..items.len()).filter(|&i| is_selected(&items[i])).collect();
+            found.iter().for_each(|&i| self.set_state(i, true));
+            if let Some(&first) = found.first() {
+                SendMessageW(self.list, LVM_SETSELECTIONMARK, 0, first as LPARAM);
+                self.focus_row(first);
             }
             InvalidateRect(self.list, null(), 0);
         }
@@ -514,6 +570,15 @@ impl Window {
             let mut item: LVITEMW = std::mem::zeroed();
             item.stateMask = LVIS_SELECTED;
             item.state = if selected { LVIS_SELECTED } else { 0 };
+            SendMessageW(self.list, LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
+        }
+    }
+
+    unsafe fn focus_row(&self, index: usize) {
+        unsafe {
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_FOCUSED;
+            item.state = LVIS_FOCUSED;
             SendMessageW(self.list, LVM_SETITEMSTATE, index, &item as *const _ as LPARAM);
         }
     }
@@ -553,9 +618,16 @@ impl Window {
         } else if self.began.get() == 0 {
             String::new()
         } else {
+            let when = |time: u32| format!("{}, {}", day(time, offset()), hour(time, offset()));
             let began = self.began.get();
-            let since = format!("Recorded since {}, {}", day(began, offset()), hour(began, offset()));
-            if self.picked.get().is_some() { since + ". Click the bar again to see everything." } else { since }
+            let mut text = format!("Recorded since {}", when(began));
+            // Such as those that were mounted just now.
+            if self.path.borrow().is_empty() {
+                let drives = self.drives.borrow();
+                let later = drives.iter().filter(|d| d.1 > began.saturating_add(HOUR));
+                later.for_each(|(drive, time)| text += &format!("; {drive} since {}", when(*time)));
+            }
+            if self.picked.get().is_some() { text + ". Click the bar again to see everything." } else { text }
         };
         unsafe { SendMessageW(self.status, SB_SETTEXTW, 0, wide(&text).as_ptr() as LPARAM) };
     }
@@ -675,14 +747,23 @@ impl Window {
                 None => (self.total.get(), SPANS[self.span.get()].0.to_string()),
             };
             let head = RECT { left: pad, top: self.scaled(6), right: width - pad, bottom: self.scaled(38) };
-            let net = signed(change.net());
-            write(&net, colors.text, head, DT_LEFT);
-            let mut size: SIZE = std::mem::zeroed();
-            let units: Vec<u16> = net.encode_utf16().collect();
-            GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
-            SelectObject(dc, self.font.get());
-            let detail = format!("{when}:  {} more, {} freed", human(change.grown), human(change.freed));
-            write(&detail, colors.gray, RECT { left: head.left + size.cx + pad, ..head }, DT_LEFT);
+            let mut x = head.left;
+            let mut add = |text: &str, color: COLORREF, font: HFONT| {
+                SelectObject(dc, font);
+                write(text, color, RECT { left: x, ..head }, DT_LEFT);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut size: SIZE = std::mem::zeroed();
+                GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+                x += size.cx;
+            };
+            let font = self.font.get();
+            add(&signed(change.net()), colors.text, self.big.get());
+            add(&format!("    {when}:    "), colors.gray, font);
+            // These tell what the colors mean.
+            add("\u{25A0} ", GROWN, font);
+            add(&format!("{} more    ", human(change.grown)), colors.gray, font);
+            add("\u{25A0} ", FREED, font);
+            add(&format!("{} freed", human(change.freed)), colors.gray, font);
 
             if bars.is_empty() || p.right <= p.left || p.bottom <= p.top {
                 SelectObject(dc, old);
@@ -691,7 +772,7 @@ impl Window {
             // One scale for both directions, so that lengths can be compared.
             let up = bars.iter().map(|b| b.change.grown).max().unwrap_or(0);
             let down = bars.iter().map(|b| b.change.freed).max().unwrap_or(0);
-            let (up, down) = (round_up(up), if down == 0 { 0 } else { round_up(down).min(round_up(up).max(down)) });
+            let (up, down) = (round_up(up), if down == 0 { 0 } else { round_up(down) });
             let whole = (up + down).max(1) as f64;
             let high = (p.bottom - p.top) as f64;
             let y = |bytes: f64| p.top + ((up as f64 - bytes) / whole * high).round() as i32;
@@ -703,9 +784,11 @@ impl Window {
                 let r = RECT { left: 0, top: at - half, right: p.left - self.scaled(6), bottom: at + half };
                 write(text, colors.gray, r, DT_RIGHT);
             };
-            line(y(up as f64), colors.line);
-            label(y(up as f64), &human(up));
             let apart = self.scaled(18);
+            if y(0.0) - y(up as f64) >= apart {
+                line(y(up as f64), colors.line);
+                label(y(up as f64), &human(up));
+            }
             if down > 0 && y(-(down as f64)) - y(0.0) >= apart {
                 line(y(-(down as f64)), colors.line);
                 label(y(-(down as f64)), &human(down));
@@ -714,6 +797,19 @@ impl Window {
 
             let x = |i: usize| p.left + (i as i64 * (p.right - p.left) as i64 / bars.len() as i64) as i32;
             let hourly = bars[0].end - bars[0].start <= HOUR;
+            // Nothing having happened is not the same as not knowing.
+            let known = bars.iter().position(|b| b.end > self.began.get()).unwrap_or(0);
+            if known > 0 {
+                let r = RECT { left: p.left, top: p.top + 1, right: x(known), bottom: p.bottom };
+                FillRect(dc, &r, theme::brush(colors.face));
+                if r.right - r.left >= self.scaled(130) {
+                    let above = RECT { bottom: y(0.0).max(r.top + apart), ..r };
+                    write("Not recorded", colors.gray, above, DT_CENTER);
+                }
+            }
+            let room = self.scaled(52);
+            // Hours between labels, so that they fit and midnight is always among them.
+            let every = [3, 6, 12].into_iter().find(|&h| x(h as usize) - p.left >= room).unwrap_or(24);
             let mut free_from = p.left;
             for (i, b) in bars.iter().enumerate() {
                 let (left, right) = (x(i), x(i + 1));
@@ -736,18 +832,18 @@ impl Window {
                 if b.change.freed > 0 {
                     column(y(0.0) + 1, y(-(b.change.freed as f64)).max(y(0.0) + 2), FREED);
                 }
-                // As many labels as fit, at round hours.
+                // As many labels as fit.
                 let text = if hourly {
                     let time = hour(b.start, offset);
-                    match time.as_str() {
-                        "00:00" => day(b.start, offset),
-                        _ if time[..2].parse::<u32>().unwrap_or(0) % 3 == 0 => time,
+                    // Not all clocks here are at a full hour when an hour begins.
+                    match time[..2].parse::<i32>().unwrap_or(0) {
+                        0 => day(b.start, offset),
+                        h if h % every == 0 => time,
                         _ => continue,
                     }
                 } else {
                     day(b.start, offset)
                 };
-                let room = self.scaled(52);
                 let middle = (left + right) / 2;
                 if middle - room / 2 >= free_from && middle + room / 2 <= width {
                     let r = RECT {
@@ -793,6 +889,8 @@ impl Window {
         unsafe {
             match id {
                 CMD_ONLY if is_folder => self.go_to(first.path.clone()),
+                // As for a file that is double-clicked.
+                CMD_ONLY if first.exists => show_in_folder(&wide(&first.path)),
                 CMD_USAGE => {
                     let pipe = super::with_app(|a| a.pipe.clone()).unwrap_or_default();
                     let folder = parent_of(&first.path);
@@ -816,14 +914,14 @@ impl Window {
         unsafe {
             let all = self.selected();
             let mut own = Vec::new();
-            if let [one] = &all[..]
-                && one.exists
-            {
+            if let [one] = &all[..] {
                 if !one.is_file {
                     own.push((CMD_ONLY, "Show &Only This Folder\tEnter"));
                 }
-                own.push((CMD_USAGE, "Show in &Disk Usage"));
-                own.push((CMD_SHOW, "Show in &Explorer"));
+                if one.exists {
+                    own.push((CMD_USAGE, "Show in &Disk Usage"));
+                    own.push((CMD_SHOW, "Show in &Explorer"));
+                }
             }
             if !all.is_empty() {
                 own.push((CMD_COPY, "&Copy Full Path\tCtrl+C"));
@@ -881,11 +979,12 @@ impl Window {
                     let (now, descending) = self.sort.get();
                     self.sort.set((column, if now == column { !descending } else { column != WHERE }));
                     self.show_sort();
-                    self.list_items(self.items.borrow().clone());
+                    let items = self.items.borrow().clone();
+                    self.list_items(items);
                     Some(0)
                 }
                 NM_DBLCLK => {
-                    self.command(if self.selected().first().is_some_and(|i| i.is_file) { CMD_SHOW } else { CMD_ONLY });
+                    self.command(CMD_ONLY);
                     Some(0)
                 }
                 _ => None,
@@ -956,7 +1055,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     }
                     (ID_DRIVES, CBN_SELCHANGE) => {
                         let at = SendMessageW(w.drives_box, CB_GETCURSEL, 0, 0).max(0) as usize;
-                        let drive = at.checked_sub(1).and_then(|i| w.drives.borrow().get(i).cloned());
+                        let drive = at.checked_sub(1).and_then(|i| w.drives.borrow().get(i).map(|d| d.0.clone()));
                         match drive {
                             Some(d) => w.go_to(d + r"\"),
                             None if at == 0 => w.go_to(String::new()),
@@ -993,6 +1092,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_CLOSE => {
                 KillTimer(window, TIMER);
+                with(|w| {
+                    w.picked.set(None);
+                    let _ = w.ask.send(None);
+                });
                 ShowWindow(window, SW_HIDE);
                 PostMessageW(super::main_window(), super::WM_USAGE_CLOSED, 0, 0);
                 return 0;
@@ -1034,6 +1137,14 @@ unsafe extern "system" fn chart_proc(window: HWND, message: u32, wparam: WPARAM,
                 TrackMouseEvent(&mut track);
                 with(|w| w.hover(w.bar_at(x, y)));
                 return 0;
+            }
+            WM_SETCURSOR => {
+                let mut p: POINT = std::mem::zeroed();
+                GetCursorPos(&mut p);
+                ScreenToClient(window, &mut p);
+                let is_bar = with(|w| w.bar_at(p.x, p.y).is_some()) == Some(true);
+                SetCursor(LoadCursorW(null_mut(), if is_bar { IDC_HAND } else { IDC_ARROW }));
+                return 1;
             }
             WM_MOUSELEAVE => {
                 with(|w| w.hover(None));
@@ -1081,28 +1192,57 @@ mod tests {
     use super::*;
     use crate::history::Slot;
 
+    /// The positions of columns in which anything grew.
+    fn grown(bars: &[Bar]) -> Vec<(usize, u64)> {
+        bars.iter().enumerate().filter(|(_, b)| b.change.grown > 0).map(|(i, b)| (i, b.change.grown)).collect()
+    }
+
+    fn report(began: u32, slots: &[(u32, u32)]) -> Report {
+        let change = Change { grown: 1, ..Change::default() };
+        let slots = slots.iter().map(|&(start, length)| Slot { start, length, change }).collect();
+        Report { began, slots, ..Report::default() }
+    }
+
+    const NOW: u32 = 1_800_000_000; // Friday, 2027-01-15 08:00 UTC
+    const EAST: i64 = -5 * HOUR as i64;
+
     #[test]
     fn divides_time() {
-        let now = 1_800_000_000; // 08:00 UTC
-        let offset = -5 * HOUR as i64;
-        let grown = |start, length| Slot { start, length, change: Change { grown: 1, ..Change::default() } };
-        let report = Report { began: 0, slots: vec![grown(now - DAY, HOUR), grown(now, HOUR)], ..Report::default() };
-        let day_long = bars(&report, now - DAY, now, offset);
-        assert_eq!((day_long.len(), day_long[0].change.grown, day_long[24].change.grown), (25, 1, 1));
-        assert_eq!(hour(day_long[0].start, offset), "03:00");
+        let known = NOW - 60 * DAY;
+        let hours = bars(&report(known, &[(NOW - 23 * HOUR, HOUR), (NOW, HOUR)]), 0, NOW + 1800, EAST);
+        assert_eq!((hours.len(), grown(&hours)), (24, vec![(0, 1), (23, 1)]));
+        assert_eq!(Some(hours[0].start), first_bar(0, NOW + 1800, EAST));
+        assert_eq!(hour(hours[23].start, EAST), "03:00");
 
         // Days from midnight to midnight here, also those that were saved as such.
-        let midnight = now - 3 * HOUR;
-        let report =
-            Report { began: 0, slots: vec![grown(midnight - DAY, DAY), grown(now, HOUR)], ..Report::default() };
-        let week = bars(&report, now - 7 * DAY, now, offset);
-        assert_eq!(week.iter().map(|b| b.change.grown).sum::<u64>(), 2);
-        assert_eq!((week[week.len() - 2].start, week[week.len() - 2].change.grown), (midnight - DAY, 1));
-        assert_eq!((week[week.len() - 1].end, week.len()), (midnight + DAY, FEWEST_BARS as usize));
+        let midnight = NOW - 3 * HOUR;
+        let slots = [(midnight - DAY, DAY), (midnight - HOUR, HOUR), (midnight, HOUR), (NOW, HOUR)];
+        let week = bars(&report(known, &slots), 2, NOW, EAST);
+        assert_eq!((week.len(), grown(&week)), (7, vec![(5, 2), (6, 2)]));
+        assert_eq!((week[6].start, week[6].end), (midnight, midnight + DAY));
 
-        // It has only just begun.
-        let report = Report { began: now - 60, ..Report::default() };
-        assert_eq!(bars(&report, 0, now, offset).len(), FEWEST_BARS as usize);
+        // A day saved in summer began an hour earlier than days do in winter, or later.
+        for start in [midnight - DAY - HOUR, midnight - DAY + HOUR] {
+            assert_eq!(grown(&bars(&report(known, &[(start, DAY)]), 2, NOW, EAST)), [(5, 1)]);
+        }
+        // Where clocks are half an hour off.
+        let india = 5 * HOUR as i64 + 1800;
+        let hours = bars(&report(known, &[(NOW, HOUR)]), 0, NOW + 60, india);
+        assert_eq!((grown(&hours), hour(hours[23].start, india).as_str()), (vec![(23, 1)], "13:30"));
+    }
+
+    #[test]
+    fn shows_everything() {
+        // It has only just begun, has for a while, and has for long.
+        assert_eq!(bars(&report(NOW - 60, &[]), 4, NOW, EAST).len(), FEWEST_BARS as usize);
+        let month = bars(&report(NOW - 40 * DAY, &[(NOW - 40 * DAY, HOUR)]), 4, NOW, EAST);
+        assert_eq!((month.len(), grown(&month)), (41, vec![(0, 1)]));
+        let year = bars(&report(NOW - 364 * DAY, &[]), 4, NOW, EAST);
+        assert_eq!((year.len(), clock(year[52].start, EAST).as_str()), (53, "2027-01-11 00:00"));
+        // Nothing is known, or the clock was wrong.
+        assert!(!bars(&report(0, &[]), 4, NOW, EAST).is_empty());
+        let wrong = bars(&report(NOW + DAY, &[(NOW + 9 * DAY, HOUR)]), 4, NOW, EAST);
+        assert_eq!((wrong.len(), grown(&wrong)), (12, vec![(11, 1)]));
     }
 
     #[test]
@@ -1119,6 +1259,6 @@ mod tests {
     fn serves_a_sample() {
         let Ok(pipe) = std::env::var("ISSAI_SAMPLE") else { return };
         let _server = crate::pipe::Server::start(&pipe, crate::pipe::Fixed(crate::history::sample())).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(40));
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }

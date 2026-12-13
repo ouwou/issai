@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::fixed::Command;
 use super::{Action, Launcher, now};
-use crate::gui::{browse_to, copy, quit, search_for, shell, show_in_folder, tasks, usage, wide};
+use crate::gui::{browse_to, changes, copy, quit, search_for, shell, show_in_folder, tasks, usage, wide};
 
 fn apart(what: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || unsafe {
@@ -120,6 +120,7 @@ impl Launcher {
                 }),
                 Command::Files => browse_to(""),
                 Command::Usage => usage::open(&self.pipe, None, None, self.dev, false),
+                Command::Changes => changes::open(&self.pipe, None, self.dev, false),
                 Command::Tasks => tasks::open(&self.pipe, None, false),
                 Command::Quit => quit(),
             }

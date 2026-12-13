@@ -79,8 +79,11 @@ pub(super) fn tools() -> Vec<Value> {
              files that account for most of it, and when it happened, by hour for the last day and by day before \
              that. Answers in milliseconds from records that issai keeps all the time. Use it when a drive is \
              filling up, when room disappeared, to see what an installation, build or download wrote, or to \
-             check afterwards what a cleanup freed. Moving something to another folder counts as freed in one \
-             and grown in the other. Processes are not recorded.",
+             check afterwards what a cleanup freed. To look closer, ask again with the path of a folder it names, \
+             or with since and until around the time that stands out. Files of 16 MB and more are known by name; \
+             smaller ones count for their folder, and less than 1 MB an hour for a folder further up. A file counts \
+             once the program writing it closes it. A file moved to another folder is freed in one and new in the \
+             other, but moving a whole folder is not recorded, nor is which program did it.",
             object([
                 ("path", path("A drive or folder; leave out for every drive.")),
                 (
@@ -91,6 +94,18 @@ pub(super) fn tools() -> Vec<Value> {
                         (
                             "description",
                             "How far back: 1h, 24h, 7d, 4w, today, yesterday, a date such as 2026-12-10, or all."
+                                .into(),
+                        ),
+                    ]),
+                ),
+                (
+                    "until",
+                    object([
+                        ("type", "string".into()),
+                        (
+                            "description",
+                            "Only what happened before, such as 2h for two hours ago, or through a day, such as \
+                             yesterday or 2026-12-10. Until now if left out."
                                 .into(),
                         ),
                     ]),
@@ -161,6 +176,11 @@ fn changes(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<St
     let (now, offset) = (history::now(), history::offset());
     let from = history::start_of(since, now, offset)
         .ok_or("since must be like 1h, 24h, 7d, today, yesterday, 2026-12-10 or all")?;
+    let until = arguments.get("until").and_then(Value::as_str).unwrap_or("now");
+    let to = history::end_of(until, now, offset).ok_or("until must be like 2h, 3d, today, yesterday or 2026-12-10")?;
+    if from >= to {
+        return Err("until has to be later than since".into());
+    }
     let path = path_argument(arguments, "path");
     if let Some(path) = &path {
         allowed(path, hidden)?;
@@ -171,19 +191,14 @@ fn changes(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<St
         None if hidden.is_empty() => vec![String::new()],
         None => {
             let drives = server.with_client(|c| c.history("", from, from, 1)).map_err(connection)?.drives;
-            let seen = drives.into_iter().map(|d| d + r"\");
+            let seen = drives.into_iter().map(|(d, _)| d + r"\");
             seen.filter(|p| drive_of(p).is_none_or(|l| !hidden.contains(&l))).collect()
         }
     };
     let mut out = Vec::new();
     for place in places {
-        let report = server.with_client(|c| c.history(&place, from, u32::MAX, limit)).map_err(|e| match e.kind() {
-            io::ErrorKind::Other if e.to_string().contains("malformed") => {
-                "The issai service is an older version that does not record this yet; update issai.".into()
-            }
-            _ => connection(e),
-        })?;
-        out.push(report.describe(&place, from, now, offset));
+        let report = server.with_client(|c| c.history(&place, from, to, limit)).map_err(connection)?;
+        out.push(report.describe(&place, from, to, now, offset));
     }
     Ok(out.join("\n"))
 }

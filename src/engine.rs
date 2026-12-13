@@ -562,7 +562,11 @@ impl Engine {
                 updating.consecutive_failures = 0;
                 Poll::Fine
             }
-            Err(e) if journal::is_lost(&e) => Poll::Rescan,
+            Err(e) if journal::is_lost(&e) => {
+                // Nothing can be replayed from the journal any more, so this counts nothing twice.
+                let _ = live.save_history();
+                Poll::Rescan
+            }
             Err(e) => {
                 updating.consecutive_failures += 1;
                 let still_there = volume::drive(live.letter).is_some_and(|d| d.device == live.device);

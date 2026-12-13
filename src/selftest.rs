@@ -215,7 +215,7 @@ impl Test {
         let grown = big.map_or(0, |i| i.change.grown);
         self.expect(&format!("{what}, told in {:.1} ms", took.as_secs_f64() * 1e3), grown == BIG);
         if grown != BIG {
-            println!("{}", report.describe("the test folder", 0, history::now(), history::offset()));
+            println!("{}", report.describe("the test folder", 0, u32::MAX, history::now(), history::offset()));
         }
         Ok(())
     }

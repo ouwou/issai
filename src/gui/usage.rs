@@ -54,6 +54,7 @@ const CMD_ZOOM: u16 = 603;
 const CMD_UP: u16 = 604;
 const CMD_SEARCH: u16 = 605;
 const CMD_REFRESH: u16 = 606;
+const CMD_CHANGES: u16 = 607;
 
 const NAME: i32 = 0;
 const SHARE: i32 = 1;
@@ -1632,12 +1633,17 @@ impl Usage {
                 }
                 CMD_UP => self.go_up(),
                 CMD_REFRESH => self.refresh(),
-                CMD_SEARCH => {
+                CMD_SEARCH | CMD_CHANGES => {
                     let mut folder = text(&path);
                     if kind != Kind::Folder {
                         folder = parent_of(&path).map(|p| text(&p)).unwrap_or(folder);
                     }
-                    super::with_app(|a| a.search_for(&format!("in:\"{folder}\" ")));
+                    if id == CMD_SEARCH {
+                        super::with_app(|a| a.search_for(&format!("in:\"{folder}\" ")));
+                    } else {
+                        let pipe = super::with_app(|a| a.pipe.clone()).unwrap_or_default();
+                        super::changes::open(&pipe, Some(&folder), self.dev, false);
+                    }
                 }
                 _ => {}
             }
@@ -1660,6 +1666,10 @@ impl Usage {
                 own.push((CMD_UP, "Go &Up\tBackspace"));
             }
             own.push((CMD_SEARCH, "&Search in Here"));
+            own.push((
+                CMD_CHANGES,
+                if kind == Kind::File { "What &Changed in Its Folder" } else { "What &Changed in Here" },
+            ));
             own.push((CMD_REFRESH, "&Refresh\tF5"));
             own.push((0, ""));
             let menu = popup(&own);

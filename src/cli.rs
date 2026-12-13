@@ -610,12 +610,17 @@ On every drive without FOLDER. Lists the folders and big files that account for 
 when it happened.
 
   -s, --since WHEN   24h (unless given), 7d, 2w, today, yesterday, 2026-12-10 or all
+  -u, --until WHEN   the same, with the whole of a day that is named; until now unless given
   -n, --limit N      go into more detail for a bigger N (20 unless given)
   -h, --help         this help";
 
 /// Prints what changed.
 fn changes(args: &[String]) -> ExitCode {
-    let (mut since, mut limit, mut pipe) = ("24h".to_string(), 20, PIPE.to_string());
+    let (mut since, mut until, mut limit, mut pipe) = ("24h".to_string(), String::new(), 20, PIPE.to_string());
+    let wrong = |message: &str| {
+        eprintln!("{message}\n\n{CHANGES_USAGE}");
+        ExitCode::from(2)
+    };
     let mut words: Vec<&str> = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -630,22 +635,31 @@ fn changes(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-s" | "--since" => since = value(),
+            "-u" | "--until" => until = value(),
             "-n" | "--limit" => match value().parse::<u32>() {
                 Ok(n) if n > 0 => limit = n,
-                _ => return usage_error("--limit must be a whole number above 0"),
+                _ => return wrong("--limit must be a whole number above 0"),
             },
             "--pipe" => pipe = value(),
-            _ if arg.starts_with('-') => return usage_error(&format!("unknown option {arg}")),
+            _ if arg.starts_with('-') => return wrong(&format!("unknown option {arg}")),
             _ => words.push(arg),
         }
     }
     let (now, offset) = (crate::history::now(), crate::history::offset());
     let Some(from) = crate::history::start_of(&since, now, offset) else {
-        return usage_error(&format!("--since must be like 24h, 7d, today or 2026-12-10, not {since}"));
+        return wrong(&format!("--since must be like 24h, 7d, today or 2026-12-10, not {since}"));
     };
+    let Some(to) = crate::history::end_of(&until, now, offset) else {
+        return wrong(&format!("--until must be like 2h, 3d, yesterday or 2026-12-10, not {until}"));
+    };
+    if from >= to {
+        return wrong("--until has to be later than --since");
+    }
     let path = words.join(" ");
-    let report = Client::connect(&pipe).and_then(|mut c| c.history(&path, from, u32::MAX, limit));
-    done(report.map(|r| print!("{}", r.describe(&path, from, now, offset))))
+    let report = Client::connect(&pipe).and_then(|mut c| c.history(&path, from, to, limit));
+    let written = report.and_then(|r| io::stdout().write_all(r.describe(&path, from, to, now, offset).as_bytes()));
+    // Such as when only the first lines were wanted.
+    done(written.or_else(|e| if e.kind() == io::ErrorKind::BrokenPipe { Ok(()) } else { Err(e) }))
 }
 
 fn sum_json(sum: &crate::space::Sum) -> [(&'static str, Value); 4] {

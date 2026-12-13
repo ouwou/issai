@@ -502,7 +502,10 @@ impl Session {
             OP_HISTORY => {
                 catalog.catch_up();
                 let (from, to, limit, path) = (r.u32()?, r.u32()?, r.limit()?, r.text()?);
+                // What happened while the clock was wrong may be in the future.
+                let to = to.min(history::now().saturating_add(3600));
                 let h = history::report(&catalog.volumes(), &path, from, to, limit).map_err(io::Error::other)?;
+                out.push(h.exists as u8);
                 out.extend(h.began.to_le_bytes());
                 put_change(&mut out, &h.total);
                 put_count(&mut out, h.items.len());
@@ -518,7 +521,10 @@ impl Session {
                     put_change(&mut out, &s.change);
                 }
                 put_count(&mut out, h.drives.len());
-                h.drives.iter().for_each(|d| put_bytes(&mut out, d.as_bytes()));
+                for (drive, began) in &h.drives {
+                    put_bytes(&mut out, drive.as_bytes());
+                    out.extend(began.to_le_bytes());
+                }
             }
             _ => return Err(malformed()),
         }
@@ -779,13 +785,21 @@ impl Client {
 
     /// What grew and what was freed in a folder, or on every drive for an empty path.
     pub fn history(&mut self, path: &str, from: u32, to: u32, limit: u32) -> io::Result<Report> {
+        let unknown = malformed().to_string();
+        self.history_of(path, from, to, limit).map_err(|e| match e.to_string() == unknown {
+            true => io::Error::other("the issai service is an older version that does not record this; update issai"),
+            false => e,
+        })
+    }
+
+    fn history_of(&mut self, path: &str, from: u32, to: u32, limit: u32) -> io::Result<Report> {
         let mut body = from.to_le_bytes().to_vec();
         body.extend(to.to_le_bytes());
         body.extend(limit.to_le_bytes());
         put_bytes(&mut body, path.as_bytes());
         let reply = self.request(OP_HISTORY, &body)?;
         let mut r = Reader(&reply);
-        let (began, total) = (r.u32()?, r.change()?);
+        let (exists, began, total) = (r.u8()? != 0, r.u32()?, r.change()?);
         let items = (0..r.u32()?)
             .map(|_| {
                 let (flags, change, path) = (r.u8()?, r.change()?, r.text()?);
@@ -796,8 +810,8 @@ impl Client {
         let slots = (0..r.u32()?)
             .map(|_| Ok(history::Slot { start: r.u32()?, length: r.u32()?, change: r.change()? }))
             .collect::<io::Result<_>>()?;
-        let drives = (0..r.u32()?).map(|_| r.text()).collect::<io::Result<_>>()?;
-        Ok(Report { began, total, items, slots, drives })
+        let drives = (0..r.u32()?).map(|_| Ok((r.text()?, r.u32()?))).collect::<io::Result<_>>()?;
+        Ok(Report { began, total, items, slots, drives, exists })
     }
 
     /// What everything a search finds takes, folders with all they hold.

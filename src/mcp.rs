@@ -711,6 +711,10 @@ mod tests {
         let (text, error) = ask(&mut server, r#"{"path":"c:/users/sam","since":"4w"}"#);
         assert!(!error && text.contains("CrashDumps") && text.contains("only recorded"), "{text}");
         assert!(!text.contains(r"C:\Windows"), "{text}");
+        let (text, error) = ask(&mut server, r#"{"path":"H:","since":"8d","until":"yesterday"}"#);
+        assert!(!error && text.starts_with("What changed in H: from ") && !text.contains("code"), "{text}");
+        let (text, error) = ask(&mut server, r#"{"since":"today","until":"yesterday"}"#);
+        assert!(error && text.contains("later"), "{text}");
         let (text, error) = ask(&mut server, r#"{"since":"a while"}"#);
         assert!(error && text.contains("24h"), "{text}");
         let (text, error) = ask(&mut server, r#"{"path":"X:\\"}"#);

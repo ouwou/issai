@@ -10,6 +10,7 @@ pub enum Command {
     EmptyBin,
     Files,
     Usage,
+    Changes,
     Tasks,
     Quit,
 }
@@ -30,6 +31,7 @@ pub const COMMANDS: &[(&str, &str, Command, char)] = &[
     ("Sign Out", "log off logout", Command::SignOut, '\u{F3B1}'),
     ("Empty Recycle Bin", "trash", Command::EmptyBin, '\u{E74D}'),
     ("Disk Usage", "space full issai", Command::Usage, '\u{E9F9}'),
+    ("What Changed", "disk space history full issai", Command::Changes, '\u{E81C}'),
     ("Task Manager", "issai processes cpu memory", Command::Tasks, '\u{E9D9}'),
     ("File Browser", "issai explorer folders", Command::Files, '\u{E8B7}'),
     ("Quit issai", "exit close", Command::Quit, '\u{E8BB}'),
