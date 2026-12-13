@@ -41,6 +41,8 @@ issai version
 issai status                     what the service has indexed
 issai space  [OPTIONS] [FOLDER]  what takes room: drives, or the biggest things in a folder
                                    (see issai space --help)
+issai changes [OPTIONS] [FOLDER] what grew and what was freed lately
+                                   (see issai changes --help)
 issai mcp                        answer searches from Claude (Claude starts this by itself)
 issai drive X: MODE              set how a drive is indexed (needs admin):
                                    auto, save, ram (never saved) or skip (not indexed)
@@ -103,7 +105,7 @@ pub fn run() -> ExitCode {
         return code;
     };
     let help = args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "/?"));
-    if help && !["find", "space"].contains(&command.as_str()) {
+    if help && !["find", "space", "changes"].contains(&command.as_str()) {
         println!("{VERSION}\n\n{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -137,6 +139,7 @@ pub fn run() -> ExitCode {
         "drive" => return done(set_drive(&args[1..])),
         "status" => return done(Client::connect(PIPE).and_then(|mut c| c.status()).map(|s| print!("{s}"))),
         "space" => return space(&args[1..]),
+        "changes" => return changes(&args[1..]),
         _ => {}
     }
     if !["scan", "bench", "search", "run"].contains(&command.as_str()) {
@@ -598,6 +601,51 @@ fn space(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const CHANGES_USAGE: &str = "\
+issai changes [OPTIONS] [FOLDER]   what grew and what was freed lately
+
+On every drive without FOLDER. Lists the folders and big files that account for most of it, and
+when it happened.
+
+  -s, --since WHEN   24h (unless given), 7d, 2w, today, yesterday, 2026-12-10 or all
+  -n, --limit N      go into more detail for a bigger N (20 unless given)
+  -h, --help         this help";
+
+/// Prints what changed.
+fn changes(args: &[String]) -> ExitCode {
+    let (mut since, mut limit, mut pipe) = ("24h".to_string(), 20, PIPE.to_string());
+    let mut words: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| rest.next().cloned()).unwrap_or_default();
+        match name {
+            "-h" | "--help" | "/?" => {
+                println!("{CHANGES_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "-s" | "--since" => since = value(),
+            "-n" | "--limit" => match value().parse::<u32>() {
+                Ok(n) if n > 0 => limit = n,
+                _ => return usage_error("--limit must be a whole number above 0"),
+            },
+            "--pipe" => pipe = value(),
+            _ if arg.starts_with('-') => return usage_error(&format!("unknown option {arg}")),
+            _ => words.push(arg),
+        }
+    }
+    let (now, offset) = (crate::history::now(), crate::history::offset());
+    let Some(from) = crate::history::start_of(&since, now, offset) else {
+        return usage_error(&format!("--since must be like 24h, 7d, today or 2026-12-10, not {since}"));
+    };
+    let path = words.join(" ");
+    let report = Client::connect(&pipe).and_then(|mut c| c.history(&path, from, u32::MAX, limit));
+    done(report.map(|r| print!("{}", r.describe(&path, from, now, offset))))
 }
 
 fn sum_json(sum: &crate::space::Sum) -> [(&'static str, Value); 4] {

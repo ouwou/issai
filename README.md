@@ -29,6 +29,7 @@ directly instead of walking folders, then follows Windows' change journal to sta
   you turn that on. A drive's file names are never written to another drive.
 - **[File Browser](#file-browser).** Works like Explorer, with the size of every folder.
 - **[Disk Usage](#disk-usage).** What takes up space, at once instead of after a scan.
+- **[What Changed](#what-changed).** What filled your drives lately, and what was freed.
 - **[Quick Launcher](#quick-launcher).** Apps, windows, files and settings from one box, which learns
   what you pick.
 - **[Task Manager](#task-manager).** Searchable, with graphs, startup programs and what is using a
@@ -84,6 +85,7 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 <kbd>F1</kbd> shows this in the window. For the command line there is `issai.exe` in
 `C:\Program Files\issai`: `issai find TEXT` (with `--sort size --desc`, `--limit N`, `--json`; see
 `issai find --help`), `issai space [FOLDER]` (also `--json`; see `issai space --help`),
+`issai changes [FOLDER]` (with `--since 7d`; see `issai changes --help`),
 `issai status`, and `issai help` for everything else.
 
 ## Quick Launcher
@@ -132,6 +134,24 @@ and keeps up as files change.
 Sizes are what files take on disk, counting compression and each hard link once; clicking the Size
 column shows the size of their data instead.
 
+## What Changed
+
+View > What Changed (<kbd>Ctrl</kbd>+<kbd>H</kbd>), or the notification area icon, shows what grew
+and what was freed, from the last 24 hours up to everything recorded. It answers "where did my space
+go?" when a drive is suddenly full.
+
+- **The chart** has what was added above the line and what was freed below it, by hour for a few days
+  and by day for longer. Clicking a bar lists only what happened then.
+- **The list** names the folders and big files that account for most of it, also those deleted since.
+  Double-clicking a folder looks inside it.
+
+There is nothing to turn on or set up. issai follows every change anyway, so recording them adds next
+to nothing: 0.06 s of processor time for an hour with 56,000 changed files. Files of 16 MB and more are
+kept by name, and smaller ones are added up for their folder. Hours are kept for three days and days
+after that, in at most 2 MB for each drive. It begins when issai is installed, cannot tell which
+program wrote a file, and counts a file that was moved to another folder as freed in one and new in
+the other.
+
 ## Task Manager
 
 ![The Task Manager in dark mode: apps with their processor, memory, disk and graphics card use](assets/task-manager.png)
@@ -171,9 +191,9 @@ issai is also an [MCP](https://modelcontextprotocol.io) server, so Claude, Codex
 and any other assistant that can start one can find files anywhere on your computer in milliseconds
 instead of walking folders. They can also ask what takes up space (`disk_usage`, `space_by_type`,
 `space_of_matches`) and for places that commonly waste it, such as caches, build folders, old
-Windows updates and the recycle bin, with how to clean each (`cleanup_candidates`). So "how can I
-free up space on C:?" gets an answer in about a second, without any scripts. issai never deletes
-anything itself.
+Windows updates and the recycle bin, with how to clean each (`cleanup_candidates`), and what filled or
+freed a drive lately (`disk_changes`). So "how can I free up space on C:?" or "what filled C: since
+yesterday?" gets an answer in about a second, without any scripts. issai never deletes anything itself.
 
 **Claude Code and Claude Desktop** are set up for you if they are installed. Claude Code picks it up
 in new conversations, Claude Desktop once it is restarted. Tools > Options turns this off, which takes

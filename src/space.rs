@@ -286,7 +286,7 @@ fn child(state: &State, parent: u32, name: &[u8]) -> Option<u32> {
 }
 
 /// The record at a path within a volume, such as `\Users\me`; the root for an empty one.
-fn find(state: &State, inner: &str) -> Option<u32> {
+pub fn find(state: &State, inner: &str) -> Option<u32> {
     let mut record = ROOT_RECORD;
     for part in inner.split(['\\', '/']).filter(|p| !p.is_empty() && *p != ".") {
         let entry = child(state, record, part.as_bytes())?;
@@ -297,7 +297,7 @@ fn find(state: &State, inner: &str) -> Option<u32> {
 
 /// The volume a path is on, and the rest of the path. The longest matching prefix wins, so that
 /// a folder indexed on its own is preferred to the drive it is on.
-fn locate<'a>(volumes: &'a [Arc<Shared>], path: &str) -> Result<(&'a Arc<Shared>, String), String> {
+pub fn locate<'a>(volumes: &'a [Arc<Shared>], path: &str) -> Result<(&'a Arc<Shared>, String), String> {
     let path = path.trim().replace('/', "\\");
     let matching = volumes.iter().filter_map(|v| {
         let head = path.get(..v.prefix.len())?;

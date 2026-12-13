@@ -80,6 +80,11 @@ impl Store {
         self.dir.join(format!("{serial:016x}.delta"))
     }
 
+    /// Where to keep what happened on the volume over time.
+    pub fn history_path(&self, serial: u64) -> PathBuf {
+        self.dir.join(format!("{serial:016x}.history"))
+    }
+
     /// Writes a new base generation and returns it loaded.
     pub fn save_base(&self, serial: u64, index: &Index, position: Position) -> io::Result<Loaded> {
         let generation = self.generations(serial)?.last().map_or(1, |g| g + 1);
@@ -105,7 +110,7 @@ impl Store {
         for item in fs::read_dir(&self.dir)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            let is_index = [".base", ".delta", ".tmp"].iter().any(|e| name.ends_with(e))
+            let is_index = [".base", ".delta", ".history", ".tmp"].iter().any(|e| name.ends_with(e))
                 && name.get(..16).is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
             if is_index && !name.starts_with(&own) {
                 fs::remove_file(item.path())?;
@@ -119,6 +124,7 @@ impl Store {
     pub fn remove(&self, serial: u64) {
         self.remove_old(serial, 0);
         let _ = fs::remove_file(self.delta_path(serial));
+        let _ = fs::remove_file(self.history_path(serial));
     }
 
     pub fn save_delta(&self, serial: u64, generation: u64, overlay: &Overlay, position: Position) -> io::Result<()> {

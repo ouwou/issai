@@ -16,6 +16,7 @@ pub mod engine;
 pub mod fold;
 pub mod folders;
 pub mod gui;
+pub mod history;
 pub mod index;
 pub mod journal;
 pub mod json;

@@ -10,11 +10,13 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::appdata;
 use crate::cli::{mb, usage};
 use crate::engine::{Engine, Running};
+use crate::history;
 use crate::pipe::{Client, Server};
 use crate::results::{Results, Sort};
 use crate::verify::verify;
 
 const IDLE: Duration = Duration::from_secs(10);
+const BIG: u64 = 20 << 20;
 
 struct Test {
     root: PathBuf,
@@ -124,6 +126,8 @@ impl Test {
         let gone = self.hits(&running, &format!("{tag}-deleted"));
         self.expect("search no longer finds a deleted file", gone == 0);
         self.check_at_once(&running, &tag)?;
+        fs::File::create(self.root.join("big.bin"))?.set_len(BIG)?;
+        self.expect_history(&running, "the history has a new big file")?;
 
         println!("waiting for folder dates to settle");
         std::thread::sleep(Duration::from_secs(8));
@@ -169,6 +173,7 @@ impl Test {
         let running = self.start(store)?;
         self.expect_resumed(&running);
         self.check(&running, "changes made while stopped")?;
+        self.expect_history(&running, "the history is kept")?;
 
         println!("crash, with changes before and after it");
         self.churn("before-crash")?;
@@ -178,6 +183,7 @@ impl Test {
         let running = self.start(store)?;
         self.expect_resumed(&running);
         self.check(&running, "changes around a crash")?;
+        self.expect_history(&running, "the history counts nothing twice after a crash")?;
 
         println!("compaction");
         let start = Instant::now();
@@ -192,7 +198,25 @@ impl Test {
         let running = self.start(store)?;
         self.expect_resumed(&running);
         self.check(&running, "restart after compaction")?;
+        self.expect_history(&running, "the history survives compaction")?;
         running.stop(false);
+        Ok(())
+    }
+
+    /// A big file is known by name, with exactly its size, however often issai was restarted.
+    fn expect_history(&mut self, running: &Running, what: &str) -> io::Result<()> {
+        running.sync(self.letter)?;
+        let volumes: Vec<_> = running.engine.volumes().iter().map(|v| v.shared.clone()).collect();
+        let start = Instant::now();
+        let report = history::report(&volumes, &self.root.to_string_lossy(), 0, u32::MAX, 500);
+        let report = report.map_err(io::Error::other)?;
+        let took = start.elapsed();
+        let big = report.items.iter().find(|i| i.path.ends_with("big.bin"));
+        let grown = big.map_or(0, |i| i.change.grown);
+        self.expect(&format!("{what}, told in {:.1} ms", took.as_secs_f64() * 1e3), grown == BIG);
+        if grown != BIG {
+            println!("{}", report.describe("the test folder", 0, history::now(), history::offset()));
+        }
         Ok(())
     }
 

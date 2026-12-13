@@ -189,11 +189,12 @@ pub struct Shared {
     pub state: RwLock<State>,
     /// Folder totals, while someone looks at them.
     pub space: Mutex<crate::space::Cache>,
+    pub history: Mutex<crate::history::History>,
 }
 
 impl Shared {
     pub fn new(prefix: String, state: State) -> Arc<Self> {
-        Arc::new(Self { prefix, state: RwLock::new(state), space: Mutex::default() })
+        Arc::new(Self { prefix, state: RwLock::new(state), space: Mutex::default(), history: Mutex::default() })
     }
 }
 

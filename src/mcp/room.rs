@@ -5,6 +5,7 @@ use std::io;
 
 use super::{Server, expand, hidden_drives, string_property, tool_text, whole_number};
 use crate::gui::config::Config;
+use crate::history;
 use crate::json::{Value, object};
 use crate::results::Sort;
 use crate::space::{Listing, Measure, Sum, human};
@@ -72,6 +73,33 @@ pub(super) fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            "disk_changes",
+            "What filled or freed the drives lately",
+            "Shows what grew and what was deleted over time, which no scan of the drive can tell: the folders and big \
+             files that account for most of it, and when it happened, by hour for the last day and by day before \
+             that. Answers in milliseconds from records that issai keeps all the time. Use it when a drive is \
+             filling up, when room disappeared, to see what an installation, build or download wrote, or to \
+             check afterwards what a cleanup freed. Moving something to another folder counts as freed in one \
+             and grown in the other. Processes are not recorded.",
+            object([
+                ("path", path("A drive or folder; leave out for every drive.")),
+                (
+                    "since",
+                    object([
+                        ("type", "string".into()),
+                        ("default", "24h".into()),
+                        (
+                            "description",
+                            "How far back: 1h, 24h, 7d, 4w, today, yesterday, a date such as 2026-12-10, or all."
+                                .into(),
+                        ),
+                    ]),
+                ),
+                ("limit", items("More goes into more detail.")),
+            ]),
+            &[],
+        ),
+        tool(
             "space_by_type",
             "Room taken by each file type",
             "How much room each file extension takes under a folder, or on every drive without a path, biggest \
@@ -115,6 +143,7 @@ pub(super) fn call(server: &mut Server, name: &str, arguments: &Value) -> Option
     let hidden = if Config::load().claude_everywhere { Vec::new() } else { hidden_drives() };
     let answer = match name {
         "disk_usage" => disk_usage(server, arguments, &hidden),
+        "disk_changes" => changes(server, arguments, &hidden),
         "space_by_type" => by_type(server, arguments, &hidden),
         "space_of_matches" => of_matches(server, arguments, &hidden),
         "cleanup_candidates" => cleanup(server, arguments, &hidden),
@@ -124,6 +153,39 @@ pub(super) fn call(server: &mut Server, name: &str, arguments: &Value) -> Option
         Ok(text) => tool_text(text, false),
         Err(e) => tool_text(e, true),
     })
+}
+
+fn changes(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<String, String> {
+    let limit = items_argument(arguments)?;
+    let since = arguments.get("since").and_then(Value::as_str).unwrap_or("24h");
+    let (now, offset) = (history::now(), history::offset());
+    let from = history::start_of(since, now, offset)
+        .ok_or("since must be like 1h, 24h, 7d, today, yesterday, 2026-12-10 or all")?;
+    let path = path_argument(arguments, "path");
+    if let Some(path) = &path {
+        allowed(path, hidden)?;
+    }
+    // Every drive together, unless some are none of Claude's business.
+    let places = match path {
+        Some(path) => vec![path],
+        None if hidden.is_empty() => vec![String::new()],
+        None => {
+            let drives = server.with_client(|c| c.history("", from, from, 1)).map_err(connection)?.drives;
+            let seen = drives.into_iter().map(|d| d + r"\");
+            seen.filter(|p| drive_of(p).is_none_or(|l| !hidden.contains(&l))).collect()
+        }
+    };
+    let mut out = Vec::new();
+    for place in places {
+        let report = server.with_client(|c| c.history(&place, from, u32::MAX, limit)).map_err(|e| match e.kind() {
+            io::ErrorKind::Other if e.to_string().contains("malformed") => {
+                "The issai service is an older version that does not record this yet; update issai.".into()
+            }
+            _ => connection(e),
+        })?;
+        out.push(report.describe(&place, from, now, offset));
+    }
+    Ok(out.join("\n"))
 }
 
 fn items_argument(arguments: &Value) -> Result<u32, String> {

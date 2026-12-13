@@ -207,7 +207,9 @@ fn initialized(params: &Value) -> Value {
         where a project or file lives. It only lists names and never opens files, so it needs no access to the \
         folders it searches. Its disk_usage, space_by_type, space_of_matches and cleanup_candidates tools answer \
         what takes room on disk just as fast, from the same index, without walking any folder: use them, rather \
-        than scripts, PowerShell or WizTree, when the user wants to know what fills a drive or how to free space.";
+        than scripts, PowerShell or WizTree, when the user wants to know what fills a drive or how to free space. \
+        Its disk_changes tool tells what grew or was deleted over the last hours, days or weeks, which cannot be \
+        found out afterwards in any other way: use it when a drive is suddenly full, or to see what something wrote.";
     object([
         ("protocolVersion", version.into()),
         ("capabilities", object([("tools", object([("listChanged", false.into())]))])),
@@ -691,6 +693,31 @@ mod tests {
     }
 
     #[test]
+    fn answers_about_changes() {
+        let pipe = format!(r"\\.\pipe\issai-test-{}-changes", std::process::id());
+        let _pipe = PipeServer::start(&pipe, Fixed(crate::history::sample())).unwrap();
+        let mut server = Server { pipe: pipe.clone(), client: None };
+        let ask = |server: &mut Server, arguments: &str| {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"disk_changes","arguments":{arguments}}}}}"#
+            );
+            text_of(&call(server, &line))
+        };
+        let (text, error) = ask(&mut server, r#"{"path":"C:\\"}"#);
+        assert!(!error && text.starts_with(r"What changed in C:\ since "), "{text}");
+        assert!(text.contains(r"C:\Users\sam\Downloads\ubuntu-26.04-desktop.iso"), "{text}");
+        assert!(text.contains(r"C:\Users\sam\Downloads\backup-old.zip (gone by now)"), "{text}");
+        assert!(!text.contains("CrashDumps") && !text.contains("only recorded"), "{text}");
+        let (text, error) = ask(&mut server, r#"{"path":"c:/users/sam","since":"4w"}"#);
+        assert!(!error && text.contains("CrashDumps") && text.contains("only recorded"), "{text}");
+        assert!(!text.contains(r"C:\Windows"), "{text}");
+        let (text, error) = ask(&mut server, r#"{"since":"a while"}"#);
+        assert!(error && text.contains("24h"), "{text}");
+        let (text, error) = ask(&mut server, r#"{"path":"X:\\"}"#);
+        assert!(error, "{text}");
+    }
+
+    #[test]
     fn answers_about_space() {
         let pipe = format!(r"\\.\pipe\issai-test-{}-room", std::process::id());
         let names: Vec<String> = (0..300).map(|i| format!("Файл {i:03}.txt")).collect();
@@ -705,7 +732,8 @@ mod tests {
         };
 
         let tools = call(&mut server, r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#).compact();
-        for name in ["search", "disk_usage", "space_by_type", "space_of_matches", "cleanup_candidates"] {
+        for name in ["search", "disk_usage", "disk_changes", "space_by_type", "space_of_matches", "cleanup_candidates"]
+        {
             assert!(tools.contains(&format!(r#""name":"{name}""#)), "{name}");
         }
 

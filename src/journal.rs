@@ -1,6 +1,6 @@
 //! NTFS change journal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io;
 
@@ -50,7 +50,8 @@ struct Change {
 }
 
 pub struct Changes {
-    pub records: BTreeSet<u32>,
+    /// With when they last changed, in seconds since 1970.
+    pub records: BTreeMap<u32, u32>,
     /// The subset of records whose listing changed.
     pub parents: BTreeSet<u32>,
     pub next: i64,
@@ -111,11 +112,16 @@ fn parse(b: &[u8]) -> Option<(Vec<Change>, i64)> {
     Some((out, next))
 }
 
-fn collect(changes: &[Change]) -> (BTreeSet<u32>, BTreeSet<u32>) {
-    let mut records: BTreeSet<u32> = changes.iter().filter_map(|c| c.record.try_into().ok()).collect();
+fn collect(changes: &[Change]) -> (BTreeMap<u32, u32>, BTreeSet<u32>) {
+    let time = |c: &Change| (c.time / 10_000_000 - 11_644_473_600).clamp(0, u32::MAX as i64) as u32;
+    let mut records: BTreeMap<u32, u32> =
+        changes.iter().filter_map(|c| Some((c.record.try_into().ok()?, time(c)))).collect();
     let parents: BTreeSet<u32> =
         changes.iter().filter(|c| c.reason & NAME_REASONS != 0).filter_map(|c| c.parent.try_into().ok()).collect();
-    records.extend(&parents);
+    // Their contents matter, not when they changed.
+    for &p in &parents {
+        records.entry(p).or_default();
+    }
     (records, parents)
 }
 
@@ -181,7 +187,8 @@ mod tests {
         let (changes, next) = parse(&b).unwrap();
         assert_eq!((changes.len(), next, changes[0].time), (2, 4096, 77));
         let (records, parents) = collect(&changes);
-        assert_eq!((records, parents), (BTreeSet::from([51, 100, 101]), BTreeSet::from([51])));
+        assert_eq!(records.into_keys().collect::<Vec<_>>(), [51, 100, 101]);
+        assert_eq!(parents, BTreeSet::from([51]));
     }
 
     #[test]

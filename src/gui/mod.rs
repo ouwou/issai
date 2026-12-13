@@ -5,6 +5,7 @@
 
 mod bookmarks;
 mod browse;
+mod changes;
 pub mod config;
 mod explorer;
 mod highlight;
@@ -124,6 +125,7 @@ const ID_TASKS: u16 = 125;
 const ID_USERS: u16 = 126;
 const ID_UPDATE: u16 = 127;
 const ID_WINDOWS_TASKS: u16 = 128;
+const ID_CHANGES: u16 = 129;
 /// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
 const COPY_TASKS: usize = 0x746D;
@@ -243,6 +245,7 @@ pub fn run() {
     let mut usage: Option<String> = None;
     let mut browse: Option<String> = None;
     let mut tasks: Option<String> = None;
+    let mut changed: Option<String> = None;
     let mut launcher = false;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
     let mut theme_arg = None;
@@ -260,6 +263,8 @@ pub fn run() {
             "--shot" => shot = args.next(),
             // Opens Disk Usage at a folder, or at the system drive for "".
             "--usage" => usage = Some(args.next().unwrap_or_default()),
+            // Opens What Changed at a folder, or for every drive for "".
+            "--changes" => changed = Some(args.next().unwrap_or_default()),
             // Opens a folder window, at This PC for "".
             "--browse" => browse = Some(args.next().unwrap_or_default()),
             // For development: only the Quick Launcher, next to an installed issai.
@@ -418,6 +423,16 @@ pub fn run() {
             if let Some(path) = &usage {
                 let path = Some(path.as_str()).filter(|p| !p.is_empty());
                 usage::open(&a.pipe, path, None, dev, offscreen);
+                if offscreen {
+                    if a.shot.is_some() {
+                        SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS * 2, None);
+                    }
+                    return;
+                }
+            }
+            if let Some(path) = &changed {
+                let path = Some(path.as_str()).filter(|p| !p.is_empty());
+                changes::open(&a.pipe, path, dev, offscreen);
                 if offscreen {
                     if a.shot.is_some() {
                         SetTimer(window, SHOT_TIMER, SHOT_DELAY_MS * 2, None);
@@ -584,6 +599,7 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (ID_REFRESH, "&Refresh\tF5"),
                 (0, ""),
                 (ID_USAGE, "Disk &Usage\tCtrl+U"),
+                (ID_CHANGES, "What &Changed\tCtrl+H"),
                 (ID_BROWSE, "File &Browser\tCtrl+E"),
                 (ID_TASKS, "&Task Manager\tCtrl+T"),
             ],
@@ -637,6 +653,7 @@ unsafe fn accelerators() -> HACCEL {
         key(FCONTROL, b'F' as u16, ID_FOCUS),
         key(FCONTROL, b'D' as u16, ID_ADD_BOOKMARK),
         key(FCONTROL, b'U' as u16, ID_USAGE),
+        key(FCONTROL, b'H' as u16, ID_CHANGES),
         key(FCONTROL, b'E' as u16, ID_BROWSE),
         key(FCONTROL, b'T' as u16, ID_TASKS),
         key(0, VK_F2, ID_RENAME),
@@ -823,7 +840,12 @@ impl App {
         unsafe {
             if self.dev || !self.config.borrow().background {
                 // Disk Usage, folder windows and the Task Manager keep the program running while open.
-                if usage::is_visible() || browse::is_open() || tasks::is_visible() || (self.dev && launch::is_ready()) {
+                if usage::is_visible()
+                    || changes::is_visible()
+                    || browse::is_open()
+                    || tasks::is_visible()
+                    || (self.dev && launch::is_ready())
+                {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -1009,6 +1031,7 @@ impl App {
                 (ID_BROWSE, "File &Browser"),
                 (ID_TASKS, "&Task Manager"),
                 (ID_USAGE, "Disk &Usage"),
+                (ID_CHANGES, "What &Changed"),
                 (ID_OPTIONS, "&Options..."),
                 (0, ""),
                 (ID_EXIT, "E&xit"),
@@ -1565,6 +1588,7 @@ impl App {
             },
             ID_REFRESH => self.search(true),
             ID_USAGE => usage::open(&self.pipe, None, None, self.dev, false),
+            ID_CHANGES => changes::open(&self.pipe, None, self.dev, false),
             ID_SHOW_USAGE => unsafe { self.show_usage() },
             ID_BROWSE => browse::open(&self.pipe, self.dev, self.window.get(), None, false),
             ID_SHOW_BROWSE => unsafe { self.show_browse() },
@@ -2223,6 +2247,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                             browse::shoot(file)
                         } else if usage::is_visible() {
                             usage::shoot(file)
+                        } else if changes::is_visible() {
+                            changes::shoot(file)
                         } else if tasks::is_visible() {
                             tasks::shoot(file)
                         } else {
@@ -2338,6 +2364,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| {
                     let gone = IsWindowVisible(window) == 0
                         && !usage::is_visible()
+                        && !changes::is_visible()
                         && !browse::is_open()
                         && !tasks::is_visible();
                     if gone && !a.config.borrow().background {

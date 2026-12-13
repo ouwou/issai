@@ -12,6 +12,7 @@ use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use crate::appdata;
+use crate::history::{self, History};
 use crate::journal;
 use crate::policy::{self, Mode, Plan, Settings};
 use crate::scan;
@@ -57,6 +58,18 @@ impl Live {
         self.journal = p.journal;
         self.usn = AtomicI64::new(p.usn);
         self.saved_usn = AtomicI64::new(p.usn);
+    }
+
+    /// With what is known to have happened on the drive before.
+    fn share(&mut self, state: State) {
+        let file = self.store.as_ref().map(|s| s.history_path(self.serial));
+        self.shared = Shared::new(format!("{}:", self.letter), state);
+        *self.shared.history.lock().unwrap() = History::open(file, history::now());
+    }
+
+    /// The index and this have to be saved together, see there.
+    fn save_history(&self) -> io::Result<()> {
+        self.shared.history.lock().unwrap().save(history::now())
     }
 
     /// How the index is kept, for people.
@@ -410,10 +423,10 @@ impl Engine {
             }
         }
         let state = state.unwrap_or_else(|| State::new(scanned.index));
-        live.shared = Shared::new(format!("{}:", d.letter), state);
+        live.share(state);
         live.set_position(position.unwrap_or(Position { journal: 0, usn: 0 }));
         let vol = Volume::open(d.letter)?;
-        self.refresh(&live, &vol, &scanned.torn, scan::read_file)?;
+        self.refresh(&live, &vol, &scanned.torn, scan::read_file, |_| None)?;
         drop(vol);
         let replayed = self.catch_up_new(&live)?;
         let secs = start.elapsed().as_secs_f64();
@@ -453,7 +466,7 @@ impl Engine {
         if loaded.position.usn < j.first {
             return lost();
         }
-        live.shared = Shared::new(format!("{}:", live.letter), loaded.state);
+        live.share(loaded.state);
         live.generation = AtomicU64::new(loaded.generation);
         live.set_position(loaded.position);
         match self.catch_up_new(live) {
@@ -482,8 +495,9 @@ impl Engine {
                 return Ok(total);
             }
             let changes = journal::read(&vol, j.id, usn)?;
-            let records: Vec<u32> = changes.records.into_iter().collect();
-            self.refresh(live, &vol, &records, scan::read_file)?;
+            let records: Vec<u32> = changes.records.keys().copied().collect();
+            let time = |record| changes.records.get(&record).copied().filter(|&t| t > 0);
+            self.refresh(live, &vol, &records, scan::read_file, time)?;
             unsettled.extend(changes.parents);
             total += records.len();
             live.usn.store(changes.next, Relaxed);
@@ -500,21 +514,27 @@ impl Engine {
         self.catch_up(live, &mut updating.unsettled)
     }
 
-    /// Re-reads records without holding the lock, then applies them all at once.
+    /// Re-reads records without holding the lock, then applies them all at once. Those with a time
+    /// go into the history.
     fn refresh(
         &self,
         live: &Live,
         vol: &Volume,
         records: &[u32],
         read: fn(&Volume, u32) -> io::Result<Option<FileState>>,
+        time: impl Fn(u32) -> Option<u32>,
     ) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
         let fresh = records.iter().map(|&r| Ok((r, read(vol, r)?))).collect::<io::Result<Vec<_>>>()?;
         let mut state = live.shared.state.write().unwrap();
+        let before = history::before(&state, &fresh, time);
         for (record, file) in fresh {
             state.apply(record, file);
+        }
+        if !before.is_empty() {
+            live.shared.history.lock().unwrap().record(&state, before);
         }
         Ok(())
     }
@@ -527,7 +547,7 @@ impl Engine {
             updating.since = None;
             let vol = Volume::open(live.letter)?;
             if vol.info.serial == live.serial {
-                self.refresh(live, &vol, &folders, scan::read_settled)?;
+                self.refresh(live, &vol, &folders, scan::read_settled, |_| None)?;
             }
         }
         Ok(())
@@ -594,6 +614,7 @@ impl Engine {
             let generation = live.generation.load(Relaxed);
             store.save_delta(live.serial, generation, &live.shared.state.read().unwrap().overlay, position)?;
             live.saved_usn.store(usn, Relaxed);
+            live.save_history()?;
         }
         Ok(())
     }
@@ -616,6 +637,7 @@ impl Engine {
                 live.saved_usn.store(usn, Relaxed);
                 *live.shared.state.write().unwrap() = saved.state;
                 store.remove_old(live.serial, saved.generation);
+                live.save_history()?;
             }
             None => *live.shared.state.write().unwrap() = State::new(index),
         }

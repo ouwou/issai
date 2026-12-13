@@ -19,6 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+use crate::history::{self, Change, Report};
 use crate::index::Meta;
 use crate::processes::{DiskUse, Sampler};
 use crate::results::{Results, Row, Sort};
@@ -40,6 +41,7 @@ const OP_MATCHES: u8 = 9;
 const OP_STAMP: u8 = 10;
 const OP_SIZES: u8 = 11;
 const OP_DISK: u8 = 12;
+const OP_HISTORY: u8 = 13;
 /// Most items of a listing, nodes of a map, and so on, which keeps replies within bounds.
 pub const MAX_ITEMS: u32 = 100_000;
 
@@ -117,6 +119,13 @@ fn put_sum(out: &mut Vec<u8>, s: &Sum) {
     out.extend(s.folders.to_le_bytes());
 }
 
+fn put_change(out: &mut Vec<u8>, c: &Change) {
+    out.extend(c.grown.to_le_bytes());
+    out.extend(c.freed.to_le_bytes());
+    out.extend(c.new.to_le_bytes());
+    out.extend(c.gone.to_le_bytes());
+}
+
 fn put_item(out: &mut Vec<u8>, i: &Item) {
     out.push(i.is_dir as u8);
     out.extend(i.modified.to_le_bytes());
@@ -163,6 +172,9 @@ impl<'a> Reader<'a> {
         let modified = self.u32()?;
         let sum = self.sum()?;
         Ok(Item { name: self.bytes()?.to_vec(), is_dir, modified, sum })
+    }
+    fn change(&mut self) -> io::Result<Change> {
+        Ok(Change { grown: self.u64()?, freed: self.u64()?, new: self.u32()?, gone: self.u32()? })
     }
     fn measure(&mut self) -> io::Result<Measure> {
         match self.u8()? {
@@ -487,6 +499,27 @@ impl Session {
                     out.extend(d.written.to_le_bytes());
                 }
             }
+            OP_HISTORY => {
+                catalog.catch_up();
+                let (from, to, limit, path) = (r.u32()?, r.u32()?, r.limit()?, r.text()?);
+                let h = history::report(&catalog.volumes(), &path, from, to, limit).map_err(io::Error::other)?;
+                out.extend(h.began.to_le_bytes());
+                put_change(&mut out, &h.total);
+                put_count(&mut out, h.items.len());
+                for i in &h.items {
+                    out.push(i.is_file as u8 | (i.rest as u8) << 1 | (i.exists as u8) << 2);
+                    put_change(&mut out, &i.change);
+                    put_bytes(&mut out, i.path.as_bytes());
+                }
+                put_count(&mut out, h.slots.len());
+                for s in &h.slots {
+                    out.extend(s.start.to_le_bytes());
+                    out.extend(s.length.to_le_bytes());
+                    put_change(&mut out, &s.change);
+                }
+                put_count(&mut out, h.drives.len());
+                h.drives.iter().for_each(|d| put_bytes(&mut out, d.as_bytes()));
+            }
             _ => return Err(malformed()),
         }
         Ok(out)
@@ -742,6 +775,29 @@ impl Client {
             .map(|_| Ok(Type { extension: r.bytes()?.to_vec(), sum: r.sum()? }))
             .collect::<io::Result<_>>()?;
         Ok((types, r.sum()?))
+    }
+
+    /// What grew and what was freed in a folder, or on every drive for an empty path.
+    pub fn history(&mut self, path: &str, from: u32, to: u32, limit: u32) -> io::Result<Report> {
+        let mut body = from.to_le_bytes().to_vec();
+        body.extend(to.to_le_bytes());
+        body.extend(limit.to_le_bytes());
+        put_bytes(&mut body, path.as_bytes());
+        let reply = self.request(OP_HISTORY, &body)?;
+        let mut r = Reader(&reply);
+        let (began, total) = (r.u32()?, r.change()?);
+        let items = (0..r.u32()?)
+            .map(|_| {
+                let (flags, change, path) = (r.u8()?, r.change()?, r.text()?);
+                let (is_file, rest, exists) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                Ok(history::Item { path, is_file, rest, exists, change })
+            })
+            .collect::<io::Result<_>>()?;
+        let slots = (0..r.u32()?)
+            .map(|_| Ok(history::Slot { start: r.u32()?, length: r.u32()?, change: r.change()? }))
+            .collect::<io::Result<_>>()?;
+        let drives = (0..r.u32()?).map(|_| r.text()).collect::<io::Result<_>>()?;
+        Ok(Report { began, total, items, slots, drives })
     }
 
     /// What everything a search finds takes, folders with all they hold.
