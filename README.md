@@ -164,12 +164,16 @@ View > Task Manager (<kbd>Ctrl</kbd>+<kbd>T</kbd>), or the notification area ico
 - **Processes** are grouped by app, the heaviest first, with the total of each column above it.
   Rows hold still while you point at them. Scripts, such as those of Python and Node.js, are listed
   one by one. **Details** lists every process by itself.
+- **Memory** is what ending an app gives back, wherever Windows has put it. Windows' own Task Manager
+  only counts what is in RAM, and when that runs out, the biggest apps look small because they were
+  moved to the page file. **In RAM** shows that part. What belongs to no app has a row too, so both
+  columns add up.
 - **Started By** tells which app, script or AI assistant is behind a process, and for assistants
   such as Claude Code the folder they work in.
-- **Search** by name, path, service or command line, and with `cpu:>5`, `mem:>1gb`, `disk:>1mb`,
-  `gpu:>10`, `pid:4242`, `port:3000`, `by:claude` for what Claude started, or `using:C:\path`,
-  which finds what keeps a file from being deleted. "What's Using This?" on any file or folder does
-  the same.
+- **Search** by name, path, service or command line, and with `cpu:>5`, `mem:>1gb`, `ram:>1gb`,
+  `disk:>1mb`, `gpu:>10`, `pid:4242`, `port:3000`, `by:claude` for what Claude started, or
+  `using:C:\path`, which finds what keeps a file from being deleted. "What's Using This?" on any file
+  or folder does the same.
 - **In place of Windows' own,** if you turn that on in Tools > Options: with
   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, or everywhere, such as in the taskbar's menu and
   after <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd>. Uninstalling issai brings the other one back.

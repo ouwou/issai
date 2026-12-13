@@ -49,6 +49,7 @@ pub struct Task {
     /// Percent of all processors together.
     pub cpu: f64,
     pub memory: u64,
+    pub in_ram: u64,
     /// Bytes per second.
     pub disk: u64,
     /// Percent of the busiest part of a graphics card.
@@ -63,6 +64,8 @@ pub struct Task {
 pub enum Key {
     App(String),
     Process(Id),
+    /// Memory that belongs to no process, so that the columns add up.
+    Rest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +73,9 @@ pub enum Column {
     Name,
     Pid,
     Cpu,
+    /// What ending it gives back, in RAM or not.
     Memory,
+    InRam,
     Disk,
     Gpu,
     Started,
@@ -80,11 +85,12 @@ pub enum Column {
 }
 
 impl Column {
-    pub const ALL: [Column; 9] = [
+    pub const ALL: [Column; 10] = [
         Column::Name,
         Column::Pid,
         Column::Cpu,
         Column::Memory,
+        Column::InRam,
         Column::Disk,
         Column::Gpu,
         Column::Started,
@@ -94,7 +100,8 @@ impl Column {
 
     /// Whether the interesting end is the big one.
     pub fn starts_descending(self) -> bool {
-        matches!(self, Column::Cpu | Column::Memory | Column::Disk | Column::Gpu | Column::Started)
+        use Column::*;
+        matches!(self, Cpu | Memory | InRam | Disk | Gpu | Started)
     }
 }
 
@@ -107,6 +114,7 @@ pub struct Item {
     pub icon: i32,
     pub cpu: f64,
     pub memory: u64,
+    pub in_ram: u64,
     pub disk: u64,
     pub gpu: f64,
     pub started: i64,
@@ -146,6 +154,8 @@ pub struct View<'a> {
     pub used: &'a HashMap<u32, Vec<String>>,
     /// By app, or else every process by itself, under the name of its file.
     pub grouped: bool,
+    /// All memory that is taken, and all RAM.
+    pub taken: (u64, u64),
     pub sort: Column,
     pub descending: bool,
 }
@@ -290,6 +300,7 @@ impl View<'_> {
             icon: d.map_or(-1, |d| d.icon),
             cpu: task.cpu,
             memory: task.memory,
+            in_ram: task.in_ram,
             disk: task.disk,
             gpu: task.gpu,
             started: task.id.started,
@@ -322,6 +333,7 @@ impl View<'_> {
             by,
             cpu: tasks.iter().map(|t| t.cpu).sum(),
             memory: tasks.iter().map(|t| t.memory).sum(),
+            in_ram: tasks.iter().map(|t| t.in_ram).sum(),
             disk: tasks.iter().map(|t| t.disk).sum(),
             gpu: together(tasks.iter().map(|t| t.gpu)),
             pids,
@@ -383,6 +395,7 @@ impl View<'_> {
             name,
             cpu: children.iter().map(|c| c.cpu).sum(),
             memory: children.iter().map(|c| c.memory).sum(),
+            in_ram: children.iter().map(|c| c.in_ram).sum(),
             disk: children.iter().map(|c| c.disk).sum(),
             gpu: together(children.iter().map(|c| c.gpu)),
             ids: children.iter().flat_map(|c| c.ids.clone()).collect(),
@@ -397,6 +410,34 @@ impl View<'_> {
             command: if same { main.command } else { String::new() },
             apart,
             ended: false,
+        })
+    }
+
+    /// What the processes do not account for: what Windows uses itself, what several programs share,
+    /// and, of RAM, what was taken from programs and is yet to be written to the page file.
+    fn rest(&self, tasks: &[Task]) -> Option<Item> {
+        let memory = self.taken.0.saturating_sub(tasks.iter().map(|t| t.memory).sum());
+        let in_ram = self.taken.1.saturating_sub(tasks.iter().map(|t| t.in_ram).sum());
+        (self.query.is_empty() && memory + in_ram > 0).then(|| Item {
+            key: Key::Rest,
+            name: "Windows and shared memory".into(),
+            path: String::new(),
+            icon: -1,
+            cpu: 0.0,
+            memory,
+            in_ram,
+            disk: 0,
+            gpu: 0.0,
+            started: 0,
+            by: String::new(),
+            command: String::new(),
+            ids: Vec::new(),
+            window: 0,
+            hung: false,
+            services: false,
+            apart: false,
+            ended: false,
+            children: Vec::new(),
         })
     }
 
@@ -416,6 +457,7 @@ impl View<'_> {
         let mut out: Vec<Item> = apps
             .into_iter()
             .filter_map(|(key, (called, tasks))| self.app(key, called, &tasks, &by_pid, &starters))
+            .chain(self.rest(tasks))
             .collect();
         self.sort(&mut out);
         out
@@ -435,6 +477,7 @@ impl View<'_> {
             let order = match self.sort {
                 Column::Cpu => tenths(a.cpu).cmp(&tenths(b.cpu)),
                 Column::Memory => a.memory.cmp(&b.memory),
+                Column::InRam => a.in_ram.cmp(&b.in_ram),
                 Column::Disk => a.disk.cmp(&b.disk),
                 Column::Gpu => tenths(a.gpu).cmp(&tenths(b.gpu)),
                 Column::Pid => a.ids.iter().min().cmp(&b.ids.iter().min()),
@@ -476,7 +519,7 @@ pub fn hold(new: Vec<Item>, old: &[Item], alive: &HashSet<Id>) -> Vec<Item> {
 
 fn end(item: &mut Item) {
     item.ended = true;
-    (item.cpu, item.memory, item.disk, item.gpu) = (0.0, 0, 0, 0.0);
+    (item.cpu, item.memory, item.in_ram, item.disk, item.gpu) = (0.0, 0, 0, 0, 0.0);
     (item.window, item.hung) = (0, false);
     item.children.iter_mut().for_each(end);
 }
@@ -497,7 +540,9 @@ mod tests {
         };
         let detail = Some(Arc::new(detail));
         let id = Id { pid, started: pid as i64 };
-        Task { id, parent, name, cpu, memory: pid as u64 * 1000, disk: 0, gpu: 0.0, detail, window: 0, hung: false }
+        let memory = pid as u64 * 1000;
+        let in_ram = memory / 10;
+        Task { id, parent, name, cpu, memory, in_ram, disk: 0, gpu: 0.0, detail, window: 0, hung: false }
     }
 
     fn tasks() -> Vec<Task> {
@@ -516,7 +561,8 @@ mod tests {
     fn built(query: &str, used: &[(u32, &str)], sort: Column, descending: bool, grouped: bool) -> Vec<Item> {
         let used = used.iter().map(|&(pid, p)| (pid, vec![p.to_string()])).collect();
         let query = Query::parse(query);
-        View { query: &query, ports: &HashSet::new(), used: &used, grouped, sort, descending }.build(&tasks())
+        View { query: &query, ports: &HashSet::new(), used: &used, taken: (0, 0), grouped, sort, descending }
+            .build(&tasks())
     }
 
     fn names(items: &[Item]) -> Vec<&str> {
@@ -549,11 +595,37 @@ mod tests {
         host.detail = host.detail.map(|d| Arc::new(Detail { services, ..Arc::into_inner(d).unwrap() }));
         let (query, ports, used) = (Query::default(), HashSet::new(), HashMap::new());
         let name = |grouped| {
-            let view =
-                View { query: &query, ports: &ports, used: &used, grouped, sort: Column::Name, descending: false };
+            let view = View {
+                query: &query,
+                ports: &ports,
+                used: &used,
+                taken: (0, 0),
+                grouped,
+                sort: Column::Name,
+                descending: false,
+            };
             view.build(std::slice::from_ref(&host))[0].name.clone()
         };
         assert_eq!([name(false), name(true)], ["svchost.exe (Dhcp, Wcmsvc)", "Host Process: Dhcp, Wcmsvc"]);
+    }
+
+    #[test]
+    fn adds_up() {
+        let (empty, some) = (Query::default(), Query::parse("chrome"));
+        let (ports, used) = (HashSet::new(), HashMap::new());
+        for grouped in [true, false] {
+            let list = |query, taken| {
+                let sort = Column::Memory;
+                View { query, ports: &ports, used: &used, taken, grouped, sort, descending: true }.build(&tasks())
+            };
+            let items = list(&empty, (50_000, 4000));
+            assert_eq!(items.iter().map(|i| i.memory).sum::<u64>(), 50_000);
+            assert_eq!(items.iter().map(|i| i.in_ram).sum::<u64>(), 4000);
+            assert!(items[0].key == Key::Rest && items[0].ids.is_empty() && !items[0].can_expand());
+            // Not when only some are listed, nor when there is none because Windows was asked later.
+            assert!(list(&some, (50_000, 4000)).iter().all(|i| i.key != Key::Rest));
+            assert!(list(&empty, (10, 10)).iter().all(|i| i.key != Key::Rest));
+        }
     }
 
     #[test]
@@ -581,8 +653,15 @@ mod tests {
         now.push(task(20, 0, r"C:\new.exe", "New", 99.0));
         let (query, used) = (Query::default(), HashMap::new());
         let ports = HashSet::new();
-        let view =
-            View { query: &query, ports: &ports, used: &used, grouped: true, sort: Column::Cpu, descending: true };
+        let view = View {
+            query: &query,
+            ports: &ports,
+            used: &used,
+            taken: (0, 0),
+            grouped: true,
+            sort: Column::Cpu,
+            descending: true,
+        };
         let alive = now.iter().map(|t| t.id).collect();
         let held = hold(view.build(&now), &old, &alive);
         assert_eq!(names(&held), ["Chrome", "Editor", "late.exe", "WebView", "New"]);
@@ -626,8 +705,16 @@ mod tests {
         ];
         let (query, ports, used) = (Query::default(), HashSet::new(), HashMap::new());
         let view = |grouped| {
-            View { query: &query, ports: &ports, used: &used, grouped, sort: Column::Pid, descending: false }
-                .build(&all)
+            View {
+                query: &query,
+                ports: &ports,
+                used: &used,
+                taken: (0, 0),
+                grouped,
+                sort: Column::Pid,
+                descending: false,
+            }
+            .build(&all)
         };
         let items = view(true);
         let listed: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.ids.len(), i.apart)).collect();
@@ -700,8 +787,15 @@ mod tests {
         let (ports, used) = (HashSet::new(), HashMap::new());
         let list = |query: &str, grouped| -> Vec<(String, String)> {
             let query = Query::parse(query);
-            let view =
-                View { query: &query, ports: &ports, used: &used, grouped, sort: Column::Pid, descending: false };
+            let view = View {
+                query: &query,
+                ports: &ports,
+                used: &used,
+                taken: (0, 0),
+                grouped,
+                sort: Column::Pid,
+                descending: false,
+            };
             view.build(&all).into_iter().map(|i| (i.name, i.by)).collect()
         };
         let items = list("", true);

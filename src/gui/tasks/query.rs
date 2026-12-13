@@ -17,6 +17,7 @@ enum Term {
     Cpu(Is, f64),
     Gpu(Is, f64),
     Memory(Is, f64),
+    InRam(Is, f64),
     Disk(Is, f64),
     Pid(u32),
     Port(u16),
@@ -42,6 +43,7 @@ pub struct Facts<'a> {
     pub cpu: f64,
     pub gpu: f64,
     pub memory: u64,
+    pub in_ram: u64,
     pub disk: u64,
     pub pids: &'a [u32],
     /// What started them.
@@ -110,7 +112,8 @@ impl Query {
                     let term = match key.as_str() {
                         "cpu" => amount(value, 1.0).map(|(is, n)| Term::Cpu(is, n)),
                         "gpu" => amount(value, 1.0).map(|(is, n)| Term::Gpu(is, n)),
-                        "mem" | "memory" | "ram" => amount(value, MB).map(|(is, n)| Term::Memory(is, n)),
+                        "mem" | "memory" => amount(value, MB).map(|(is, n)| Term::Memory(is, n)),
+                        "ram" => amount(value, MB).map(|(is, n)| Term::InRam(is, n)),
                         "disk" | "io" => amount(value, MB).map(|(is, n)| Term::Disk(is, n)),
                         "pid" => value.parse().ok().map(Term::Pid),
                         "port" => value.parse().ok().map(Term::Port),
@@ -143,6 +146,11 @@ impl Query {
         q
     }
 
+    /// Whether it leaves nothing out.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
     pub fn wants_ports(&self) -> bool {
         self.terms.iter().any(|(_, t)| matches!(t, Term::Port(_)))
     }
@@ -156,6 +164,7 @@ impl Query {
                 Term::Cpu(is, n) => is.so(f.cpu, *n),
                 Term::Gpu(is, n) => is.so(f.gpu, *n),
                 Term::Memory(is, n) => is.so(f.memory as f64, *n),
+                Term::InRam(is, n) => is.so(f.in_ram as f64, *n),
                 Term::Disk(is, n) => is.so(f.disk as f64, *n),
                 Term::Pid(n) => f.pids.contains(n),
                 Term::Port(n) => f.pids.iter().any(|&p| f.ports.contains(&(*n, p))),
@@ -177,6 +186,7 @@ mod tests {
             cpu: 12.5,
             gpu: 30.0,
             memory: 600 << 20,
+            in_ram: 100 << 20,
             disk: 2 << 20,
             pids: &[1234],
             by: &[r"Claude in H:\x"],
@@ -199,7 +209,8 @@ mod tests {
             "cpu:12.5",
             "cpu:<=12.5%",
             "mem:>500",
-            "ram:>0.5gb",
+            "mem:>0.5gb",
+            "ram:<0.5gb",
             "disk:>1mb/s",
             "!firefox",
             "!cpu:>50 chrome",
@@ -222,6 +233,7 @@ mod tests {
             "port:80",
             "cpu:>12.5",
             "mem:>1gb",
+            "ram:>500",
             "!chrome",
             "disk:<1",
             "by:chrome",

@@ -48,8 +48,11 @@ pub struct Process {
     pub name: String,
     /// Processor time used so far, in units of 100 ns.
     pub cpu: u64,
-    /// Bytes of memory that only it uses.
+    /// Bytes that ending it gives back: all it was given for itself, whether that is in RAM, in the
+    /// page file or not used yet. Includes what graphics cards hold for it.
     pub memory: u64,
+    /// Bytes of RAM that only it uses now. Windows takes RAM away from programs when it runs out.
+    pub in_ram: u64,
     /// Bytes read and written so far, by any means: files, but also the network and pipes.
     pub transferred: u64,
 }
@@ -82,7 +85,8 @@ struct Entry {
     session: u32,
     key: usize,
     /// Address space, faults, working set, pools and page file.
-    sizes: [usize; 12],
+    sizes: [usize; 11],
+    private_bytes: usize,
     reads: u64,
     writes: u64,
     others: u64,
@@ -168,7 +172,8 @@ impl Sampler {
                     parent: e.parent as u32,
                     name: if pid == IDLE { "Idle".into() } else { e.name.read() },
                     cpu: e.user_time + e.kernel_time,
-                    memory: e.private_working_set,
+                    memory: e.private_bytes as u64,
+                    in_ram: e.private_working_set,
                     transferred: e.bytes_read.wrapping_add(e.bytes_written),
                 });
             })?;
@@ -609,11 +614,25 @@ mod tests {
     }
 
     #[test]
+    fn counts_memory_that_is_not_in_ram() {
+        const SIZE: u64 = 512 << 20;
+        let own = || sample().into_iter().find(|p| p.id.pid == std::process::id()).unwrap();
+        let before = own();
+        let unused: Vec<u8> = std::hint::black_box(Vec::with_capacity(SIZE as usize));
+        let after = own();
+        drop(unused);
+        // Other tests take and return some meanwhile.
+        assert!(after.memory > before.memory + SIZE / 2, "{before:?} {after:?}");
+        assert!(after.in_ram < before.in_ram + SIZE / 2, "{before:?} {after:?}");
+        assert!(own().memory < after.memory - SIZE / 2);
+    }
+
+    #[test]
     fn knows_itself() {
         let all = sample();
         let me = std::process::id();
         let own = all.iter().find(|p| p.id.pid == me).unwrap();
-        assert!(own.memory > 0 && own.parent != 0 && own.name.ends_with(".exe"));
+        assert!(own.memory > 0 && own.in_ram > 0 && own.parent != 0 && own.name.ends_with(".exe"));
         assert!(all.iter().any(|p| p.id.pid == IDLE) && all.iter().any(|p| p.id.pid == SYSTEM && p.name == "System"));
         let exe = std::env::current_exe().unwrap();
         let mut devices = Devices::read();

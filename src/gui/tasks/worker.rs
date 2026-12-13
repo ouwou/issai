@@ -612,6 +612,7 @@ fn sample(
                 let mut task = Task {
                     cpu: percent(used.get(&p.id).copied().unwrap_or(0.0)),
                     memory: p.memory,
+                    in_ram: p.in_ram,
                     disk: match &rates {
                         Some(r) => r.get(&p.id.pid).copied().unwrap_or(0),
                         None => moved.get(&p.id).copied().unwrap_or(0.0) as u64,
@@ -696,7 +697,7 @@ mod tests {
                     samples += 1;
                     // The first waits for nothing.
                     let mine = s.tasks.iter().find(|t| t.id.pid == me).unwrap();
-                    assert!(!mine.name.is_empty() && mine.memory > 0);
+                    assert!(!mine.name.is_empty() && mine.memory > 0 && mine.in_ram > 0);
                     assert!(samples > 2 || s.tick == (samples == 2));
                     assert!(!s.disk_only && s.now.memory.used > 0 && (0.0..=100.0).contains(&s.now.cpu));
                     println!("{:?}: sample", start.elapsed());

@@ -83,11 +83,12 @@ const CMD_COPY_COMMAND: u16 = 724;
 const CMD_PROPERTIES: u16 = 725;
 
 /// In the order of `Column::ALL`: title, alignment, width at 96 DPI.
-const COLUMNS: [(&str, i32, i32); 9] = [
+const COLUMNS: [(&str, i32, i32); 10] = [
     ("Name", LVCFMT_LEFT, 300),
     ("PID", LVCFMT_RIGHT, 60),
     ("CPU", LVCFMT_RIGHT, 64),
     ("Memory", LVCFMT_RIGHT, 80),
+    ("In RAM", LVCFMT_RIGHT, 80),
     ("Disk", LVCFMT_RIGHT, 92),
     ("GPU", LVCFMT_RIGHT, 64),
     ("Started", LVCFMT_LEFT, 130),
@@ -380,6 +381,21 @@ fn percent(cpu: f64) -> String {
     if cpu < 0.05 { "0 %".into() } else { format!("{cpu:.1} %") }
 }
 
+/// Whether Windows cannot go on without one of these.
+fn stops_windows(ids: &[Id]) -> bool {
+    ids.iter().any(|id| id.pid <= SYSTEM || processes::is_critical(id.pid))
+}
+
+/// What ending it does for memory.
+fn frees(item: &Item) -> Option<String> {
+    if item.key == Key::Rest {
+        return Some("What Windows uses itself, and what several programs share".into());
+    }
+    let (memory, in_ram) = (human(item.memory), human(item.in_ram.min(item.memory)));
+    (!item.ended && !stops_windows(&item.ids))
+        .then(|| format!("Ending {} frees {memory}, of which {in_ram} is in RAM now", item.name))
+}
+
 fn rate(bytes: u64) -> String {
     if bytes < 1024 { "0".into() } else { format!("{}/s", human(bytes)) }
 }
@@ -448,7 +464,7 @@ impl Tasks {
             SendMessageW(self.status, WM_SIZE, 0, 0);
             let mut status: RECT = std::mem::zeroed();
             GetWindowRect(self.status, &mut status);
-            let parts = [(client.right - self.scaled(380)).max(self.scaled(120)), -1];
+            let parts = [(client.right - self.scaled(470)).max(self.scaled(120)), -1];
             SendMessageW(self.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
             let (gap, bar) = (self.scaled(4), self.scaled(26));
             let end = self.scaled(84);
@@ -805,6 +821,7 @@ impl Tasks {
                     ports: &sample.ports,
                     used: &used,
                     grouped: self.is_by_app(),
+                    taken: (sample.now.memory.committed, sample.now.memory.used),
                     sort,
                     descending,
                 };
@@ -900,7 +917,7 @@ impl Tasks {
     }
 
     unsafe fn enable_end(&self) {
-        let can = self.selected_row().and_then(|r| self.row(r, |i| !i.ended)).unwrap_or(false);
+        let can = self.selected_row().and_then(|r| self.row(r, |i| !i.ended && !i.ids.is_empty())).unwrap_or(false);
         unsafe {
             if (IsWindowEnabled(self.end) != 0) != can {
                 // The keyboard would be left with a button that takes no keys.
@@ -973,8 +990,10 @@ impl Tasks {
             Column::Pid if i.can_expand() => String::new(),
             Column::Pid => i.ids.first().map_or(String::new(), |id| id.pid.to_string()),
             _ if i.ended => String::new(),
-            Column::Cpu => percent(i.cpu),
             Column::Memory => human(i.memory),
+            Column::InRam => human(i.in_ram),
+            _ if i.key == Key::Rest => String::new(),
+            Column::Cpu => percent(i.cpu),
             Column::Disk => rate(i.disk),
             Column::Gpu => percent(i.gpu),
             Column::Started => date(unix(i.started)),
@@ -992,7 +1011,8 @@ impl Tasks {
         let (now, whole) = (&sample.now, |n: f64| format!("{n:.0} %"));
         match Column::ALL.get(column)? {
             Column::Cpu => Some(whole(now.cpu)),
-            Column::Memory => Some(whole(now.memory.used as f64 / now.memory.total.max(1) as f64 * 100.0)),
+            Column::Memory => Some(human(now.memory.committed)),
+            Column::InRam => Some(human(now.memory.used)),
             Column::Disk => Some(rate(sample.tasks.iter().map(|t| t.disk).sum())),
             // Of the busiest card.
             Column::Gpu => {
@@ -1005,10 +1025,14 @@ impl Tasks {
 
     /// How much of what matters a number is, 0 to 1.
     fn heat(&self, row: usize, column: Column) -> f64 {
-        let memory = self.sample.borrow().as_ref().map_or(1, |s| s.now.memory.total.max(1));
+        let (memory, ram) = self.sample.borrow().as_ref().map_or((1, 1), |s| {
+            let m = &s.now.memory;
+            (m.commit_limit.max(1), m.total.max(1))
+        });
         self.row(row, |i| match column {
             Column::Cpu => i.cpu / 25.0,
             Column::Memory => i.memory as f64 / memory as f64 * 8.0,
+            Column::InRam => i.in_ram as f64 / ram as f64 * 8.0,
             Column::Disk => i.disk as f64 / 50e6,
             Column::Gpu => i.gpu / 50.0,
             _ => 0.0,
@@ -1142,21 +1166,27 @@ impl Tasks {
                 } else {
                     format!("{} use{} {path}", plural(count, "process"), if count == 1 { "s" } else { "" })
                 }
+            } else if let Some(frees) = self.selected_row().and_then(|r| self.row(r, frees)).flatten() {
+                frees
             } else {
-                let apps = self.items.borrow().iter().filter(|i| !i.ended).count();
+                let apps = self.items.borrow().iter().filter(|i| !i.ended && i.key != Key::Rest).count();
                 let processes = plural(count, "process");
                 if self.is_by_app() { format!("{}, {processes}", plural(apps, "app")) } else { processes }
             };
             set(0, &left);
             if let Some(s) = &*self.sample.borrow() {
                 let disk: u64 = s.tasks.iter().map(|t| t.disk).sum();
+                let m = &s.now.memory;
+                let share = |part: u64, all: u64| part as f64 / all.max(1) as f64 * 100.0;
                 set(
                     1,
                     &format!(
-                        "CPU {:.0} %    Memory {} of {}    {} {}",
+                        "CPU {:.0} %    RAM {:.0} % of {}    With page file {:.0} % of {}    {} {}",
                         s.now.cpu,
-                        human(s.now.memory.used),
-                        human(s.now.memory.total),
+                        share(m.used, m.total),
+                        human(m.total),
+                        share(m.committed, m.commit_limit),
+                        human(m.commit_limit),
                         if s.disk_only { "Disk" } else { "I/O" },
                         rate(disk),
                     ),
@@ -1189,7 +1219,10 @@ impl Tasks {
             return;
         };
         unsafe {
-            if ids.iter().any(|id| id.pid <= SYSTEM || processes::is_critical(id.pid)) {
+            if ids.is_empty() {
+                return;
+            }
+            if stops_windows(&ids) {
                 return self.tell(format!("{name} is part of Windows, which stops without it"));
             }
             let count = plural(ids.len(), "process");
@@ -1278,9 +1311,9 @@ impl Tasks {
                     return;
                 }
             }
-            let Some((ended, window, has_path, has_command)) =
-                self.row(row, |i| (i.ended, i.window != 0, !i.path.is_empty(), !i.command.is_empty()))
-            else {
+            let Some((can_end, window, has_path, has_command)) = self.row(row, |i| {
+                (!i.ended && !i.ids.is_empty(), i.window != 0, !i.path.is_empty(), !i.command.is_empty())
+            }) else {
                 return;
             };
             let using = self.query.borrow().using.is_some();
@@ -1295,7 +1328,7 @@ impl Tasks {
                 (CMD_PROPERTIES, "P&roperties"),
             ]);
             for (id, on) in [
-                (CMD_END, !ended),
+                (CMD_END, can_end),
                 (CMD_SWITCH, window),
                 (CMD_SHOW, has_path),
                 (CMD_COPY_PATH, has_path),
@@ -1366,6 +1399,7 @@ impl Tasks {
                 }
                 LVN_ITEMCHANGED => {
                     self.enable_end();
+                    self.show_status();
                     None
                 }
                 LVN_COLUMNCLICK => {
