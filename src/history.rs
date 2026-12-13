@@ -769,11 +769,11 @@ pub fn report(volumes: &[Arc<Shared>], path: &str, from: u32, to: u32, limit: us
     }
     for ((volume, rows), picked) in drives.iter().zip(picks) {
         let state = volume.state.read().unwrap();
-        for (path, rest, change) in picked {
-            let inner = String::from_utf8_lossy(&path).into_owned();
-            let exists = path.is_empty() || space::find(&state, &inner).is_some();
+        let paths: Vec<String> = picked.iter().map(|p| String::from_utf8_lossy(&p.0).into_owned()).collect();
+        let exist = space::exist(&state, &paths);
+        for (((path, rest, change), inner), exists) in picked.into_iter().zip(&paths).zip(exist) {
             let is_file = rows.get(&path).is_some_and(|r| r.is_file);
-            let path = if path.is_empty() { format!(r"{}\", volume.prefix) } else { volume.prefix.clone() + &inner };
+            let path = if path.is_empty() { format!(r"{}\", volume.prefix) } else { volume.prefix.clone() + inner };
             out.items.push(Item { path, is_file, rest, exists, change });
         }
     }
@@ -1051,7 +1051,8 @@ mod tests {
         assert!(text.contains("302 MB more and 302 MB freed, 3 files new and 3 files gone"), "{text}");
     }
 
-    /// As busy as the busiest hour seen on a Windows drive, every hour for two months.
+    /// As busy as the busiest hour seen on a Windows drive, every hour for two months, with as many
+    /// files made since the index was saved as there are on a busy drive.
     /// `cargo test --release --lib costs_little -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1101,6 +1102,9 @@ mod tests {
             c.history.lock().unwrap().save(start + h * HOUR).unwrap();
             saving = begun.elapsed();
             most = most.max(fs::metadata(&at).unwrap().len());
+        }
+        for n in 0..200_000 {
+            apply(&c, 0, vec![(100_000 + n, Some(file(100 + n % folders, &format!("new {n}"), 0)))]);
         }
         let begun = std::time::Instant::now();
         let all = report(&[c], "", 0, u32::MAX, 40).unwrap();

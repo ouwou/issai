@@ -4,6 +4,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -24,6 +25,8 @@ const CHART_CLASS: &str = "issai-changes-chart";
 const WM_CHANGES: u32 = WM_APP + 21;
 const TIMER: usize = 1;
 const REFRESH_MS: u32 = 3000;
+/// Asking again waits for this many times as long as the last answer took, to keep the CPU idle.
+const REFRESH_COST: u32 = 100;
 const ITEMS: u32 = 40;
 
 const ID_SPAN: u16 = 500;
@@ -81,6 +84,7 @@ struct Answer {
     bars: Vec<Bar>,
     whole: Report,
     part: Option<Report>,
+    took: Duration,
 }
 
 /// A column of the chart.
@@ -117,6 +121,7 @@ struct Window {
     items: RefCell<Vec<Item>>,
     sort: Cell<(i32, bool)>,
     hover: Cell<Option<usize>>,
+    next_refresh: Cell<Instant>,
     problem: RefCell<String>,
 }
 
@@ -184,6 +189,7 @@ fn answer(pipe: &str, client: &mut Option<Client>, ask: Ask) -> std::io::Result<
         Some(c) => c,
         None => client.insert(Client::connect(pipe)?),
     };
+    let begun = Instant::now();
     let (now, offset) = (now(), offset());
     let from = first_bar(ask.span, now, offset);
     let whole = client.history(&ask.path, from.unwrap_or(0), u32::MAX, ITEMS)?;
@@ -191,7 +197,7 @@ fn answer(pipe: &str, client: &mut Option<Client>, ask: Ask) -> std::io::Result<
     // A time that is no longer shown cannot be picked.
     let picked = ask.picked.filter(|p| bars.iter().any(|b| (b.start, b.end) == *p));
     let part = picked.map(|(from, to)| client.history(&ask.path, from, to, ITEMS)).transpose()?;
-    Ok(Answer { ask, bars, whole, part })
+    Ok(Answer { ask, bars, whole, part, took: begun.elapsed() })
 }
 
 unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
@@ -287,6 +293,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             items: RefCell::default(),
             sort: Cell::new((CHANGE, true)),
             hover: Cell::new(None),
+            next_refresh: Cell::new(Instant::now()),
             problem: RefCell::default(),
         };
         WINDOW.with(|w| w.set(made).ok().expect("set once"));
@@ -503,7 +510,8 @@ impl Window {
             if answer.ask != self.wanted() {
                 return;
             }
-            let Answer { ask, bars, whole, part } = answer;
+            let Answer { ask, bars, whole, part, took } = answer;
+            self.next_refresh.set(Instant::now() + took * REFRESH_COST);
             *self.problem.borrow_mut() = match whole.exists {
                 true => String::new(),
                 false => format!("{} is not there any more.", ask.path),
@@ -1039,9 +1047,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 return 0;
             }
             WM_TIMER if wparam == TIMER => {
-                if IsIconic(window) == 0 {
-                    with(|w| w.refresh());
-                }
+                with(|w| {
+                    if IsIconic(window) == 0 && Instant::now() >= w.next_refresh.get() {
+                        w.refresh();
+                    }
+                });
                 return 0;
             }
             WM_COMMAND => {

@@ -267,6 +267,10 @@ fn child(state: &State, parent: u32, name: &[u8]) -> Option<u32> {
         loop {
             let entry = base.order[at] & !FIRST_OF_NAME;
             if state.is_live(entry) && state.parent(entry) == parent {
+                // NTFS can hold names that differ only in case; the exact one wins.
+                if names.get(ordinal) == name {
+                    return Some(entry);
+                }
                 found.push(entry);
             }
             at += 1;
@@ -278,11 +282,32 @@ fn child(state: &State, parent: u32, name: &[u8]) -> Option<u32> {
     let first = base.len() as u32;
     for (i, a) in (0..).zip(&state.overlay.added) {
         if a.record != NONE && a.parent == parent && same_name(state.overlay.name(i), name) == Ordering::Equal {
+            if state.overlay.name(i) == name {
+                return Some(first + i);
+            }
             found.push(first + i);
         }
     }
-    // NTFS can hold names that differ only in case; the exact one wins.
-    found.iter().copied().find(|&e| state.name(e) == name).or(found.first().copied())
+    found.first().copied()
+}
+
+/// Which of these paths within a volume there are. Looking things up takes a while on a drive with
+/// many new files, so what the paths have in common is only looked up once.
+pub fn exist(state: &State, paths: &[String]) -> Vec<bool> {
+    let mut known: HashMap<&str, Option<u32>> = HashMap::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut record = Some(ROOT_RECORD);
+        let mut begin = 0;
+        for end in path.match_indices('\\').map(|(at, _)| at).skip(1).chain([path.len()]).filter(|&e| e > 0) {
+            let name = path[begin..end].trim_start_matches('\\');
+            let look_up = || child(state, record?, name.as_bytes()).map(|e| state.record_of(e));
+            record = *known.entry(&path[..end]).or_insert_with(look_up);
+            begin = end;
+        }
+        out.push(record.is_some());
+    }
+    out
 }
 
 /// The record at a path within a volume, such as `\Users\me`; the root for an empty one.
@@ -921,5 +946,7 @@ mod tests {
         assert_eq!(find(&state, "/Docs/y.txt"), Some(34));
         assert_eq!(find(&state, ""), Some(ROOT_RECORD));
         assert_eq!(find(&state, "\\Music\\b.flac"), None);
+        let paths = ["", "\\Music\\Live\\b.flac", "\\Music\\b.flac", "\\Nowhere\\x\\y", "\\Music\\Live", "\\docs"];
+        assert_eq!(exist(&state, &paths.map(String::from)), [true, true, false, false, true, true]);
     }
 }

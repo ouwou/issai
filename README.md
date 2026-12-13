@@ -146,10 +146,10 @@ go?" when a drive is suddenly full.
   Double-clicking a folder looks inside it, and a right-click shows it in Disk Usage.
 
 There is nothing to turn on or set up. issai follows every change anyway, so recording them adds next
-to nothing: 0.06 s of processor time for an hour with 56,000 changed files. Files of 16 MB and more
-are kept by name, and smaller ones are added up for their folder. Hours are kept for three days and
-days after that, in at most 2 MB for each drive, next to its index. For drives whose index is only in
-RAM this is too, and starts over when they are mounted.
+to nothing: less than 0.1 s of processor time for an hour with 56,000 changed files. Files of 16 MB
+and more are kept by name, and smaller ones are added up for their folder. Hours are kept for three
+days and days after that, in at most 2 MB for each drive, next to its index. For drives whose index
+is only in RAM this is too, and starts over when they are mounted.
 
 It begins when issai is installed and cannot tell which program wrote a file. A file counts once the
 program writing it closes it. Moving a file to another folder frees space in one and takes it in the
