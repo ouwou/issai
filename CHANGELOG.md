@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- What Changed (View > What Changed, Ctrl+H, or the tray icon) shows what filled your drives lately
+  and what was freed: a chart by hour or day, and the folders and big files that account for it, also
+  those deleted since. Click a bar to see only what happened then. A right-click on a folder in Disk
+  Usage shows it for that folder.
+- There is nothing to turn on. It is recorded from when this version is installed, with next to no
+  processor time and at most 2 MB for each drive. What is known of a VeraCrypt volume stays in memory.
+- AI assistants can ask for it too, with the new `disk_changes` tool: "what filled C: since
+  yesterday?". `issai changes` shows the same in a terminal.
+
 ## 0.5.0
 
 - A Quick Launcher, if you turn it on in Tools > Options. Alt+Space opens a box to start apps,
