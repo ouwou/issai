@@ -43,6 +43,7 @@ pub enum Answer {
     NoSearch,
 }
 
+#[derive(Clone)]
 pub struct Service {
     sender: Sender<Ask>,
 }
@@ -93,7 +94,11 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
     let mut watched: Option<(u64, Vec<u16>, Vec<Box<[u16]>>)> = None;
     let mut stamp = None;
     loop {
-        let ask = match receiver.recv_timeout(CHECK) {
+        let next = match watched {
+            Some(_) => receiver.recv_timeout(CHECK),
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let ask = match next {
             Ok(a) => Some(a),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -131,6 +136,9 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
                 None => Answer::NoSearch,
             });
         }
+        if sizes.is_none() && watched.is_none() {
+            continue;
+        }
         let now = connection.with(|c| c.stamp());
         let changed = now.is_some() && now != stamp;
         stamp = now;
@@ -149,6 +157,17 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
             }
         }
     }
+}
+
+/// Which folders in a folder hold folders themselves, where the index knows, so that the disk need
+/// not be read for each one.
+pub fn have_folders(pipe: &str, folder: &[u16], names: &[Box<[u16]>]) -> Vec<Option<bool>> {
+    let encoded: Vec<Vec<u8>> = names.iter().map(|n| wtf8(n)).collect();
+    let mut connection = Connection { pipe: pipe.to_string(), client: None };
+    let sums = connection.with(|c| c.sizes(&String::from_utf16_lossy(folder), &encoded)).unwrap_or_default();
+    let mut known: Vec<_> = sums.into_iter().map(|s| s.map(|s| s.folders > 0)).collect();
+    known.resize(names.len(), None);
+    known
 }
 
 /// A search for `text` in everything below `folder`, in the words of the index.

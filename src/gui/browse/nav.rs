@@ -7,13 +7,14 @@ use std::ptr::null;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::super::explorer;
 use super::listing::{self, Entry, join, text, wide, z};
-use super::{Browser, C_OPEN, C_OPEN_NEW_WINDOW, Event, How, Location, MAIN, open, places, poster};
+use super::{Browser, C_OPEN, C_OPEN_NEW_WINDOW, Event, How, Location, MAIN, open, places, poster, service};
 
 struct Node {
     item: HTREEITEM,
@@ -246,6 +247,7 @@ impl Tree {
         };
         let settings = b.settings.get();
         let post = poster(b.window);
+        let pipe = b.pipe.clone();
         std::thread::spawn(move || {
             unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
             let mut folders: Vec<Entry> = listing::read(&path, settings, &mut |_| {})
@@ -254,10 +256,17 @@ impl Tree {
                 .filter(|e| e.is_dir())
                 .collect();
             listing::sort(&mut folders, listing::Column::Name, false);
-            let paths: Vec<Vec<u16>> = folders.iter().map(|e| join(&path, &e.name)).collect();
+            let names: Vec<Box<[u16]>> = folders.iter().map(|e| e.name.clone()).collect();
+            // Links to other folders are empty as far as the index knows.
+            let links: Vec<bool> = folders.iter().map(|e| e.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).collect();
             post(Event::Children { node, folders });
             // Then which of them hold folders, to leave the expand button off those that do not.
-            let has = paths.iter().map(|p| listing::has_folders(p, settings)).collect();
+            let known = match names.is_empty() {
+                true => Vec::new(),
+                false => service::have_folders(&pipe, &path, &names),
+            };
+            let on_disk = |i: usize| listing::has_folders(&join(&path, &names[i]), settings);
+            let has = (0..names.len()).map(|i| known[i].filter(|_| !links[i]).unwrap_or_else(|| on_disk(i))).collect();
             post(Event::HasFolders { node, has });
         });
     }

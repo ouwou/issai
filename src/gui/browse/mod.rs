@@ -57,6 +57,9 @@ const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
 const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
 const APPCOMMAND_BROWSER_REFRESH: u32 = 3;
 
+/// Of what comes with mouse messages.
+const WITH_CTRL_OR_SHIFT: WPARAM = 0x8 | 0x4;
+
 const TIMER_RELOAD: usize = 1;
 const TIMER_SEARCH: usize = 2;
 const TIMER_WORKING: usize = 3;
@@ -69,8 +72,15 @@ const RELOAD_MS: u32 = 120;
 const SEARCH_MS: u32 = 200;
 /// How long a folder may take before the list says it is being read.
 const WORKING_MS: u32 = 300;
+/// With each this many more items in a folder, that wait is a millisecond longer, so that a big
+/// one in which something keeps changing does not keep the processor busy.
+const ITEMS_PER_MS: usize = 20;
 /// Pictures kept, in bytes.
-const PICTURE_BUDGET: usize = 160 << 20;
+const PICTURE_BUDGET: usize = 64 << 20;
+/// How many pictures are made ahead of those on screen.
+const PICTURES_AHEAD: usize = 150;
+/// Most files whose own icons are remembered.
+const MAX_OWN: usize = 4000;
 
 const ID_TOOLS: u16 = 10;
 const ID_NAV: u16 = 11;
@@ -272,7 +282,7 @@ impl Known {
 }
 
 /// Most files whose values are kept, in memory only, never on disk.
-const MAX_KNOWN: usize = 300_000;
+const MAX_KNOWN: usize = 50_000;
 
 /// Pictures made so far, with the oldest given up first.
 #[derive(Default)]
@@ -280,12 +290,12 @@ struct Cache {
     map: HashMap<pictures::Key, Option<Picture>>,
     order: VecDeque<pictures::Key>,
     bytes: usize,
-    pending: HashSet<pictures::Key>,
+    /// Asked for while drawing, with the row to draw again.
+    pending: HashMap<pictures::Key, usize>,
 }
 
 impl Cache {
     fn put(&mut self, key: pictures::Key, picture: Option<Picture>) {
-        self.pending.remove(&key);
         self.bytes += picture.as_ref().map_or(0, Picture::bytes);
         if let Some(old) = self.map.insert(key.clone(), picture) {
             self.bytes -= old.as_ref().map_or(0, Picture::bytes);
@@ -519,14 +529,22 @@ pub struct Browser {
     details_new: Cell<bool>,
     details_timer: Cell<bool>,
     cache: RefCell<Cache>,
+    /// Up to which row pictures were asked for before they are on screen.
+    ahead: Cell<usize>,
     own: RefCell<HashMap<Arc<[u16]>, (i32, u8)>>,
-    own_pending: RefCell<HashSet<Arc<[u16]>>>,
+    /// Being looked up, with the row to draw again.
+    own_pending: RefCell<HashMap<Arc<[u16]>, usize>>,
     service: Service,
     ops: ops::Ops,
     watcher: RefCell<Option<Watcher>>,
     /// Of what is pinned to Quick access.
     quick_watcher: RefCell<Option<Watcher>>,
     reload_due: Cell<bool>,
+    minimized: Cell<bool>,
+    /// Something changed meanwhile.
+    missed: Cell<bool>,
+    /// The folder last read before it was opened.
+    read_ahead: RefCell<Vec<u16>>,
     restore: RefCell<Option<Restore>>,
     /// A folder just made, to be named once it shows up.
     name_new: RefCell<Option<Box<[u16]>>>,
@@ -800,6 +818,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
             details_new: Cell::new(false),
             details_timer: Cell::new(false),
             cache: RefCell::default(),
+            ahead: Cell::new(0),
             own: RefCell::default(),
             own_pending: RefCell::default(),
             service: Service::start(pipe.to_string(), move |answer| service_post(Event::Service(answer))),
@@ -807,6 +826,9 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
             watcher: RefCell::new(None),
             quick_watcher: RefCell::new(None),
             reload_due: Cell::new(false),
+            minimized: Cell::new(false),
+            missed: Cell::new(false),
+            read_ahead: RefCell::default(),
             restore: RefCell::new(None),
             name_new: RefCell::new(None),
             before: RefCell::new(None),
@@ -1078,6 +1100,10 @@ impl Browser {
             self.service.ask(Ask::Rest);
             self.cache.borrow_mut().pending.clear();
             self.own_pending.borrow_mut().clear();
+            if self.own.borrow().len() > MAX_OWN {
+                self.own.borrow_mut().clear();
+            }
+            self.read_ahead.borrow_mut().clear();
             *self.restore.borrow_mut() =
                 Some(Restore { selected: select.iter().cloned().collect(), focused: select, top: None });
             self.clear_search();
@@ -1094,6 +1120,7 @@ impl Browser {
                     }
                 }
             }
+            self.details.hurry(self.sort.get().0.is_detail());
             let title = z(&wide(&location.name()));
             SetWindowTextW(self.window, title.as_ptr());
             let cue = z(&wide(&format!("Search {}", location.name())));
@@ -1148,6 +1175,8 @@ impl Browser {
         let settings = self.settings.get();
         let (column, descending) = self.sort.get();
         let post = poster(self.window);
+        let generation = self.generation.get();
+        let service = self.service.clone();
         std::thread::spawn(move || {
             unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
             let result = match &location {
@@ -1162,7 +1191,19 @@ impl Browser {
                         message.split(" (os error").next().unwrap_or(&message).to_string()
                     }),
             };
+            // Asked for here, right after the rows are on their way, sizes are there by the time
+            // those are drawn for the first time.
+            let sizes = match (&location, &result) {
+                (Location::Folder(folder), Ok(all)) => {
+                    let names = all.iter().filter(|e| e.is_dir()).map(|e| e.name.clone()).collect();
+                    Some(Ask::Sizes { generation, folder: folder.clone(), names })
+                }
+                _ => None,
+            };
             post(Event::Listed { load, location, result, keep });
+            if let Some(ask) = sizes {
+                service.ask(ask);
+            }
         });
     }
 
@@ -1243,7 +1284,7 @@ impl Browser {
             }
             if !keep && let Location::Folder(p) = &location {
                 let remembered = with_store(|s| s.recall(p)).is_some();
-                let pictures = entries.iter().filter(|e| places::is_picture_or_video(e)).count();
+                let pictures = entries.iter().filter(|e| e.visual).count();
                 // Folders of pictures show them, as Explorer does.
                 if !remembered && pictures >= 4 && pictures * 10 >= entries.len() * 6 {
                     self.set_mode(Mode::Large, false);
@@ -1265,8 +1306,8 @@ impl Browser {
             if !keep || changed_place {
                 self.watch(&location);
             }
-            self.ask_sizes();
-            self.prefetch();
+            self.ahead.set(0);
+            self.prefetch(0);
             self.ask_all_details();
         }
     }
@@ -1367,8 +1408,12 @@ impl Browser {
                     }
                 }
                 Event::Changed { generation } => {
-                    if generation == self.generation.get() && !self.reload_due.replace(true) {
-                        SetTimer(self.window, TIMER_RELOAD, RELOAD_MS, None);
+                    if generation != self.generation.get() {
+                    } else if self.minimized.get() {
+                        self.missed.set(true);
+                    } else if !self.reload_due.replace(true) {
+                        let ms = RELOAD_MS.max((self.entries.borrow().len() / ITEMS_PER_MS) as u32);
+                        SetTimer(self.window, TIMER_RELOAD, ms, None);
                     }
                 }
                 Event::Picture(done) => self.picture_done(done),
@@ -1408,20 +1453,24 @@ impl Browser {
                         return;
                     }
                     let by_name: HashMap<Box<[u16]>, Option<crate::space::Sum>> = names.into_iter().zip(sums).collect();
+                    // Something is written all the time, mostly too little to see.
                     let mut changed = false;
+                    let first = self.entries.borrow().iter().all(|e| e.sum.is_none());
+                    let shown = |sum: Option<crate::space::Sum>| sum.map(|s| list::byte_size(s.size));
                     for e in self.entries.borrow_mut().iter_mut() {
                         if let Some(&sum) = by_name.get(&e.name)
                             && e.sum != sum
                         {
+                            changed |= shown(e.sum) != shown(sum);
                             e.sum = sum;
-                            changed = true;
                         }
                     }
                     if changed {
                         if self.sort.get().0 == Column::Size && !self.searching.get() {
-                            self.resort();
+                            // Only then to what is selected; later the list stays where it is.
+                            if first { self.resort() } else { self.resort_in_place() }
                         } else {
-                            InvalidateRect(self.list, null(), 0);
+                            self.redraw_columns(|c| c == Column::Size);
                         }
                         self.selection_changed();
                     }
@@ -1486,18 +1535,27 @@ impl Browser {
                     if generation != self.generation.get() {
                         return;
                     }
+                    let row = self.cache.borrow_mut().pending.remove(&key);
+                    let shared = matches!(key, pictures::Key::Icon(..));
                     self.cache.borrow_mut().put(key, picture);
+                    // Many files have the same icon. One made ahead is not on screen yet.
+                    match row {
+                        _ if shared => _ = InvalidateRect(self.list, null(), 0),
+                        Some(row) => self.redraw(row),
+                        None => {}
+                    }
                 }
                 Done::Own(generation, path, icon, overlay) => {
                     if generation != self.generation.get() {
                         return;
                     }
-                    self.own_pending.borrow_mut().remove(&path);
+                    let row = self.own_pending.borrow_mut().remove(&path);
                     self.own.borrow_mut().insert(path, (icon, overlay));
+                    if let Some(row) = row {
+                        self.redraw(row);
+                    }
                 }
             }
-            // Many arrive together; the list draws them all at once.
-            InvalidateRect(self.list, null(), 0);
         }
     }
 
@@ -2195,8 +2253,12 @@ unsafe extern "system" fn list_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        if message == WM_DESTROY {
-            ops::stop_drops(window);
+        match message {
+            WM_DESTROY => ops::stop_drops(window),
+            WM_LBUTTONDOWN if wparam & WITH_CTRL_OR_SHIFT == 0 => {
+                with(GetParent(window), |b| b.pressed(lparam as i16 as i32, (lparam >> 16) as i16 as i32));
+            }
+            _ => {}
         }
         DefSubclassProc(window, message, wparam, lparam)
     }
@@ -2236,7 +2298,21 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 return 0;
             }
             WM_SIZE => {
-                with(window, |b| b.layout());
+                with(window, |b| match wparam as u32 {
+                    SIZE_MINIMIZED => {
+                        b.minimized.set(true);
+                        b.service.ask(Ask::Rest);
+                    }
+                    _ => {
+                        b.layout();
+                        let back = b.minimized.replace(false);
+                        if b.missed.replace(false) {
+                            b.reload();
+                        } else if back {
+                            b.ask_sizes();
+                        }
+                    }
+                });
                 return 0;
             }
             WM_DPICHANGED => {
@@ -2442,6 +2518,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 RemoveClipboardFormatListener(window);
                 WINDOWS.with(|w| w.borrow_mut().retain(|&x| x != window));
                 if !is_open() {
+                    KNOWN.with(|k| *k.borrow_mut() = HashMap::new());
                     let main = MAIN.with(|m| m.get());
                     if !main.is_null() {
                         PostMessageW(main, super::WM_USAGE_CLOSED, 0, 0);

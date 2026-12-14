@@ -5,7 +5,8 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -20,6 +21,8 @@ use crate::com::Object;
 const IIMAGE_FACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
 const FACTORY_GET_IMAGE: usize = 3;
 const THREADS: usize = 3;
+/// A thread with nothing to do for this long ends.
+const IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -84,22 +87,31 @@ struct Queue {
     /// Thumbnails Windows has to make, after everything else.
     slow: Vec<Job>,
     generation: u64,
+    threads: usize,
+    busy: usize,
     quit: bool,
 }
 
+type Shared = (Mutex<Queue>, Condvar);
+
 pub struct Pictures {
-    shared: Arc<(Mutex<Queue>, Condvar)>,
+    shared: Arc<Shared>,
+    deliver: Arc<dyn Fn(Done) + Send + Sync>,
 }
 
 impl Pictures {
     pub fn start(deliver: impl Fn(Done) + Send + Sync + 'static) -> Self {
-        let shared: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
-        let deliver = Arc::new(deliver);
-        for _ in 0..THREADS {
-            let (shared, deliver) = (shared.clone(), deliver.clone());
+        Self { shared: Arc::default(), deliver: Arc::new(deliver) }
+    }
+
+    /// Has enough threads for what is asked for, which end by themselves later.
+    fn wake(&self, mut q: MutexGuard<Queue>) {
+        while q.threads < (q.jobs.len() + q.slow.len() + q.busy).min(THREADS) {
+            q.threads += 1;
+            let (shared, deliver) = (self.shared.clone(), self.deliver.clone());
             std::thread::spawn(move || work(&shared, &*deliver));
         }
-        Self { shared }
+        self.shared.1.notify_all();
     }
 
     /// Forgets what was asked for before.
@@ -114,7 +126,7 @@ impl Pictures {
         let mut q = self.shared.0.lock().unwrap();
         if job.generation == q.generation {
             q.jobs.push(job);
-            self.shared.1.notify_one();
+            self.wake(q);
         }
     }
 
@@ -122,15 +134,12 @@ impl Pictures {
     pub fn ask_later(&self, jobs: impl IntoIterator<Item = Job>) {
         let mut q = self.shared.0.lock().unwrap();
         let generation = q.generation;
-        let before = q.slow.len();
         // Behind whatever is there already, which is wanted sooner.
         let mut later: Vec<Job> = jobs.into_iter().filter(|j| j.generation == generation).collect();
         later.reverse();
         later.append(&mut q.slow);
         q.slow = later;
-        if q.slow.len() > before {
-            self.shared.1.notify_all();
-        }
+        self.wake(q);
     }
 }
 
@@ -141,49 +150,56 @@ impl Drop for Pictures {
     }
 }
 
-fn work(shared: &(Mutex<Queue>, Condvar), deliver: &(dyn Fn(Done) + Send + Sync)) {
-    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-    loop {
-        let (job, slow) = {
-            let mut q = shared.0.lock().unwrap();
-            loop {
-                if q.quit {
-                    unsafe { CoUninitialize() };
-                    return;
-                }
-                if let Some(j) = q.jobs.pop() {
-                    break (j, false);
-                }
-                if let Some(j) = q.slow.pop() {
-                    break (j, true);
-                }
-                q = shared.1.wait(q).unwrap();
-            }
-        };
-        let current = || shared.0.lock().unwrap().generation == job.generation;
-        if !current() {
-            continue;
+/// Waits for the next picture to make, and whether Windows may take long for it; `None` once the
+/// thread is to end.
+fn next(shared: &Shared) -> Option<(Job, bool)> {
+    let mut q = shared.0.lock().unwrap();
+    while !q.quit {
+        let found = q.jobs.pop().map(|j| (j, false));
+        if let Some(found) = found.or_else(|| q.slow.pop().map(|j| (j, true))) {
+            q.busy += 1;
+            return Some(found);
         }
-        match job.kind {
-            Kind::Own => {
-                let (icon, overlay) = unsafe { own_icon(&job.path) };
-                deliver(Done::Own(job.generation, job.path.clone(), icon, overlay));
-            }
-            Kind::Icon => {
-                let picture = unsafe { image(&job.path, job.size, SIIGBF_ICONONLY) };
-                deliver(Done::Picture(job.generation, job.key, picture));
-            }
-            Kind::Thumbnail => {
-                let flags = SIIGBF_THUMBNAILONLY | if slow { 0 } else { SIIGBF_INCACHEONLY };
-                match unsafe { image(&job.path, job.size, flags) } {
-                    Some(p) => deliver(Done::Picture(job.generation, job.key, Some(p))),
-                    None if !slow => {
-                        let mut q = shared.0.lock().unwrap();
-                        q.slow.push(job);
-                        shared.1.notify_one();
-                    }
-                    None => deliver(Done::Picture(job.generation, job.key, None)),
+        let (after, waited) = shared.1.wait_timeout(q, IDLE).unwrap();
+        q = after;
+        if waited.timed_out() && q.jobs.is_empty() && q.slow.is_empty() {
+            break;
+        }
+    }
+    q.threads -= 1;
+    None
+}
+
+fn work(shared: &Shared, deliver: &(dyn Fn(Done) + Send + Sync)) {
+    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    while let Some((job, slow)) = next(shared) {
+        if shared.0.lock().unwrap().generation == job.generation {
+            make(job, slow, shared, deliver);
+        }
+        shared.0.lock().unwrap().busy -= 1;
+    }
+    unsafe { CoUninitialize() };
+}
+
+fn make(job: Job, slow: bool, shared: &Shared, deliver: &(dyn Fn(Done) + Send + Sync)) {
+    match job.kind {
+        Kind::Own => {
+            let (icon, overlay) = unsafe { own_icon(&job.path) };
+            deliver(Done::Own(job.generation, job.path.clone(), icon, overlay));
+        }
+        Kind::Icon => {
+            let picture = unsafe { image(&job.path, job.size, SIIGBF_ICONONLY) };
+            deliver(Done::Picture(job.generation, job.key, picture));
+        }
+        Kind::Thumbnail => {
+            let flags = SIIGBF_THUMBNAILONLY | if slow { 0 } else { SIIGBF_INCACHEONLY };
+            match unsafe { image(&job.path, job.size, flags) } {
+                Some(p) => deliver(Done::Picture(job.generation, job.key, Some(p))),
+                None if !slow => {
+                    shared.0.lock().unwrap().slow.push(job);
+                    shared.1.notify_one();
                 }
+                None => deliver(Done::Picture(job.generation, job.key, None)),
             }
         }
     }

@@ -216,6 +216,9 @@ pub struct Entry {
     pub overlay: u8,
     /// How much of the name to show: without an extension that is not shown.
     pub shown: u16,
+    /// A picture or a video.
+    pub visual: bool,
+    pub reader: Reader,
     /// Of folders, everything in them, once known.
     pub sum: Option<Sum>,
     /// Of drives: capacity and free space.
@@ -383,6 +386,62 @@ pub fn has_folders(folder: &[u16], settings: Settings) -> bool {
         }
         FindClose(find);
         found
+    }
+}
+
+/// What Windows can read from inside the files of a type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reader {
+    #[default]
+    None,
+    /// Who made it and which version it is, as for fonts too.
+    Program,
+    Picture,
+    Any,
+}
+
+impl Reader {
+    /// Whether files may have a value for a column at all.
+    pub fn gives(self, column: Column) -> bool {
+        let timed = matches!(
+            column,
+            Column::Length
+                | Column::MediaCreated
+                | Column::Artists
+                | Column::Album
+                | Column::Year
+                | Column::Genre
+                | Column::Bitrate
+                | Column::FrameRate
+        );
+        match self {
+            Reader::None => false,
+            Reader::Program => !timed && !matches!(column, Column::Dimensions | Column::Taken | Column::Camera),
+            Reader::Picture => !timed,
+            Reader::Any => true,
+        }
+    }
+}
+
+/// Has Windows read what is in a folder, so that opening it next does not wait for the disk.
+pub fn read_ahead(folder: &[u16]) {
+    /// A bigger one takes longer than a double click anyway.
+    const MOST: usize = 5000;
+    let pattern = for_windows(&join(folder, &[b'*' as u16]));
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let find = FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut data).cast(),
+            FindExSearchNameMatch,
+            null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        );
+        if find != INVALID_HANDLE_VALUE {
+            let _ = (0..MOST).take_while(|_| FindNextFileW(find, &mut data) != 0).count();
+            FindClose(find);
+        }
     }
 }
 

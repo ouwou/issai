@@ -1,15 +1,22 @@
 //! Values from inside files, such as how long a video is, read through Windows' property system
 //! on threads of their own. Rows that are on screen are read first, then the rest of the folder,
 //! so that sorting by them does not wait for one file after another as in Explorer.
+//!
+//! Opening files keeps a slow disk busy just when the next folder is to be read, so it starts only
+//! once a folder stays open, with few files at a time unless the list is sorted by such a value.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::PROPERTYKEY;
 use windows_sys::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+};
 use windows_sys::Win32::UI::Shell::PropertiesSystem::{
     GPS_BESTEFFORT, PDFF_DEFAULT, PSFormatForDisplayAlloc, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
 };
@@ -21,6 +28,15 @@ use crate::com::Object;
 const IPROPERTY_STORE: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
 /// Its method that reads one value.
 const GET_VALUE: usize = 5;
+
+/// How long a folder is open before files on screen are read.
+const SETTLED: Duration = Duration::from_millis(150);
+/// The same for the rest of the folder, read one by one when nothing else wants the disk.
+const QUIET: Duration = Duration::from_millis(1500);
+/// Most files on screen read at once.
+const FEW: usize = 3;
+/// A thread with nothing to do for this long ends.
+const IDLE: Duration = Duration::from_secs(5);
 
 pub struct Job {
     pub generation: u64,
@@ -40,48 +56,114 @@ pub struct Done {
     pub last: bool,
 }
 
-#[derive(Default)]
 struct Queue {
     /// On screen, the last first.
     now: Vec<Job>,
     /// The rest of the folder.
     later: Vec<Job>,
     generation: u64,
+    /// When the folder was opened.
+    since: Instant,
+    /// The list is sorted by such a value, so all are wanted at once.
+    hurry: bool,
+    threads: usize,
     /// Being read at this moment.
     busy: usize,
     quit: bool,
 }
 
+impl Queue {
+    /// What to read next, and whether that can wait for everything else on the computer.
+    fn next(&mut self) -> Option<(Job, bool)> {
+        if self.hurry {
+            return self.now.pop().or_else(|| self.later.pop()).map(|j| (j, false));
+        }
+        let open = self.since.elapsed();
+        if open >= SETTLED
+            && let Some(j) = self.now.pop()
+        {
+            return Some((j, false));
+        }
+        (open >= QUIET && self.busy == 0).then(|| self.later.pop()).flatten().map(|j| (j, true))
+    }
+
+    /// How long until there may be something to read, unless more is asked for.
+    fn rest(&self) -> Option<Duration> {
+        let due = match () {
+            _ if !self.now.is_empty() => SETTLED,
+            _ if !self.later.is_empty() && self.busy == 0 => QUIET,
+            _ => return None,
+        };
+        Some(due.saturating_sub(self.since.elapsed()).max(Duration::from_millis(1)))
+    }
+
+    fn wanted_threads(&self) -> usize {
+        match self.hurry {
+            // Mostly waiting for the disk and for each type's reader, so several at once.
+            true => {
+                let most = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+                (self.now.len() + self.later.len() + self.busy).min(most)
+            }
+            false => (self.now.len() + self.busy).min(FEW).max(!self.later.is_empty() as usize),
+        }
+    }
+}
+
+type Shared = (Mutex<Queue>, Condvar);
+
 pub struct Details {
-    shared: Arc<(Mutex<Queue>, Condvar)>,
+    shared: Arc<Shared>,
+    deliver: Arc<dyn Fn(Done) + Send + Sync>,
 }
 
 impl Details {
     pub fn start(deliver: impl Fn(Done) + Send + Sync + 'static) -> Self {
-        let shared: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
-        let deliver = Arc::new(deliver);
-        // Reading is mostly waiting for the disk and for each type's reader, so several at once.
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
-        for _ in 0..threads {
-            let (shared, deliver) = (shared.clone(), deliver.clone());
-            std::thread::spawn(move || work(&shared, &*deliver));
-        }
-        Self { shared }
+        let queue = Queue {
+            now: Vec::new(),
+            later: Vec::new(),
+            generation: 0,
+            since: Instant::now(),
+            hurry: false,
+            threads: 0,
+            busy: 0,
+            quit: false,
+        };
+        Self { shared: Arc::new((Mutex::new(queue), Condvar::new())), deliver: Arc::new(deliver) }
     }
 
-    /// Forgets what was asked for before.
+    /// Has enough threads for what is asked for, which end by themselves later.
+    fn wake(&self, mut q: MutexGuard<Queue>) {
+        while q.threads < q.wanted_threads() {
+            q.threads += 1;
+            let (shared, deliver) = (self.shared.clone(), self.deliver.clone());
+            std::thread::spawn(move || work(&shared, &*deliver));
+        }
+        self.shared.1.notify_all();
+    }
+
+    /// Forgets what was asked for before, as another folder is opened.
     pub fn restart(&self, generation: u64) {
         let mut q = self.shared.0.lock().unwrap();
         q.generation = generation;
+        q.since = Instant::now();
         q.now.clear();
         q.later.clear();
+    }
+
+    /// Whether the list is sorted by such a value.
+    pub fn hurry(&self, on: bool) {
+        let mut q = self.shared.0.lock().unwrap();
+        if q.hurry != on {
+            q.hurry = on;
+            self.wake(q);
+        }
     }
 
     pub fn ask(&self, job: Job) {
         let mut q = self.shared.0.lock().unwrap();
         if job.generation == q.generation {
             q.now.push(job);
-            self.shared.1.notify_one();
+            self.wake(q);
         }
     }
 
@@ -93,13 +175,13 @@ impl Details {
         jobs.reverse();
         jobs.append(&mut q.later);
         q.later = jobs;
-        self.shared.1.notify_all();
+        self.wake(q);
     }
 
-    /// How many are still to be read.
+    /// How many are still to be read before the list is in order.
     pub fn waiting(&self) -> usize {
         let q = self.shared.0.lock().unwrap();
-        q.now.len() + q.later.len() + q.busy
+        if q.hurry { q.now.len() + q.later.len() + q.busy } else { 0 }
     }
 }
 
@@ -110,27 +192,45 @@ impl Drop for Details {
     }
 }
 
-fn work(shared: &(Mutex<Queue>, Condvar), deliver: &(dyn Fn(Done) + Send + Sync)) {
+/// Waits for the next file to read; `None` once the thread is to end.
+fn next(shared: &Shared) -> Option<(Job, bool)> {
+    let mut q = shared.0.lock().unwrap();
+    loop {
+        if q.quit {
+            q.threads -= 1;
+            return None;
+        }
+        if let Some(found) = q.next() {
+            q.busy += 1;
+            return Some(found);
+        }
+        let rest = q.rest();
+        let (after, waited) = shared.1.wait_timeout(q, rest.unwrap_or(IDLE)).unwrap();
+        q = after;
+        if rest.is_none() && waited.timed_out() && q.rest().is_none() {
+            q.threads -= 1;
+            return None;
+        }
+    }
+}
+
+fn work(shared: &Shared, deliver: &(dyn Fn(Done) + Send + Sync)) {
     unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     let mut keys = Keys::default();
-    loop {
-        let job = {
-            let mut q = shared.0.lock().unwrap();
-            loop {
-                if q.quit {
-                    drop(q);
-                    unsafe { CoUninitialize() };
-                    return;
-                }
-                if let Some(j) = q.now.pop().or_else(|| q.later.pop()) {
-                    q.busy += 1;
-                    break j;
-                }
-                q = shared.1.wait(q).unwrap();
-            }
-        };
+    while let Some((job, can_wait)) = next(shared) {
         let current = shared.0.lock().unwrap().generation == job.generation;
-        let values = if current { unsafe { read(&job.path, &job.columns, &mut keys) } } else { Vec::new() };
+        let mut values = Vec::new();
+        if current {
+            unsafe {
+                if can_wait {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                }
+                values = read(&job.path, &job.columns, &mut keys);
+                if can_wait {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                }
+            }
+        }
         let last = {
             let mut q = shared.0.lock().unwrap();
             q.busy -= 1;
@@ -140,6 +240,7 @@ fn work(shared: &(Mutex<Queue>, Condvar), deliver: &(dyn Fn(Done) + Send + Sync)
             deliver(Done { generation: job.generation, path: job.path, modified: job.modified, values, last });
         }
     }
+    unsafe { CoUninitialize() };
 }
 
 /// The property system's keys by name, looked up once.
@@ -262,6 +363,39 @@ fn plain(text: &[u16]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_once_a_folder_stays_open() {
+        let (sender, done) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let details = Details::start(move |d: Done| sender.lock().unwrap().send((d.generation, d.modified)).unwrap());
+        let threads = || details.shared.0.lock().unwrap().threads;
+        let job = |generation, modified| Job {
+            generation,
+            path: z(&wide(r"C:\surely\not\here.mp4")).into(),
+            modified,
+            columns: vec![Column::Length],
+        };
+        assert_eq!(threads(), 0);
+        let started = Instant::now();
+        details.restart(1);
+        details.ask(job(1, 0));
+        details.restart(2);
+        details.ask_later((1..=9).map(|n| job(2, n)).collect());
+        assert_eq!(threads(), 1);
+        details.ask(job(2, 10));
+        // On screen first, and nothing of the folder before.
+        assert_eq!(done.recv_timeout(Duration::from_secs(10)).unwrap(), (2, 10));
+        assert!(started.elapsed() >= SETTLED);
+        assert_eq!(done.try_recv().ok(), None);
+        // Sorted by one of them, without waiting for the rest.
+        details.hurry(true);
+        let rest: std::collections::HashSet<_> =
+            (0..9).map(|_| done.recv_timeout(Duration::from_secs(10)).unwrap().1).collect();
+        assert_eq!(rest.len(), 9);
+        details.hurry(false);
+        assert_eq!(done.try_recv().ok(), None);
+    }
 
     #[test]
     fn reads_values_from_inside_files() {

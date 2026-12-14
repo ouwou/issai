@@ -46,11 +46,11 @@ fn default_width(c: Column) -> i32 {
     }
 }
 
-/// Whether values are read from inside it: not folders, and not files only in the cloud, which
-/// reading would download.
-fn has_details(e: &Entry) -> bool {
+/// Whether a column's value is read from inside it: not from folders, not from files whose type
+/// has none, and not from files only in the cloud, which reading would download.
+fn has_detail(e: &Entry, column: Column) -> bool {
     const RECALL: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    !e.is_dir() && e.attributes & RECALL == 0
+    !e.is_dir() && e.attributes & RECALL == 0 && e.reader.gives(column)
 }
 
 /// Like Explorer's, such as "1.45 GB".
@@ -146,13 +146,14 @@ impl Browser {
             if old != mode {
                 self.pictures.restart(self.generation.get());
                 self.cache.borrow_mut().pending.clear();
+                self.ahead.set(0);
                 if let Some(f) = self.focused() {
                     SendMessageW(self.list, LVM_ENSUREVISIBLE, f, 0);
                 }
             }
             if remember {
                 self.remember_view();
-                self.prefetch();
+                self.prefetch(0);
             }
             InvalidateRect(self.list, null(), 1);
         }
@@ -259,11 +260,9 @@ impl Browser {
             let by_name: HashMap<Box<[u16]>, usize> = {
                 let wanted: std::collections::HashSet<&Box<[u16]>> =
                     restore.selected.iter().chain(restore.focused.iter()).collect();
-                (0..count)
-                    .filter_map(|r| self.entry(r, |e| e.name.clone()))
-                    .enumerate()
-                    .filter(|(_, n)| wanted.contains(n))
-                    .map(|(r, n)| (n, r))
+                let rows = if wanted.is_empty() { 0 } else { count };
+                (0..rows)
+                    .filter_map(|r| self.entry(r, |e| wanted.contains(&e.name).then(|| (e.name.clone(), r))).flatten())
                     .collect()
             };
             for name in &restore.selected {
@@ -330,7 +329,7 @@ impl Browser {
 
     /// For values that arrived: in order again, staying where the list is scrolled to, rather
     /// than following a row that moves.
-    unsafe fn resort_in_place(&self) {
+    pub(super) unsafe fn resort_in_place(&self) {
         unsafe {
             *self.restore.borrow_mut() =
                 Some(Restore { selected: self.selected_names(), focused: self.focused_name(), top: self.top_index() });
@@ -346,6 +345,7 @@ impl Browser {
         let (now, was) = self.sort.get();
         let descending = descending.unwrap_or(if column == now { !was } else { column.starts_descending() });
         self.sort.set((column, descending));
+        self.details.hurry(column.is_detail());
         unsafe { self.resort() };
         self.remember_view();
     }
@@ -446,6 +446,10 @@ impl Browser {
             match code {
                 LVN_GETDISPINFOW => {
                     self.display(&mut (*(header as *mut NMLVDISPINFOW)).item);
+                    Some(0)
+                }
+                LVN_ODCACHEHINT => {
+                    self.prefetch((*(header as *const NMLVCACHEHINT)).iTo.max(0) as usize);
                     Some(0)
                 }
                 LVN_ODFINDITEMW => Some(self.find(&*(header as *const NMLVFINDITEMW))),
@@ -560,7 +564,7 @@ impl Browser {
                         Some(&(i, o)) if i >= 0 => (i, o),
                         Some(_) => (e.icon, 0),
                         None => {
-                            self.ask_own(p.clone());
+                            self.ask_own(p.clone(), row);
                             (e.icon, 0)
                         }
                     },
@@ -584,8 +588,8 @@ impl Browser {
         }
     }
 
-    fn ask_own(&self, path: Arc<[u16]>) {
-        if self.own_pending.borrow_mut().insert(path.clone()) {
+    fn ask_own(&self, path: Arc<[u16]>, row: usize) {
+        if self.own_pending.borrow_mut().insert(path.clone(), row).is_none() {
             let key = Key::Icon(-1, 0);
             self.pictures.ask(Job { generation: self.generation.get(), kind: Kind::Own, path, size: 16, key });
         }
@@ -665,13 +669,13 @@ impl Browser {
                             break 'drawn true;
                         }
                         Some(None) => {}
-                        None if !cache.pending.contains(&key) => {
+                        None => {
                             drop(cache);
-                            self.cache.borrow_mut().pending.insert(key.clone());
-                            let job = Job { generation, kind: Kind::Thumbnail, path: path.clone(), size: px, key };
-                            self.pictures.ask(job);
+                            if self.cache.borrow_mut().pending.insert(key.clone(), row).is_none() {
+                                let job = Job { generation, kind: Kind::Thumbnail, path: path.clone(), size: px, key };
+                                self.pictures.ask(job);
+                            }
                         }
-                        None => {}
                     }
                 }
                 let index = if own {
@@ -679,7 +683,7 @@ impl Browser {
                         Some(&(i, _)) if i >= 0 => i,
                         Some(_) => icon,
                         None => {
-                            self.ask_own(path.clone());
+                            self.ask_own(path.clone(), row);
                             icon
                         }
                     }
@@ -694,9 +698,9 @@ impl Browser {
                         true
                     }
                     found => {
-                        if found.is_none() && !cache.pending.contains(&key) {
+                        if found.is_none() && !cache.pending.contains_key(&key) {
                             drop(cache);
-                            self.cache.borrow_mut().pending.insert(key.clone());
+                            self.cache.borrow_mut().pending.insert(key.clone(), row);
                             self.pictures.ask(Job { generation, kind: Kind::Icon, path: path.clone(), size: px, key });
                         }
                         false
@@ -716,20 +720,27 @@ impl Browser {
     }
 
     /// Asks for the pictures of what is not on screen yet, for scrolling without waiting.
-    pub(super) fn prefetch(&self) {
+    /// Asks for the pictures that follow the last row on screen.
+    pub(super) fn prefetch(&self, shown: usize) {
         let mode = self.mode.get();
         if !mode.is_big() {
             return;
         }
         let px = self.scaled(mode.size());
-        let room = (PICTURE_BUDGET / (px * px * 4) as usize / 2).min(3000);
+        let room = (PICTURE_BUDGET / (px * px * 4) as usize / 2).min(PICTURES_AHEAD);
+        // Not a few for every step of scrolling.
+        let (from, to) = (self.ahead.get().max(shown), shown + room);
+        if to < from + room / 2 {
+            return;
+        }
+        self.ahead.set(to);
         let listed = self.listed.borrow().folder().map(<[u16]>::to_vec).unwrap_or_default();
         let generation = self.generation.get();
-        let count = self.rows.borrow().len().min(room);
+        let count = self.rows.borrow().len().min(to);
         let mut jobs = Vec::new();
         {
             let cache = self.cache.borrow();
-            for row in 0..count {
+            for row in from..count {
                 self.entry(row, |e| {
                     if e.is_dir() || e.own_icon {
                         return;
@@ -1033,6 +1044,48 @@ impl Browser {
     // ---- values from inside files
 
     /// The columns of them shown.
+    /// Draws one row again.
+    pub(super) fn redraw(&self, row: usize) {
+        unsafe { SendMessageW(self.list, LVM_REDRAWITEMS, row, row as LPARAM) };
+    }
+
+    /// Draws only some columns again, where the list has them.
+    pub(super) fn redraw_columns(&self, which: impl Fn(Column) -> bool) {
+        unsafe {
+            if self.mode.get() != Mode::Details {
+                InvalidateRect(self.list, null(), 0);
+                return;
+            }
+            let header = SendMessageW(self.list, LVM_GETHEADER, 0, 0) as HWND;
+            let mut all: RECT = std::mem::zeroed();
+            GetClientRect(self.list, &mut all);
+            let scrolled = GetScrollPos(self.list, SB_HORZ);
+            for (i, _) in self.columns.borrow().iter().enumerate().filter(|(_, c)| which(**c)) {
+                let mut r: RECT = std::mem::zeroed();
+                SendMessageW(header, HDM_GETITEMRECT, i, &mut r as *mut _ as LPARAM);
+                let r = RECT { left: r.left - scrolled, top: r.bottom, right: r.right - scrolled, bottom: all.bottom };
+                InvalidateRect(self.list, &r, 0);
+            }
+        }
+    }
+
+    /// The mouse went down on the list. On a folder that may be the first half of a double click,
+    /// and the disk gets a head start.
+    pub(super) fn pressed(&self, x: i32, y: i32) {
+        unsafe {
+            let mut hit: LVHITTESTINFO = std::mem::zeroed();
+            hit.pt = POINT { x, y };
+            let row = SendMessageW(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as LPARAM);
+            let Ok(row) = usize::try_from(row) else { return };
+            if self.entry(row, Entry::is_dir) != Some(true) {
+                return;
+            }
+            let Some(path) = self.row_path(row).filter(|p| *p != *self.read_ahead.borrow()) else { return };
+            *self.read_ahead.borrow_mut() = path.clone();
+            std::thread::spawn(move || listing::read_ahead(&path));
+        }
+    }
+
     fn detail_columns(&self) -> Vec<Column> {
         self.columns.borrow().iter().copied().filter(|c| c.is_detail()).collect()
     }
@@ -1052,7 +1105,7 @@ impl Browser {
 
     /// What a cell shows, asking for it if it is not known yet.
     fn detail_text(&self, e: &Entry, listed: &[u16], c: Column) -> Vec<u16> {
-        if !has_details(e) {
+        if !has_detail(e, c) {
             return Vec::new();
         }
         let path = e.path(listed);
@@ -1066,7 +1119,7 @@ impl Browser {
         }
         // On screen: ahead of the rest of the folder, even if that already asked for it.
         if self.details_urgent.borrow_mut().insert(path.clone().into()) {
-            let columns = self.detail_columns();
+            let columns: Vec<Column> = self.detail_columns().into_iter().filter(|&c| has_detail(e, c)).collect();
             let missing = self.missing_details(&path, e.modified, &columns);
             let wanted = if missing.is_empty() { columns } else { missing };
             let job = self.detail_job(&path, e.modified, wanted);
@@ -1082,18 +1135,20 @@ impl Browser {
             return;
         }
         let listed = self.listed.borrow().folder().map(<[u16]>::to_vec).unwrap_or_default();
-        let paths: Vec<(Vec<u16>, u64)> = {
+        let paths: Vec<(Vec<u16>, u64, Vec<Column>)> = {
             let rows = self.rows.borrow();
             let all = if self.searching.get() { self.found.borrow() } else { self.entries.borrow() };
             rows.iter()
                 .filter_map(|&i| all.get(i as usize))
-                .filter(|e| has_details(e))
-                .map(|e| (e.path(&listed), e.modified))
+                .filter_map(|e| {
+                    let wanted: Vec<Column> = columns.iter().copied().filter(|&c| has_detail(e, c)).collect();
+                    (!wanted.is_empty()).then(|| (e.path(&listed), e.modified, wanted))
+                })
                 .collect()
         };
         let jobs: Vec<details::Job> = paths
             .into_iter()
-            .filter_map(|(path, modified)| {
+            .filter_map(|(path, modified, columns)| {
                 let missing = self.missing_details(&path, modified, &columns);
                 (!missing.is_empty()).then(|| self.detail_job(&path, modified, missing))
             })
@@ -1116,6 +1171,10 @@ impl Browser {
         }
         let path: Box<[u16]> = done.path[..done.path.len().saturating_sub(1)].into();
         let bits = done.values.iter().fold(0, |b, (c, _)| b | c.bit());
+        // What is out of sight changes nothing that is shown, unless the order.
+        if self.sort.get().0.is_detail() || self.details_urgent.borrow().contains(&path) {
+            self.details_new.set(true);
+        }
         if let Some(pending) = self.details_pending.borrow_mut().get_mut(&path) {
             *pending &= !bits;
         }
@@ -1136,10 +1195,9 @@ impl Browser {
                 }
             }
         });
-        self.details_new.set(true);
         if done.last {
             self.show_details();
-        } else if !self.details_timer.replace(true) {
+        } else if self.details_new.get() && !self.details_timer.replace(true) {
             // Sorting again is more than painting, and moves rows: not as often.
             let ms = if self.sort.get().0.is_detail() { 400 } else { 100 };
             unsafe { SetTimer(self.window, TIMER_DETAILS, ms, None) };
@@ -1156,7 +1214,7 @@ impl Browser {
             if self.sort.get().0.is_detail() {
                 self.resort_in_place();
             } else {
-                InvalidateRect(self.list, null(), 0);
+                self.redraw_columns(Column::is_detail);
             }
             self.selection_changed();
         }
@@ -1172,7 +1230,7 @@ impl Browser {
         KNOWN.with(|k| {
             let k = k.borrow();
             listing::sort_by_detail(entries, descending, &|e| {
-                if !has_details(e) {
+                if !has_detail(e, column) {
                     return None;
                 }
                 let known = k.get(&*e.path(listed)).filter(|k| k.modified == e.modified)?;
@@ -1287,7 +1345,12 @@ impl Browser {
     unsafe fn background_menu(&self, x: i32, y: i32) {
         unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_POPUP, self.view_items() as usize, z(&wide("&View")).as_ptr());
+            let folder = self.current_folder();
+            let shell = folder.as_ref().and_then(|f| explorer::background(&z(f)).ok());
+            if let Some(m) = &shell {
+                let _ = m.fill(menu, 0, false);
+                remove_unfilled(menu);
+            }
             let sort = CreatePopupMenu();
             let (now, descending) = self.sort.get();
             let columns = self.columns.borrow().clone();
@@ -1303,17 +1366,20 @@ impl Browser {
             AppendMenuW(sort, MF_STRING, C_DESCENDING as usize, z(&wide("D&escending")).as_ptr());
             let chosen = if descending { C_DESCENDING } else { C_ASCENDING } as u32;
             CheckMenuRadioItem(sort, chosen, chosen, chosen, MF_BYCOMMAND);
-            AppendMenuW(menu, MF_POPUP, sort as usize, z(&wide("S&ort by")).as_ptr());
-            AppendMenuW(menu, MF_STRING, C_REFRESH as usize, z(&wide("R&efresh")).as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let folder = self.current_folder();
-            let shell = folder.as_ref().and_then(|f| explorer::background(&z(f)).ok());
+            // Added last, because other programs put theirs wherever they like.
+            for (i, (kind, what, title)) in [
+                (MF_POPUP, self.view_items() as usize, "&View"),
+                (MF_POPUP, sort as usize, "S&ort by"),
+                (MF_STRING, C_REFRESH as usize, "R&efresh"),
+                (MF_SEPARATOR, 0, ""),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                InsertMenuW(menu, i as u32, MF_BYPOSITION | kind, what, z(&wide(title)).as_ptr());
+            }
             let id = match &shell {
-                Some(m) => {
-                    let position = GetMenuItemCount(menu) as u32;
-                    let _ = m.fill(menu, position, false);
-                    m.track(menu, x, y, self.window)
-                }
+                Some(m) => m.track(menu, x, y, self.window),
                 None => TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, self.window, null()) as u32,
             };
             DestroyMenu(menu);
@@ -1347,6 +1413,28 @@ pub(super) unsafe fn remove_verbs(menu: HMENU, m: &explorer::Menu, verbs: &[&str
                 DeleteMenu(menu, i as u32, MF_BYPOSITION);
             }
             i -= 1;
+        }
+    }
+}
+
+/// Takes out the submenus in a menu for empty space that Windows only fills in for Explorer itself.
+/// Those have a single entry without a title until then. Also separators that separate nothing.
+unsafe fn remove_unfilled(menu: HMENU) {
+    unsafe {
+        for i in (0..GetMenuItemCount(menu)).rev() {
+            let sub = GetSubMenu(menu, i);
+            if !sub.is_null() && GetMenuItemCount(sub) == 1 && GetMenuStringW(sub, 0, null_mut(), 0, MF_BYPOSITION) == 0
+            {
+                DeleteMenu(menu, i as u32, MF_BYPOSITION);
+            }
+        }
+        // For a submenu, the same part of the state is how many entries it has.
+        let is_separator =
+            |i: i32| GetSubMenu(menu, i).is_null() && GetMenuState(menu, i as u32, MF_BYPOSITION) & MF_SEPARATOR != 0;
+        for i in (0..GetMenuItemCount(menu)).rev() {
+            if is_separator(i) && (i == 0 || is_separator(i - 1)) {
+                DeleteMenu(menu, i as u32, MF_BYPOSITION);
+            }
         }
     }
 }

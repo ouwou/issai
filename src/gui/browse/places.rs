@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use windows_sys::Win32::Globalization::SetThreadUILanguage;
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -13,10 +14,22 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOVABLE;
 use windows_sys::Win32::UI::Shell::*;
 
-use super::listing::{Entry, Settings, extension, text, wide, z};
+use super::listing::{Entry, Reader, Settings, extension, text, wide, z};
+use crate::registry::{Key, Root};
 
 /// Types whose files each have an icon of their own.
 const OWN_ICONS: [&str; 11] = ["exe", "ico", "lnk", "url", "cur", "ani", "scr", "msc", "cpl", "appref-ms", "website"];
+
+/// Windows' own readers of types that issai asks little of, by class.
+const READERS: [(&str, Reader); 7] = [
+    ("{66742402-F9B9-11D1-A202-0000F81FEDEE}", Reader::Program),
+    ("{A38B883C-1682-497E-97B0-0A3A9E801682}", Reader::Picture),
+    ("{3DBEE9A1-C471-4B95-BBCA-F39310064458}", Reader::Picture),
+    ("{00021401-0000-0000-C000-000000000046}", Reader::None),
+    ("{FBF23B40-E3F0-101B-8488-00AA003E56F8}", Reader::None),
+    ("{E82A2D71-5B2F-43A0-97B8-81BE15854DE8}", Reader::None),
+    ("{0AFCCBA6-BF90-4A4E-8482-0AC960981F5B}", Reader::Program),
+];
 
 /// Folders mostly of these are shown with big pictures.
 const PICTURES: [&str; 22] = [
@@ -31,6 +44,9 @@ struct Type {
     icon: i32,
     /// Windows knows the type, so its extension is hidden when Explorer hides those.
     known: bool,
+    own_icon: bool,
+    visual: bool,
+    reader: Reader,
 }
 
 fn types() -> &'static Mutex<HashMap<Vec<u16>, Type>> {
@@ -67,34 +83,67 @@ fn of_type(extension: &[u16]) -> Type {
         return t.clone();
     }
     let dir = extension == b"\\".map(|b| b as u16);
-    let t = unsafe {
-        let (sample, attributes) = if dir {
-            (wide("folder"), FILE_ATTRIBUTE_DIRECTORY)
-        } else {
-            let mut s = wide("x.");
-            s.extend_from_slice(extension);
-            (s, FILE_ATTRIBUTE_NORMAL)
+    let ext = text(extension);
+    let known = dir || (!ext.is_empty() && unsafe { is_registered(extension) });
+    let (icon, named) = if known || ext.is_empty() || is_chosen(&ext) {
+        let (sample, attributes) = match dir {
+            true => (wide("folder"), FILE_ATTRIBUTE_DIRECTORY),
+            false => (wide(&format!("x.{ext}")), FILE_ATTRIBUTE_NORMAL),
         };
-        let known = dir || (!extension.is_empty() && is_registered(extension));
         let flags = SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
-        let icon = file_info(&sample, attributes, flags).map_or(0, |i| i.iIcon);
-        // Asked apart: together with the icon, Windows leaves the name out.
-        let named = english(|| file_info(&sample, attributes, SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME));
-        let mut kind = named.as_ref().map(type_name).unwrap_or_default();
-        if dir {
-            kind = wide("File folder");
-        } else if !known || kind.is_empty() {
-            // As Explorer names them, whatever language Windows would fall back to.
-            kind = if extension.is_empty() {
-                wide("File")
-            } else {
-                wide(&format!("{} File", text(extension).to_uppercase()))
+        unsafe {
+            // Fails while another thread has Windows make its list of icons, just after the start.
+            let ask = |n| {
+                if n > 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                file_info(&sample, attributes, flags)
             };
+            let icon = (0..20).find_map(ask).map_or(0, |i| i.iIcon);
+            // Asked apart: together with the icon, Windows leaves the name out.
+            let named = || file_info(&sample, attributes, SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME);
+            (icon, if known && !dir { english(named).as_ref().map(type_name).unwrap_or_default() } else { Vec::new() })
         }
-        Type { kind: kind.into(), icon, known }
+    } else {
+        // Nobody knows many types, whose files look like one without.
+        (of_type(&[]).icon, Vec::new())
+    };
+    // As Explorer names them, whatever language Windows would fall back to.
+    let kind = match () {
+        _ if dir => wide("File folder"),
+        _ if !named.is_empty() => named,
+        _ if ext.is_empty() => wide("File"),
+        _ => wide(&format!("{} File", ext.to_uppercase())),
+    };
+    let t = Type {
+        kind: kind.into(),
+        icon,
+        known,
+        own_icon: OWN_ICONS.contains(&&*ext),
+        visual: PICTURES.contains(&&*ext) || VIDEOS.contains(&&*ext),
+        reader: if dir || ext.is_empty() { Reader::None } else { reader(&ext) },
     };
     types().lock().unwrap().insert(extension.to_vec(), t.clone());
     t
+}
+
+/// What Windows has to read values from inside files of a type. Most types have nothing, so that
+/// opening their files would be for nothing.
+fn reader(extension: &str) -> Reader {
+    const HANDLERS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers";
+    let key = Key::open(Root::Machine, &format!(r"{HANDLERS}\.{extension}"));
+    match key.ok().and_then(|k| k.text("")) {
+        Some(class) => {
+            READERS.iter().find(|(c, _)| c.eq_ignore_ascii_case(&class)).map_or(Reader::Any, |&(_, reader)| reader)
+        }
+        None => Reader::None,
+    }
+}
+
+/// Whether someone chose a program for a type that nothing else knows.
+fn is_chosen(extension: &str) -> bool {
+    const CHOICES: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts";
+    Key::open(Root::User, &format!(r"{CHOICES}\.{extension}\UserChoice")).is_ok()
 }
 
 unsafe fn is_registered(extension: &[u16]) -> bool {
@@ -124,8 +173,9 @@ pub fn describe(e: &mut Entry, settings: Settings) {
     let t = of_type(&ext);
     e.kind = t.kind;
     e.icon = t.icon;
-    let ext_text = text(&ext);
-    e.own_icon = OWN_ICONS.contains(&ext_text.as_str());
+    e.own_icon = t.own_icon;
+    e.visual = t.visual;
+    e.reader = t.reader;
     if !settings.extensions && t.known && !ext.is_empty() {
         e.shown = (e.name.len() - ext.len() - 1).min(u16::MAX as usize) as u16;
     }
@@ -133,11 +183,6 @@ pub fn describe(e: &mut Entry, settings: Settings) {
 
 pub fn folder_icon() -> i32 {
     of_type(&wide("\\")).icon
-}
-
-pub fn is_picture_or_video(e: &Entry) -> bool {
-    let ext = text(&extension(&e.name));
-    PICTURES.contains(&ext.as_str()) || VIDEOS.contains(&ext.as_str())
 }
 
 // ---- places
@@ -398,6 +443,7 @@ pub fn own_icon(path: &[u16]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::listing::Column;
     use super::*;
 
     #[test]
@@ -413,6 +459,21 @@ mod tests {
         assert!(!txt.is_empty() && shown == "a", "{txt} {shown}");
         assert_eq!(kind("a.zzqq"), ("ZZQQ File".into(), "a.zzqq".into()));
         assert_eq!(kind("noext"), ("File".into(), "noext".into()));
+        for ext in ["zzqq", "txt", "dll", "mp4"] {
+            let there = unsafe {
+                let flags = SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
+                file_info(&wide(&format!("x.{ext}")), FILE_ATTRIBUTE_NORMAL, flags).unwrap().iIcon
+            };
+            assert_eq!(of_type(&wide(ext)).icon, there, "{ext}");
+        }
+        let read = |name: &str, c: Column| {
+            let mut e = Entry { name: wide(name).into(), shown: name.len() as u16, ..Default::default() };
+            describe(&mut e, Settings::default());
+            e.reader.gives(c)
+        };
+        assert!(read("a.mp4", Column::Length) && read("a.MP3", Column::Length) && read("a.jpg", Column::Dimensions));
+        assert!(read("a.dll", Column::FileVersion) && !read("a.dll", Column::Length));
+        assert!(!read("a.jpg", Column::Length) && !read("a.zzqq", Column::Title) && !read("noext", Column::Length));
         let mut dir =
             Entry { name: wide("x.txt").into(), attributes: FILE_ATTRIBUTE_DIRECTORY, shown: 5, ..Default::default() };
         describe(&mut dir, Settings::default());
