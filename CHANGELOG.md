@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0
+
+- Every window has the same look now: one row of things to click at the top, the same lists, bars,
+  tabs and colors, and more room for what it shows. Nothing was taken away.
+- The cat at the top left of every window leads to the others, as do Ctrl+1 to Ctrl+5, and to the
+  options. The menus of Search are behind the ··· button on the right, and Alt shows them as a bar,
+  which View > Menu Bar keeps there.
+- Disk Usage writes names and sizes on its map, with softer colors.
+- Columns share out the width of the window until you change one.
+- Where issai's service is not running, the windows say so, with a button to start it.
+- The options are in groups.
+
 ## 0.7.0
 
 - issai can add to Windows' own Explorer, if you turn it on in Tools > Options: the size of every
