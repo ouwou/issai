@@ -34,6 +34,10 @@ pub struct Config {
     pub ctrl_shift_esc: bool,
     /// Alt+Space opens the Quick Launcher.
     pub launcher: bool,
+    /// Ctrl+F in Windows Explorer searches with issai.
+    pub ctrl_f: bool,
+    /// Windows Explorer shows how big folders are.
+    pub folder_sizes: bool,
     pub theme: super::theme::Choice,
     /// Whether to ask GitHub once a day for a newer version.
     pub updates: bool,
@@ -64,6 +68,9 @@ impl Default for Config {
             win_e: false,
             ctrl_shift_esc: false,
             launcher: false,
+            // Nor is another program changed.
+            ctrl_f: false,
+            folder_sizes: false,
             theme: super::theme::Choice::System,
             // Nothing goes over the network unless asked.
             updates: false,
@@ -128,6 +135,8 @@ impl Config {
                 "win_e" => c.win_e = yes,
                 "ctrl_shift_esc" => c.ctrl_shift_esc = yes,
                 "launcher" => c.launcher = yes,
+                "ctrl_f" => c.ctrl_f = yes,
+                "folder_sizes" => c.folder_sizes = yes,
                 "theme" => c.theme = super::theme::Choice::from_code(value).unwrap_or_default(),
                 _ => {}
             }
@@ -160,6 +169,8 @@ impl Config {
             ("win_e", self.win_e),
             ("ctrl_shift_esc", self.ctrl_shift_esc),
             ("launcher", self.launcher),
+            ("ctrl_f", self.ctrl_f),
+            ("folder_sizes", self.folder_sizes),
         ] {
             out += &format!("{key}={}\n", value as u8);
         }
@@ -189,6 +200,8 @@ mod tests {
             win_e: true,
             ctrl_shift_esc: true,
             launcher: true,
+            ctrl_f: true,
+            folder_sizes: true,
             theme: crate::gui::theme::Choice::Dark,
             updates: true,
             update_checked: 1_800_000_000,
@@ -219,6 +232,7 @@ mod tests {
         let read = Config::parse(text);
         assert_eq!(read, old);
         assert!(!read.updates && !read.win_s && !read.win_e && !read.ctrl_shift_esc && !read.launcher);
+        assert!(!read.ctrl_f && !read.folder_sizes);
         assert_eq!(Config::parse(&read.format()), old);
     }
 

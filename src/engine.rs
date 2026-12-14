@@ -530,9 +530,7 @@ impl Engine {
         let fresh = records.iter().map(|&r| Ok((r, read(vol, r)?))).collect::<io::Result<Vec<_>>>()?;
         let mut state = live.shared.state.write().unwrap();
         let before = history::before(&state, &fresh, time);
-        for (record, file) in fresh {
-            state.apply(record, file);
-        }
+        crate::space::apply(&live.shared, &mut state, fresh);
         if !before.is_empty() {
             live.shared.history.lock().unwrap().record(&state, before);
         }

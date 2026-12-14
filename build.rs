@@ -31,8 +31,13 @@ fn find_programs() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     // From target/release/build/issai-.../out.
     let built = Path::new(&out_dir).ancestors().nth(3).unwrap();
-    for (name, variable) in [("issai.exe", "ISSAI_EXE"), ("issai-gui.exe", "ISSAI_GUI_EXE")] {
-        let program = built.join(name);
+    // That one has a profile of its own.
+    let library = built.with_file_name("explorer").join("issai_explorer.dll");
+    for (program, variable) in [
+        (built.join("issai.exe"), "ISSAI_EXE"),
+        (built.join("issai-gui.exe"), "ISSAI_GUI_EXE"),
+        (library, "ISSAI_EXPLORER_DLL"),
+    ] {
         assert!(program.exists(), "{} must be built before issai-setup", program.display());
         println!("cargo:rustc-env={variable}={}", program.display());
         println!("cargo:rerun-if-changed={}", program.display());

@@ -1,0 +1,45 @@
+[package]
+name = "issai-explorer"
+version = "0.6.1"
+edition = "2024"
+rust-version = "1.90"
+description = "The part of issai that runs inside Windows Explorer"
+license = "MIT"
+publish = false
+
+[lib]
+name = "issai_explorer"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Asks a service that was started for testing.
+dev = []
+
+[dependencies]
+issai = { path = ".." }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Only for the examples.
+[dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_System_ProcessStatus",
+    "Win32_System_StationsAndDesktops",
+    "Win32_UI_HiDpi",
+] }

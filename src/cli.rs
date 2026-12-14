@@ -188,9 +188,9 @@ fn install_and_restart(args: &[String]) -> ExitCode {
 
 fn install() -> io::Result<()> {
     let program = std::env::current_exe()?;
-    let window = program.with_file_name("issai-gui.exe");
-    let window = window.exists().then_some(Program::File(window));
-    for problem in service::install(&Program::File(program), window.as_ref())? {
+    let beside = |name: &str| Some(program.with_file_name(name)).filter(|p| p.exists()).map(Program::File);
+    let (window, library) = (beside("issai-gui.exe"), beside(crate::gui::integrate::arrive::LIBRARY));
+    for problem in service::install(&Program::File(program), window.as_ref(), library.as_ref())? {
         println!("{problem}");
     }
     println!("installed and running from {}", service::program_dir()?.display());
@@ -207,6 +207,8 @@ fn uninstall(args: &[String]) -> ExitCode {
             println!("if issai was added to Claude Code, remove it there with: claude mcp remove --scope user issai");
         } else {
             mcp::connect(false);
+            // Again, as the one who gave the rights may be someone else.
+            crate::gui::integrate::remove();
         }
     }
     code

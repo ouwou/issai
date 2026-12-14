@@ -31,7 +31,7 @@ pub mod policy;
 pub mod processes;
 pub mod query;
 pub mod regex;
-mod registry;
+pub mod registry;
 pub mod reserve;
 pub mod results;
 pub mod scan;

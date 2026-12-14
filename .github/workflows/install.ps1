@@ -20,6 +20,9 @@ foreach ($round in 'installs', 'updates') {
         $same = (Get-FileHash "$dir\$name").Hash -eq (Get-FileHash "target\release\$name").Hash
         Confirm-That "$name is the one that was built" $same
     }
+    $libraries = @(Get-ChildItem "$dir\issai-explorer*.dll")
+    $same = $libraries.Count -eq 1 -and (Get-FileHash $libraries[0]).Hash -eq (Get-FileHash target\explorer\issai_explorer.dll).Hash
+    Confirm-That 'the part for Windows Explorer is the one that was built' $same
     Confirm-That 'it is in the Start menu' (Test-Path $link)
     Confirm-That 'it is listed under Apps' ((Get-ItemProperty $app).DisplayName -eq 'issai')
 }
@@ -47,5 +50,5 @@ Confirm-That 'it is no longer under Apps' (-not (Test-Path $app))
 Confirm-That 'it is no longer in the Start menu' (-not (Test-Path $link))
 Confirm-That 'the saved indexes are gone' (-not (Test-Path $data))
 # The uninstaller cannot delete itself while it runs; Windows does on the next start.
-Confirm-That 'the programs are gone' (-not (Test-Path "$dir\issai*.exe"))
+Confirm-That 'the programs are gone' (-not (Test-Path "$dir\issai*"))
 exit 0

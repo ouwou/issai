@@ -42,6 +42,7 @@ const OP_STAMP: u8 = 10;
 const OP_SIZES: u8 = 11;
 const OP_DISK: u8 = 12;
 const OP_HISTORY: u8 = 13;
+const OP_FOLDERS: u8 = 14;
 /// Most items of a listing, nodes of a map, and so on, which keeps replies within bounds.
 pub const MAX_ITEMS: u32 = 100_000;
 
@@ -490,6 +491,15 @@ impl Session {
                     put_sum(&mut out, &size.unwrap_or_default());
                 }
             }
+            OP_FOLDERS => {
+                let mut folders = space::folders(&catalog.volumes(), &r.text()?).map_err(io::Error::other)?;
+                folders.truncate(MAX_ITEMS as usize);
+                put_count(&mut out, folders.len());
+                for (name, sum) in &folders {
+                    put_bytes(&mut out, name);
+                    put_sum(&mut out, sum);
+                }
+            }
             OP_DISK => {
                 let all = self.sampler.disk()?;
                 put_count(&mut out, all.len());
@@ -734,6 +744,15 @@ impl Client {
         Ok(all)
     }
 
+    /// Totals of all the folders directly in `folder`, by name.
+    pub fn folders(&mut self, folder: &str) -> io::Result<Vec<(Vec<u8>, Sum)>> {
+        let mut body = Vec::new();
+        put_bytes(&mut body, folder.as_bytes());
+        let reply = self.request(OP_FOLDERS, &body)?;
+        let mut r = Reader(&reply);
+        (0..r.u32()?).map(|_| Ok((r.bytes()?.to_vec(), r.sum()?))).collect()
+    }
+
     /// What is directly in a folder, biggest first.
     pub fn list(&mut self, path: &str, measure: Measure, limit: u32) -> io::Result<Listing> {
         let mut body = vec![measure as u8];
@@ -888,6 +907,9 @@ mod tests {
         assert_eq!(c.sizes("K:\\dir", &[b"\xD0\x9F".to_vec()]).unwrap(), [None]);
         assert!(c.sizes("Q:\\", &[b"x".to_vec()]).is_err());
         assert_eq!(c.sizes("K:\\", &[]).unwrap(), []);
+        let all = c.folders("K:\\").unwrap();
+        assert_eq!(all.iter().find(|f| f.0 == b"dir").map(|f| f.1), Some(dir));
+        assert!(c.folders("Q:\\").is_err());
     }
 
     #[test]

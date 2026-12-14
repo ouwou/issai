@@ -50,7 +50,6 @@ pub struct Value {
 }
 
 impl Value {
-    #[cfg(test)]
     pub fn text(text: &str) -> Self {
         Self { kind: REG_SZ, data: wide(text).into_iter().flat_map(u16::to_le_bytes).collect() }
     }
@@ -225,6 +224,14 @@ impl Key {
 pub fn delete_if_empty(root: Root, path: &str) {
     if Key::open(root, path).and_then(|k| k.counts()).is_ok_and(|c| c == (0, 0)) {
         unsafe { RegDeleteKeyW(root.key(), wide(path).as_ptr()) };
+    }
+}
+
+/// Deletes a key with all that is in it. It does not have to be there.
+pub fn delete_tree(root: Root, path: &str) -> io::Result<()> {
+    match unsafe { RegDeleteTreeW(root.key(), wide(path).as_ptr()) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        status => check(status),
     }
 }
 

@@ -102,6 +102,11 @@ fn high_contrast() -> bool {
     }
 }
 
+/// Whether Windows' own windows are dark now.
+pub fn is_windows_dark() -> bool {
+    !high_contrast() && system_dark()
+}
+
 /// Dark, as chosen. High contrast always wins, with the colours the user picked for it.
 fn wanted() -> bool {
     !high_contrast()

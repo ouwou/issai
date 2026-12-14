@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::integrate::side;
 use super::text::{Formats, date, to_wide};
 use super::treemap::Layout;
 use super::{TITLE, copy, explorer, popup, shell, show_in_folder, wide};
@@ -172,6 +173,15 @@ struct Usage {
     dragging: Cell<u8>,
 }
 
+impl Drop for Usage {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.font.get());
+            CloseThemeData(self.theme.get());
+        }
+    }
+}
+
 thread_local! {
     static USAGE: OnceCell<Usage> = const { OnceCell::new() };
 }
@@ -188,6 +198,15 @@ pub fn open(pipe: &str, path: Option<&str>, select: Option<&str>, dev: bool, off
         }
         with_usage(|u| u.open(path, select, offscreen));
     }
+}
+
+/// Lets go of everything, if there is a window.
+pub fn close() {
+    with_usage(|u| unsafe { u.close() });
+}
+
+pub fn window() -> Option<HWND> {
+    with_usage(|u| u.window)
 }
 
 pub fn is_visible() -> bool {
@@ -220,16 +239,18 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         let dpi = GetDpiForSystem() as i32;
         let (ex, x) = if offscreen { (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20_000) } else { (0, CW_USEDEFAULT) };
         let title = wide(&format!("Disk Usage - {TITLE}"));
+        let inside = side::host();
+        let style = if inside.is_some() { WS_CHILD } else { WS_OVERLAPPEDWINDOW };
         let window = CreateWindowExW(
             ex,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            style | WS_CLIPCHILDREN,
             x,
             if offscreen { 0 } else { CW_USEDEFAULT },
             1240 * dpi / 96,
             780 * dpi / 96,
-            null_mut(),
+            inside.unwrap_or(null_mut()),
             null_mut(),
             instance,
             null(),
@@ -505,9 +526,7 @@ impl Usage {
             SendMessageW(self.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
 
             let gap = self.scaled(4);
-            let mut edit: RECT = std::mem::zeroed();
-            GetWindowRect(self.drives_box, &mut edit);
-            let bar = (edit.bottom - edit.top).max(self.scaled(24));
+            let bar = super::closed_height(self.drives_box).max(self.scaled(24));
             let (x, w) = (gap, client.right - 2 * gap);
             let drives_width = self.scaled(300).min(w / 3);
             let up_width = self.scaled(48);
@@ -578,7 +597,7 @@ impl Usage {
     unsafe fn open(&self, path: Option<&str>, select: Option<&str>, offscreen: bool) {
         unsafe {
             let was_hidden = IsWindowVisible(self.window) == 0;
-            if offscreen {
+            if offscreen || side::host().is_some() {
                 ShowWindow(self.window, SW_SHOWNOACTIVATE);
             } else {
                 if IsIconic(self.window) != 0 {
@@ -758,7 +777,8 @@ impl Usage {
 
     unsafe fn handle(&self, event: Event) {
         unsafe {
-            if IsWindowVisible(self.window) == 0 {
+            // It was closed meanwhile. Explorer shows what this may be in only once it is filled.
+            if GetWindowLongPtrW(self.window, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
                 return;
             }
             match event {
@@ -1586,7 +1606,7 @@ impl Usage {
 
     unsafe fn tick(&self) {
         unsafe {
-            if IsIconic(self.window) != 0 || IsWindowVisible(self.window) == 0 || !GetCapture().is_null() {
+            if !super::is_showing(self.window) || !GetCapture().is_null() {
                 return;
             }
             if Instant::now() < self.next_refresh.get() {
@@ -1621,6 +1641,7 @@ impl Usage {
         unsafe {
             let wide_path = terminated(&path);
             match id {
+                CMD_OPEN if kind == Kind::Folder && side::open(&wide_path) => {}
                 CMD_OPEN => shell(self.window, &wide_path, null()),
                 CMD_SHOW => show_in_folder(&wide_path),
                 CMD_COPY_PATH => copy(self.window, to_wide(&path)),
@@ -1639,8 +1660,8 @@ impl Usage {
                         folder = parent_of(&path).map(|p| text(&p)).unwrap_or(folder);
                     }
                     if id == CMD_SEARCH {
-                        super::with_app(|a| a.search_for(&format!("in:\"{folder}\" ")));
-                    } else {
+                        super::tell_main(super::COPY_SEARCH, &folder);
+                    } else if !side::show_changes(Some(&folder)) {
                         let pipe = super::with_app(|a| a.pipe.clone()).unwrap_or_default();
                         super::changes::open(&pipe, Some(&folder), self.dev, false);
                     }
@@ -2121,6 +2142,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 });
                 return 0;
             }
+            WM_DPICHANGED_AFTERPARENT => {
+                with_usage(|u| {
+                    u.dpi.set(GetDpiForWindow(window));
+                    u.apply_dpi();
+                });
+                return 0;
+            }
             WM_TIMER if wparam == TIMER => {
                 with_usage(|u| u.tick());
                 return 0;
@@ -2213,6 +2241,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_usage(|u| SetFocus(u.tree));
                 return 0;
             }
+            // It is not a window by itself there.
+            WM_CLOSE if side::host().is_some() => return 0,
             WM_CLOSE => {
                 with_usage(|u| {
                     if u.dev && super::with_app(|a| a.shot.is_some()) == Some(true) {

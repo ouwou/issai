@@ -311,10 +311,40 @@ impl Program {
     }
 }
 
+/// Explorer may keep using the ones before, which go when it is done with them.
+fn install_library(library: &Program, dir: &Path) -> io::Result<()> {
+    use crate::gui::integrate::arrive::{installed_name, is_library};
+    let content = match library {
+        Program::File(source) => fs::read(source)?,
+        Program::Bytes(bytes) => bytes.to_vec(),
+    };
+    let name = installed_name(&content);
+    let target = dir.join(&name);
+    if !fs::read(&target).is_ok_and(|there| there == content) {
+        fs::write(&target, &content).map_err(explain)?;
+    }
+    for entry in fs::read_dir(dir)?.flatten() {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        if is_library(&other)
+            && other != name
+            && fs::remove_file(entry.path()).is_err()
+            && let Some(aside) = move_aside(&entry.path())
+        {
+            remove_later(&aside);
+        }
+    }
+    Ok(())
+}
+
+/// Follows the name of a program that was moved aside, with a number.
+const ASIDE: &str = ".old";
+
 /// Renames a program in use, to a name not taken yet. Where it went, if it could.
 fn move_aside(target: &Path) -> Option<PathBuf> {
     (1..100).find_map(|n| {
-        let aside = target.with_extension(format!("exe.old{n}"));
+        let mut name = target.file_name()?.to_owned();
+        name.push(format!("{ASIDE}{n}"));
+        let aside = target.with_file_name(name);
         (!aside.exists() && fs::rename(target, &aside).is_ok()).then_some(aside)
     })
 }
@@ -332,7 +362,7 @@ fn remove_moved_aside(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.contains(".exe.old") {
+        if [".exe", ".dll"].iter().any(|kind| name.contains(&format!("{kind}{ASIDE}"))) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -340,7 +370,7 @@ fn remove_moved_aside(dir: &Path) {
 
 /// Installs or updates, and starts the service. Returns what did not work although the service
 /// does.
-pub fn install(console: &Program, window: Option<&Program>) -> io::Result<Vec<String>> {
+pub fn install(console: &Program, window: Option<&Program>, library: Option<&Program>) -> io::Result<Vec<String>> {
     let mut problems = Vec::new();
     let manager = manager()?;
     let service = existing(&manager)?;
@@ -365,6 +395,10 @@ pub fn install(console: &Program, window: Option<&Program>) -> io::Result<Vec<St
         if let Err(e) = window.write_when_free(&installed) {
             problems.push(format!("The window was not updated. Close it and install again: {e}"));
         }
+    }
+    // After the window, which has it leave Explorer.
+    if let Some(Err(e)) = library.map(|l| install_library(l, &dir)) {
+        problems.push(format!("What issai adds to Windows Explorer was not updated: {e}"));
     }
     if installed.exists() {
         let made = shortcut::start_menu_path().and_then(|l| shortcut::create(&l, &installed, DISPLAY));
@@ -574,6 +608,7 @@ pub fn uninstall() -> io::Result<()> {
         println!("{problem}");
     }
     gui::tray::start_with_windows(false);
+    gui::integrate::remove();
     if let Some(dir) = gui::config::folder().filter(|d| d.exists()) {
         remove(&dir);
     }
@@ -629,6 +664,37 @@ mod tests {
         remove_moved_aside(&dir);
         let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, vec![OsStr::new("issai.exe").to_owned()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn installs_one_library_next_to_one_in_use() {
+        use crate::gui::integrate::arrive::{LIBRARY, installed_name};
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("issai-libraries-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let names = || {
+            let mut all: Vec<_> =
+                fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        fs::write(dir.join(LIBRARY), b"first").unwrap();
+        fs::write(dir.join("issai.exe"), b"").unwrap();
+        install_library(&Program::Bytes(b"second"), &dir).unwrap();
+        let second = installed_name(b"second");
+        assert_eq!(names(), [second.as_str(), "issai.exe"]);
+        // As Explorer holds it.
+        let running = OpenOptions::new().read(true).share_mode(0x1 | 0x4).open(dir.join(&second)).unwrap();
+        install_library(&Program::Bytes(b"second"), &dir).unwrap();
+        assert_eq!(names(), [second.as_str(), "issai.exe"]);
+        install_library(&Program::Bytes(b"third"), &dir).unwrap();
+        assert_eq!(fs::read(dir.join(installed_name(b"third"))).unwrap(), b"third");
+        assert!(!dir.join(&second).exists());
+        drop(running);
+        remove_moved_aside(&dir);
+        assert_eq!(names(), [installed_name(b"third").as_str(), "issai.exe"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

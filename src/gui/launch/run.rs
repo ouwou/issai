@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::fixed::Command;
 use super::{Action, Launcher, now};
+use crate::gui::integrate::window::Window;
 use crate::gui::{browse_to, changes, copy, quit, search_for, shell, show_in_folder, tasks, usage, wide};
 
 fn apart(what: impl FnOnce() + Send + 'static) {
@@ -73,6 +74,7 @@ impl Launcher {
                 SetForegroundWindow(w);
                 return self.hide(false);
             }
+            let explorer = self.scope.borrow().as_ref().map_or(0, |s| s.window);
             self.hide(true);
             let reveal = control && !shift;
             let verb = if control && shift { "runas" } else { "" };
@@ -89,6 +91,20 @@ impl Launcher {
                         }
                         let verb = wide(verb);
                         shell(null_mut(), &path, if verb.len() > 1 { verb.as_ptr() } else { null() });
+                    });
+                }
+                Action::Found(path, is_folder) => {
+                    let end: Vec<u16> = path.iter().copied().chain([0]).collect();
+                    if control {
+                        return apart(move || shell(null_mut(), &end, null()));
+                    }
+                    apart(move || {
+                        let there = Window::of(explorer as HWND);
+                        let went = there.and_then(|w| if is_folder { w.open(&path) } else { w.reveal(&path) });
+                        // It was closed in the meantime, or does not let itself be told.
+                        if went.is_err() {
+                            show_in_folder(&end);
+                        }
                     });
                 }
                 Action::Setting(page) => start(format!("ms-settings:{page}"), "", ""),

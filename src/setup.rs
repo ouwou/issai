@@ -1,4 +1,4 @@
-//! The program people download. It holds the other two and installs them.
+//! The program people download. It holds the others and installs them.
 
 use std::process::ExitCode;
 use std::ptr::null_mut;
@@ -16,14 +16,14 @@ const QUIET: &str = "/quiet";
 /// Only installs, with the rights that this was started for.
 const ELEVATED: &str = "--elevated";
 
-pub fn run(console: &Program, window: &Program) -> ExitCode {
+pub fn run(console: &Program, window: &Program, library: &Program) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let given = |name: &str| args.iter().any(|a| a == name);
     let (quiet, elevated) = (given(QUIET), given(ELEVATED));
     // Updating closes it; it comes back even when nothing is shown.
     let was_running = !elevated && service::window_running();
     if elevated || admin::is_elevated() {
-        match service::install(console, Some(window)) {
+        match service::install(console, Some(window), Some(library)) {
             Ok(problems) if problems.is_empty() => {}
             Ok(problems) => say(&format!("issai was installed, but:\n\n{}", problems.join("\n")), quiet),
             Err(e) => {

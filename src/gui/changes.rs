@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::integrate::side;
 use super::{TITLE, copy, popup, show_in_folder, theme, usage, wide};
 use crate::history::{Change, Item, Report, clock, now, offset, signed};
 use crate::pipe::Client;
@@ -125,6 +126,14 @@ struct Window {
     problem: RefCell<String>,
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        for font in [&self.font, &self.big] {
+            unsafe { DeleteObject(font.get()) };
+        }
+    }
+}
+
 thread_local! {
     static WINDOW: OnceCell<Window> = const { OnceCell::new() };
 }
@@ -144,7 +153,7 @@ pub fn open(pipe: &str, path: Option<&str>, dev: bool, offscreen: bool) {
             }
             w.refresh();
             SetTimer(w.window, TIMER, REFRESH_MS, None);
-            if offscreen {
+            if offscreen || side::host().is_some() {
                 ShowWindow(w.window, SW_SHOWNOACTIVATE);
                 return;
             }
@@ -153,6 +162,20 @@ pub fn open(pipe: &str, path: Option<&str>, dev: bool, offscreen: bool) {
             SetFocus(w.list);
         });
     }
+}
+
+/// Lets go of everything, if there is a window.
+pub fn close() {
+    with(|w| unsafe {
+        KillTimer(w.window, TIMER);
+        w.picked.set(None);
+        let _ = w.ask.send(None);
+        ShowWindow(w.window, SW_HIDE);
+    });
+}
+
+pub fn window() -> Option<HWND> {
+    with(|w| w.window)
 }
 
 pub fn is_visible() -> bool {
@@ -223,16 +246,18 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
 
         let dpi = GetDpiForSystem() as i32;
         let (ex, x) = if offscreen { (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20_000) } else { (0, CW_USEDEFAULT) };
+        let inside = side::host();
+        let style = if inside.is_some() { WS_CHILD } else { WS_OVERLAPPEDWINDOW };
         let window = CreateWindowExW(
             ex,
             class_name.as_ptr(),
             wide(&format!("What Changed - {TITLE}")).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            style | WS_CLIPCHILDREN,
             x,
             if offscreen { 0 } else { CW_USEDEFAULT },
             1010 * dpi / 96,
             680 * dpi / 96,
-            null_mut(),
+            inside.unwrap_or(null_mut()),
             null_mut(),
             instance,
             null(),
@@ -437,8 +462,7 @@ impl Window {
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(self.status, &mut r);
             let bottom = client.bottom - (r.bottom - r.top);
-            GetWindowRect(self.span_box, &mut r);
-            let bar = (r.bottom - r.top).max(self.scaled(24));
+            let bar = super::closed_height(self.span_box).max(self.scaled(24));
             let gap = self.scaled(4);
             let (span, drives, up) = (self.scaled(170), self.scaled(330).min(client.right / 2), self.scaled(48));
             MoveWindow(self.span_box, gap, gap, span, self.scaled(300), 1);
@@ -902,9 +926,10 @@ impl Window {
                 CMD_USAGE => {
                     let pipe = super::with_app(|a| a.pipe.clone()).unwrap_or_default();
                     let folder = parent_of(&first.path);
-                    match is_folder {
-                        true => usage::open(&pipe, Some(&first.path), None, self.dev, false),
-                        false => usage::open(&pipe, Some(&folder), Some(&first.path), self.dev, false),
+                    let (path, select) =
+                        if is_folder { (&first.path, None) } else { (&folder, Some(first.path.as_str())) };
+                    if !side::show_usage(Some(path), select) {
+                        usage::open(&pipe, Some(path), select, self.dev, false);
                     }
                 }
                 CMD_SHOW => show_in_folder(&wide(&first.path)),
@@ -1046,9 +1071,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 });
                 return 0;
             }
+            WM_DPICHANGED_AFTERPARENT => {
+                with(|w| {
+                    w.dpi.set(GetDpiForWindow(window));
+                    w.apply_dpi();
+                });
+                return 0;
+            }
             WM_TIMER if wparam == TIMER => {
                 with(|w| {
-                    if IsIconic(window) == 0 && Instant::now() >= w.next_refresh.get() {
+                    if super::is_showing(window) && Instant::now() >= w.next_refresh.get() {
                         w.refresh();
                     }
                 });
@@ -1100,13 +1132,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with(|w| SetFocus(w.list));
                 return 0;
             }
+            // It is not a window by itself there.
+            WM_CLOSE if side::host().is_some() => return 0,
             WM_CLOSE => {
-                KillTimer(window, TIMER);
-                with(|w| {
-                    w.picked.set(None);
-                    let _ = w.ask.send(None);
-                });
-                ShowWindow(window, SW_HIDE);
+                close();
                 PostMessageW(super::main_window(), super::WM_USAGE_CLOSED, 0, 0);
                 return 0;
             }

@@ -3,6 +3,9 @@
 //!
 //! The window is made once and only hidden, so that it is there at once. While hidden, nothing
 //! of it runs.
+//!
+//! Over a window of Windows Explorer, Ctrl+F opens the same box for what is in the folder shown
+//! there.
 
 mod apps;
 mod draw;
@@ -34,6 +37,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::browse::pictures::{Done, Job, Key, Kind, Picture, Pictures};
+use super::integrate::{search_in, window};
 use super::{theme, wide};
 use apps::App;
 use files::{File, Files};
@@ -64,6 +68,8 @@ const SUGGESTED: usize = 6;
 
 /// Apps come and go, but not while the box is open.
 const APPS_AGE: Duration = Duration::from_secs(600);
+/// How long Explorer may take to say what it shows. Without an answer, everything is searched.
+const EXPLORER_ANSWERS: Duration = Duration::from_millis(500);
 /// Icons kept, each of a few kilobytes.
 const MOST_ICONS: usize = 300;
 
@@ -78,6 +84,8 @@ enum Action {
     /// By what Windows starts it by, and its program.
     App(String, String),
     File(Vec<u16>),
+    /// A file or a folder to go to in the Explorer window the box is over.
+    Found(Vec<u16>, bool),
     Window(isize),
     Setting(&'static str),
     Command(Command),
@@ -108,6 +116,33 @@ struct Item {
     score: f32,
 }
 
+/// What is searched instead of everything there is.
+struct Scope {
+    /// The window of Explorer that shows the folder.
+    window: isize,
+    /// Empty for This PC and the like, which hold everything.
+    folder: String,
+}
+
+impl Scope {
+    fn cue(&self) -> String {
+        let name = self.folder.trim_end_matches('\\').rsplit('\\').next().unwrap_or_default();
+        if name.is_empty() { "Search all files".into() } else { format!("Search in {name}") }
+    }
+
+    /// Where something is, seen from the folder.
+    fn within<'a>(&self, folder: &'a str) -> &'a str {
+        let start = self.folder.trim_end_matches('\\').len();
+        if start == 0 {
+            return folder;
+        }
+        match folder.get(start..).map(|f| f.trim_start_matches('\\')) {
+            Some("") | None => "In this folder",
+            Some(below) => below,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Look {
     dpi: Cell<i32>,
@@ -133,6 +168,7 @@ struct Launcher {
     memory: RefCell<Memory>,
     files: Files,
     found: RefCell<Vec<File>>,
+    scope: RefCell<Option<Scope>>,
     /// The number of the latest question for files.
     asked: Cell<u64>,
     items: RefCell<Vec<Item>>,
@@ -211,6 +247,29 @@ pub fn toggle() {
     with(|l| unsafe { if IsWindowVisible(l.window) != 0 { l.hide(true) } else { l.show() } });
 }
 
+/// Opens it for what is in the folder that a window of Explorer shows, or closes it again.
+pub fn find_in(explorer: HWND, pipe: &str, dev: bool, offscreen: bool) {
+    if LAUNCHER.with(|l| l.borrow().is_none()) {
+        unsafe { create(pipe, dev, offscreen) };
+    }
+    let open = with(|l| unsafe { IsWindowVisible(l.window) != 0 });
+    if open != Some(false) {
+        with(|l| unsafe { l.hide(true) });
+        return;
+    }
+    let folder = window::ask(explorer, EXPLORER_ANSWERS, |w| unsafe { w.folder() }).flatten();
+    let folder = folder.map(|f| String::from_utf16_lossy(&f)).unwrap_or_default();
+    show_for(explorer, folder);
+}
+
+/// Opens it for what is in a folder, which need not be on screen when trying this out.
+pub fn show_for(explorer: HWND, folder: String) {
+    with(|l| unsafe {
+        *l.scope.borrow_mut() = Some(Scope { window: explorer as isize, folder });
+        l.show();
+    });
+}
+
 fn poster(window: HWND) -> impl Fn(Event) + Clone + Send + Sync + 'static {
     let window = window as isize;
     move |event| unsafe {
@@ -279,6 +338,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) {
             memory: RefCell::new(Memory::load(memory)),
             files,
             found: RefCell::default(),
+            scope: RefCell::default(),
             asked: Cell::new(0),
             items: RefCell::default(),
             chosen: Cell::new(0),
@@ -324,8 +384,6 @@ impl Launcher {
             self.edit.set(edit);
             SetWindowSubclass(edit, Some(edit_proc), 1, 0);
             SendMessageW(edit, EM_LIMITTEXT, 200, 0);
-            let cue = wide("Search apps, windows, files and settings");
-            SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
         }
     }
 
@@ -370,17 +428,29 @@ impl Launcher {
         unsafe {
             let mut at = POINT { x: 0, y: 0 };
             GetCursorPos(&mut at);
-            let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+            let monitor = match &*self.scope.borrow() {
+                Some(s) => MonitorFromWindow(s.window as HWND, MONITOR_DEFAULTTONEAREST),
+                None => MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST),
+            };
             let (mut x, mut y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
             self.set_dpi(x as i32);
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = size_of::<MONITORINFO>() as u32;
             GetMonitorInfoW(monitor, &mut info);
-            let area = info.rcWork;
+            let mut area = info.rcWork;
+            let mut above = 5;
+            if let Some(s) = &*self.scope.borrow() {
+                // In the middle of the window it belongs to, below its buttons and path.
+                let (mut over, mut on_screen) = (area, area);
+                GetWindowRect(s.window as HWND, &mut over);
+                if IntersectRect(&mut on_screen, &over, &area) != 0 {
+                    (area, above) = (on_screen, 4);
+                }
+            }
             let width = self.scaled(WIDTH);
             let left = if self.offscreen { -20_000 } else { area.left + (area.right - area.left - width) / 2 };
-            let top = area.top + (area.bottom - area.top) / 5;
+            let top = area.top + (area.bottom - area.top) / above;
             SetWindowPos(self.window, null_mut(), left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             self.mouse.set((at.x, at.y));
         }
@@ -390,7 +460,14 @@ impl Launcher {
         let start = Instant::now();
         unsafe {
             self.before.set(GetForegroundWindow());
-            *self.open.borrow_mut() = windows::list();
+            let cue = match &*self.scope.borrow() {
+                Some(s) => s.cue(),
+                None => {
+                    *self.open.borrow_mut() = windows::list();
+                    "Search apps, windows, files and settings".into()
+                }
+            };
+            SendMessageW(self.edit.get(), EM_SETCUEBANNER, 1, wide(&cue).as_ptr() as LPARAM);
             self.place();
             SetWindowTextW(self.edit.get(), wide("").as_ptr());
             self.update(false);
@@ -404,7 +481,9 @@ impl Launcher {
             RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         }
         self.took.set(start.elapsed());
-        self.read_apps();
+        if self.scope.borrow().is_none() {
+            self.read_apps();
+        }
     }
 
     /// `back` gives the keyboard to what had it before.
@@ -421,6 +500,7 @@ impl Launcher {
             }
         }
         self.sure.set(None);
+        *self.scope.borrow_mut() = None;
         self.asked.set(self.asked.get() + 1);
         self.files.rest();
         self.found.borrow_mut().clear();
@@ -443,7 +523,9 @@ impl Launcher {
         self.asked.set(self.asked.get() + 1);
         self.moved.set(false);
         self.sure.set(None);
-        if self.files.find(self.asked.get(), &text) {
+        let is_asked =
+            self.files.find(self.asked.get(), &text, self.scope.borrow().as_ref().map(|s| s.folder.as_str()));
+        if is_asked {
             // Those that still fit stay until the new ones come, so that nothing flickers.
             let typed = Typed::new(&text);
             self.found.borrow_mut().retain_mut(|f| {
@@ -466,7 +548,12 @@ impl Launcher {
         let start = Instant::now();
         let text = self.text();
         let kept = if keep { self.items.borrow().get(self.chosen.get()).and_then(|i| i.id) } else { None };
-        let items = if text.trim().is_empty() { self.suggestions() } else { self.matches(&text) };
+        let items = match (&*self.scope.borrow(), text.trim().is_empty()) {
+            (Some(_), true) => Vec::new(),
+            (Some(scope), false) => self.found_in(scope, &text),
+            (None, true) => self.suggestions(),
+            (None, false) => self.matches(&text),
+        };
         let at = kept.and_then(|id| items.iter().position(|i| i.id == Some(id)));
         let at = at.unwrap_or(if keep { self.chosen.get().min(items.len().saturating_sub(1)) } else { 0 });
         self.chosen.set(at);
@@ -502,6 +589,33 @@ impl Launcher {
         all.sort_by(|a, b| b.2.total_cmp(&a.2));
         all.truncate(SUGGESTED);
         all.into_iter().map(|(a, id, score)| app_item(a, id, Vec::new(), score)).collect()
+    }
+
+    /// Only what is in the folder, in the order it was found, and all the rest in issai's window.
+    fn found_in(&self, scope: &Scope, text: &str) -> Vec<Item> {
+        let item = |f: &File| Item {
+            id: None,
+            title: f.name.clone(),
+            marks: f.fit.marks.clone(),
+            about: scope.within(&f.folder).into(),
+            kind: if f.is_dir { "Folder" } else { "File" },
+            icon: Icon::Of(f.path.iter().copied().chain([0]).collect()),
+            action: Action::Found(f.path.clone(), f.is_dir),
+            score: 0.0,
+        };
+        let mut out: Vec<Item> = self.found.borrow().iter().map(item).collect();
+        let text = text.trim();
+        out.push(Item {
+            id: None,
+            title: format!("Show everything with \u{201C}{text}\u{201D}"),
+            marks: Vec::new(),
+            about: "In issai's window".into(),
+            kind: "issai",
+            icon: Icon::Symbol('\u{E721}'),
+            action: Action::Search(search_in(&scope.folder) + text),
+            score: 0.0,
+        });
+        out
     }
 
     fn matches(&self, text: &str) -> Vec<Item> {

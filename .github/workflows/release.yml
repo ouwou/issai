@@ -26,8 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
-      - run: cargo test --release --locked
+      - run: cargo test --workspace --release --locked
       - run: cargo build --release --locked
+      - run: cargo build --profile explorer --locked -p issai-explorer --lib
       - run: cargo build --release --locked --features setup --bin issai-setup
       - run: .github\workflows\install.ps1
       - name: Check the version

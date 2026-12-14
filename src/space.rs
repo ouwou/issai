@@ -11,15 +11,13 @@ use crate::fold;
 use crate::index::{FIRST_OF_NAME, Meta, ROOT_RECORD};
 use crate::query::Query;
 use crate::search::{View, search};
-use crate::state::{Shared, State};
+use crate::state::{FileState, Shared, State};
 
 const NONE: u32 = u32::MAX;
-/// Changed totals are worked out again at most this often...
-const MIN_AGE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
-/// ...and no more often than once per this many times what that takes, to keep the CPU idle.
-const COST_FACTOR: u32 = if cfg!(test) { 0 } else { 20 };
 /// Totals nobody asked for in this long are let go.
 const KEEP: Duration = Duration::from_secs(120);
+/// So few names are looked up one by one.
+const FEW: usize = if cfg!(test) { 3 } else { 8 };
 const MAX_DEPTH: usize = 1024;
 const MAX_EXTENSION: usize = 16;
 
@@ -72,18 +70,22 @@ impl Measure {
     }
 }
 
-/// Totals of every folder of one volume, as it was at one moment.
+/// Totals of every folder of one volume. Adding them up takes a while, so changes to the index are
+/// applied to them as well.
 pub struct Totals {
     epoch: u64,
     seen: u64,
-    built: Instant,
-    took: Duration,
     /// Folder records, ranked to give each a slot.
     folders: Ranked,
+    /// Slots of folders that came later, and of those that something is said to be in although
+    /// they are not there.
+    later: HashMap<u32, u32>,
     /// Slot of each folder's parent, `NONE` for the root and for folders cut off from it.
     parent: Vec<u32>,
     /// Everything inside each folder, at any depth.
     sums: Vec<Sum>,
+    /// Some folders are inside each other, which only adding everything up again can cope with.
+    tangled: bool,
 }
 
 /// What is kept with each volume.
@@ -101,15 +103,12 @@ pub fn expire(volume: &Shared) {
     }
 }
 
-/// The volume's totals, worked out again if they are missing or out of date and not too recent.
+/// The volume's totals, worked out if they are missing or out of date.
 fn totals(volume: &Shared, state: &State) -> Arc<Totals> {
     // Held while building, so that two people asking at once build them once.
     let mut cache = volume.space.lock().unwrap();
     cache.used = Some(Instant::now());
-    if let Some(t) = &cache.totals
-        && t.epoch == state.epoch
-        && (t.seen == state.log.end() || t.built.elapsed() < MIN_AGE.max(t.took * COST_FACTOR))
-    {
+    if let Some(t) = cache.totals.as_ref().filter(|t| t.is_of(state)) {
         return t.clone();
     }
     // The old ones go first, so that both are never held at once.
@@ -117,6 +116,43 @@ fn totals(volume: &Shared, state: &State) -> Arc<Totals> {
     let fresh = Arc::new(Totals::build(state));
     cache.totals = Some(fresh.clone());
     fresh
+}
+
+/// Changes the index, and its totals along with it while someone uses those.
+pub fn apply(volume: &Shared, state: &mut State, changes: Vec<(u32, Option<FileState>)>) {
+    let mut cache = volume.space.lock().unwrap();
+    let mut totals = cache.totals.take().and_then(Arc::into_inner).filter(|t| t.is_of(state) && !t.tangled);
+    for (record, file) in changes {
+        let before = totals.as_ref().and_then(|_| Place::of(state, record));
+        state.apply(record, file);
+        if let Some(t) = &mut totals
+            && !t.change(record, before, Place::of(state, record))
+        {
+            totals = None;
+        }
+    }
+    // Where entries were renumbered, totals are worked out again when next asked for.
+    cache.totals = totals.filter(|t| t.epoch == state.epoch).map(|mut t| {
+        t.seen = state.log.end();
+        Arc::new(t)
+    });
+}
+
+/// Where a file or folder counts, and what it adds there by itself.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    parent: u32,
+    is_dir: bool,
+    sum: Sum,
+}
+
+impl Place {
+    fn of(state: &State, record: u32) -> Option<Self> {
+        let entry = state.entry_of(record).filter(|&e| record != ROOT_RECORD && state.is_live(e))?;
+        let meta = state.meta(entry);
+        let sum = if meta.is_dir { Sum { folders: 1, ..Sum::default() } } else { Sum::file(meta) };
+        Some(Self { parent: state.parent(entry), is_dir: meta.is_dir, sum })
+    }
 }
 
 /// Calls `f` with every live entry and its record, once per file: further hard links are left
@@ -144,7 +180,6 @@ fn is_dir(state: &State, entry: u32) -> bool {
 
 impl Totals {
     fn build(state: &State) -> Self {
-        let start = Instant::now();
         let mut bits = Bits::default();
         bits.set(ROOT_RECORD);
         each_file(state, |entry, record| {
@@ -153,59 +188,120 @@ impl Totals {
             }
         });
         let count = bits.0.iter().map(|w| w.count_ones() as usize).sum();
-        let folders = Ranked::new(bits);
-        let mut parent = vec![NONE; count];
-        let mut sums = vec![Sum::default(); count];
+        let mut t = Self {
+            epoch: state.epoch,
+            seen: state.log.end(),
+            folders: Ranked::new(bits),
+            later: HashMap::new(),
+            parent: vec![NONE; count],
+            sums: vec![Sum::default(); count],
+            tangled: false,
+        };
         each_file(state, |entry, record| {
+            if record == ROOT_RECORD {
+                return;
+            }
             let meta = state.meta(entry);
-            let up = folders.rank(state.parent(entry)).filter(|_| record != ROOT_RECORD);
+            let up = t.slot_or_new(state.parent(entry));
             if meta.is_dir {
-                let Some(slot) = folders.rank(record) else { return };
-                if let Some(up) = up.filter(|&up| up != slot) {
-                    parent[slot as usize] = up;
-                    sums[up as usize].folders += 1;
-                }
-            } else if let Some(up) = up {
-                sums[up as usize].add(&Sum::file(meta));
+                let Some(slot) = t.slot(record) else { return };
+                t.parent[slot as usize] = up;
+                t.sums[up as usize].folders += 1;
+            } else {
+                t.sums[up as usize].add(&Sum::file(meta));
             }
         });
         // Each folder is added to its parent once all of its own subfolders have been. Folders
         // caught in a cycle, as seen mid-update, are left out.
-        let mut pending = vec![0u32; count];
-        for &p in parent.iter().filter(|&&p| p != NONE) {
+        let mut pending = vec![0u32; t.sums.len()];
+        for &p in t.parent.iter().filter(|&&p| p != NONE) {
             pending[p as usize] += 1;
         }
-        let mut ready: Vec<u32> = (0..count as u32).filter(|&s| pending[s as usize] == 0).collect();
+        let mut ready: Vec<u32> = (0..).zip(&pending).filter(|(_, p)| **p == 0).map(|(s, _)| s).collect();
         while let Some(slot) = ready.pop() {
-            let up = parent[slot as usize];
+            let up = t.parent[slot as usize];
             if up == NONE {
                 continue;
             }
-            let inside = sums[slot as usize];
-            sums[up as usize].add(&inside);
+            let inside = t.sums[slot as usize];
+            t.sums[up as usize].add(&inside);
             pending[up as usize] -= 1;
             if pending[up as usize] == 0 {
                 ready.push(up);
             }
         }
-        Self {
-            epoch: state.epoch,
-            seen: state.log.end(),
-            built: Instant::now(),
-            took: start.elapsed(),
-            folders,
-            parent,
-            sums,
-        }
+        t.tangled = pending.iter().any(|&p| p != 0);
+        t
+    }
+
+    fn is_of(&self, state: &State) -> bool {
+        self.epoch == state.epoch && self.seen == state.log.end()
     }
 
     fn slot(&self, record: u32) -> Option<u32> {
-        self.folders.rank(record).filter(|&s| (s as usize) < self.sums.len())
+        self.folders.rank(record).or_else(|| self.later.get(&record).copied())
+    }
+
+    fn slot_or_new(&mut self, record: u32) -> u32 {
+        self.slot(record).unwrap_or_else(|| {
+            let slot = self.sums.len() as u32;
+            self.later.insert(record, slot);
+            self.parent.push(NONE);
+            self.sums.push(Sum::default());
+            slot
+        })
+    }
+
+    /// Moves what a record adds from where it was to where it is now. Returns whether the totals
+    /// are still right.
+    fn change(&mut self, record: u32, before: Option<Place>, after: Option<Place>) -> bool {
+        before == after
+            || (before.is_none_or(|p| self.count(record, p, false))
+                && after.is_none_or(|p| self.count(record, p, true)))
+    }
+
+    /// Adds something to all the folders it is in, or takes it away.
+    fn count(&mut self, record: u32, place: Place, add: bool) -> bool {
+        let up = self.slot_or_new(place.parent);
+        let mut sum = place.sum;
+        let mut folder = NONE;
+        if place.is_dir {
+            folder = self.slot_or_new(record);
+            sum.add(&self.sums[folder as usize]);
+            self.parent[folder as usize] = if add { up } else { NONE };
+        }
+        let mut at = up;
+        for _ in 0..MAX_DEPTH {
+            if at == NONE {
+                return true;
+            }
+            // Inside itself.
+            if at == folder {
+                return false;
+            }
+            let held = &mut self.sums[at as usize];
+            match add {
+                true => held.add(&sum),
+                false => *held = held.without(&sum),
+            }
+            at = self.parent[at as usize];
+        }
+        false
     }
 
     /// Everything inside a folder; nothing for one that is too new to be known.
     fn of(&self, record: u32) -> Sum {
         self.slot(record).map_or_else(Sum::default, |s| self.sums[s as usize])
+    }
+
+    /// The entries of all folders directly in one, and everything inside each.
+    fn folders_in<'a>(&'a self, state: &'a State, record: u32) -> impl Iterator<Item = (u32, Sum)> + 'a {
+        let target = self.slot(record).unwrap_or(NONE);
+        let known = self.parent.len() - self.later.len();
+        let is_in = move |slot: u32| target != NONE && self.parent[slot as usize] == target;
+        let first = (0..known as u32).filter(move |&s| is_in(s)).map(|s| (s, self.folders.select(s)));
+        let later = self.later.iter().map(|(&r, &s)| (s, r)).filter(move |&(s, _)| is_in(s));
+        first.chain(later).filter_map(|(s, r)| Some((state.entry_of(r)?, self.sums[s as usize])))
     }
 
     /// Which slots are `target` or inside it.
@@ -438,19 +534,32 @@ pub fn list(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize)
 
 /// Totals of some folders directly in `folder`, by name, as for a list of what is in it that
 /// someone already has. `None` for names that are not folders, or that the index does not know
-/// yet. Looking each name up keeps this quick in folders of any size.
+/// yet.
 pub fn sizes(volumes: &[Arc<Shared>], folder: &str, names: &[Vec<u8>]) -> Result<Vec<Option<Sum>>, String> {
     let (volume, inner) = locate(volumes, folder)?;
     let state = volume.state.read().unwrap();
     let record = find(&state, &inner).ok_or_else(|| format!("{folder} does not exist"))?;
     let totals = totals(volume, &state);
-    Ok(names
-        .iter()
-        .map(|name| {
-            let entry = child(&state, record, name)?;
-            state.meta(entry).is_dir.then(|| totals.of(state.record_of(entry)))
-        })
-        .collect())
+    // Spelled as on disk, as they normally are, names need no looking up one by one, which takes
+    // a while on a drive with many new files.
+    let known: HashMap<&[u8], Sum> = match names.len() > FEW {
+        true => totals.folders_in(&state, record).map(|(e, sum)| (state.name(e), sum)).collect(),
+        false => HashMap::new(),
+    };
+    let look_up = |name: &Vec<u8>| {
+        let entry = child(&state, record, name)?;
+        state.meta(entry).is_dir.then(|| totals.of(state.record_of(entry)))
+    };
+    Ok(names.iter().map(|name| known.get(name.as_slice()).copied().or_else(|| look_up(name))).collect())
+}
+
+/// Totals of all the folders directly in `folder`, with their names.
+pub fn folders(volumes: &[Arc<Shared>], folder: &str) -> Result<Vec<(Vec<u8>, Sum)>, String> {
+    let (volume, inner) = locate(volumes, folder)?;
+    let state = volume.state.read().unwrap();
+    let record = find(&state, &inner).ok_or_else(|| format!("{folder} does not exist"))?;
+    let totals = totals(volume, &state);
+    Ok(totals.folders_in(&state, record).map(|(e, sum)| (state.name(e).to_vec(), sum)).collect())
 }
 
 pub struct Drive {
@@ -737,7 +846,7 @@ pub fn matches(volumes: &[Arc<Shared>], text: &str, measure: Measure, limit: usi
 mod tests {
     use super::*;
     use crate::index::{Batch, Builder, CLUSTER, Link, usual_allocation};
-    use crate::state::FileState;
+    use crate::state::tests::Rng;
 
     const MB: u64 = 1 << 20;
 
@@ -814,6 +923,20 @@ mod tests {
         assert_eq!(ask("C:\\Music", &["live"]).unwrap()[0].map(|s| s.size), Some(5000));
         assert!(ask("C:\\nope", &["x"]).unwrap_err().contains("does not exist"));
         assert_eq!(ask("C:\\", &[]).unwrap(), []);
+        let all = |folder: &str| {
+            let mut all = folders(&v, folder).unwrap();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all.into_iter().map(|(name, sum)| (String::from_utf8(name).unwrap(), sum.size)).collect::<Vec<_>>()
+        };
+        assert_eq!(all("C:\\"), [("Docs".into(), 3 * MB), ("Music".into(), 6100)]);
+        assert_eq!(all("C:\\Music\\live"), []);
+        // One that is new, and one that is gone.
+        let meta = Meta { size: 0, allocated: 0, is_dir: true, modified: 1 };
+        let new = FileState { meta, links: vec![(21, b"new".to_vec())] };
+        let mut state = v[0].state.write().unwrap();
+        apply(&v[0], &mut state, vec![(50, Some(new)), (22, None)]);
+        drop(state);
+        assert_eq!((all("C:\\"), all("C:\\Music\\live")), (vec![("Music".into(), 6100)], vec![("new".into(), 0)]));
     }
 
     #[test]
@@ -839,6 +962,51 @@ mod tests {
         assert_eq!(names(&all), ["Docs", "Music"]);
         assert_eq!(all.sum.size, 3 * MB + 1000 + 5000 + 100 + MB);
         assert_eq!(list(&v, "C:\\Music\\live", Measure::Size, 9).unwrap().sum.files, 2);
+    }
+
+    /// Everything there is to know about each folder that can be reached.
+    fn all_sums(state: &State, totals: &Totals) -> Vec<(Vec<u8>, Sum)> {
+        let mut out = vec![(Vec::new(), totals.of(ROOT_RECORD))];
+        each_file(state, |e, r| {
+            let path = state.path(e);
+            if is_dir(state, e) && find(state, &String::from_utf8_lossy(&path)) == Some(r) {
+                out.push((path, totals.of(r)));
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn totals_that_follow_changes_are_those_worked_out_anew() {
+        let mut kept = 0;
+        for seed in 1..60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let v = [sample()];
+            list(&v, "C:", Measure::Size, 9).unwrap();
+            for step in 0..60 {
+                let mut changes = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let record = 20 + rng.below(40);
+                    let parent = |rng: &mut Rng| match rng.below(4) {
+                        0 => ROOT_RECORD,
+                        _ => 20 + rng.below(40),
+                    };
+                    let is_dir = rng.below(2) == 0;
+                    let size = if is_dir { 0 } else { rng.below(100_000) as u64 };
+                    let links = 1 + (!is_dir && rng.below(5) == 0) as u32;
+                    let links = (0..links).map(|i| (parent(&mut rng), format!("n{record}-{i}").into_bytes())).collect();
+                    let meta = Meta { size, allocated: usual_allocation(size, CLUSTER), is_dir, modified: step };
+                    changes.push((record, (rng.below(3) > 0).then_some(FileState { meta, links })));
+                }
+                let mut state = v[0].state.write().unwrap();
+                apply(&v[0], &mut state, changes);
+                kept += v[0].space.lock().unwrap().totals.is_some() as u32;
+                let fresh = Totals::build(&state);
+                let followed = totals(&v[0], &state);
+                assert_eq!(all_sums(&state, &followed), all_sums(&state, &fresh), "seed {seed}, step {step}");
+            }
+        }
+        assert!(kept > 300, "only kept {kept} times");
     }
 
     #[test]

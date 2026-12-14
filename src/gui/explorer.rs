@@ -31,7 +31,7 @@ const USER_CANCELLED: HRESULT = 0x800704C7_u32 as i32;
 const COPYENGINE_CANCELLED: HRESULT = 0x80270000_u32 as i32;
 
 // Positions of the methods used in each interface's table.
-const ARRAY_BIND_TO_HANDLER: usize = 3;
+const BIND_TO_HANDLER: usize = 3;
 const OPERATION_SET_FLAGS: usize = 5;
 const OPERATION_SET_OWNER: usize = 9;
 const OPERATION_RENAME_ITEM: usize = 12;
@@ -94,12 +94,7 @@ impl Files {
     }
 
     pub unsafe fn bind(&self, handler: &GUID, interface: &GUID) -> io::Result<Object> {
-        type Bind =
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
-        unsafe {
-            let f: Bind = std::mem::transmute(self.array.method(ARRAY_BIND_TO_HANDLER));
-            Object::from_call(|out| f(self.array.0, null_mut(), handler, interface, out))
-        }
+        unsafe { bind(&self.array, handler, interface) }
     }
 
     /// Fails for files in different folders. (The desktop offers a menu for those, but its
@@ -157,11 +152,24 @@ impl Files {
     }
 }
 
+/// For one item and for an array of them, which have this in the same place.
+unsafe fn bind(items: &Object, handler: &GUID, interface: &GUID) -> io::Result<Object> {
+    type Bind =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    unsafe {
+        let f: Bind = std::mem::transmute(items.method(BIND_TO_HANDLER));
+        Object::from_call(|out| f(items.0, null_mut(), handler, interface, out))
+    }
+}
+
 /// The menu for the empty space in a folder, NUL-terminated: New, Paste and Properties.
 pub unsafe fn background(folder: &[u16]) -> io::Result<Menu> {
     unsafe {
-        let files = Files::new(&[folder.to_vec()])?;
-        Ok(Menu { object: files.bind(&BHID_SFViewObject, &ICONTEXT_MENU)?, folder: folder.to_vec() })
+        let item =
+            Object::from_call(|out| SHCreateItemFromParsingName(folder.as_ptr(), null_mut(), &ISHELL_ITEM, out))?;
+        // Only a folder by itself has one, and no list of files, not even of one.
+        let object = bind(&item, &BHID_SFViewObject, &ICONTEXT_MENU)?;
+        Ok(Menu { object, folder: folder.to_vec() })
     }
 }
 
@@ -237,15 +245,20 @@ impl Menu {
     /// Shows the menu and returns the chosen id, 0 for none.
     pub unsafe fn track(&self, menu: HMENU, x: i32, y: i32, owner: HWND) -> u32 {
         unsafe {
-            let handler = match self.object.query(&ICONTEXT_MENU3) {
-                Ok(o) => Some((o, true)),
-                Err(_) => self.object.query(&ICONTEXT_MENU2).ok().map(|o| (o, false)),
-            };
-            ACTIVE.with(|a| *a.borrow_mut() = handler.map(std::rc::Rc::new));
+            self.activate();
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, null());
             ACTIVE.with(|a| a.borrow_mut().take());
             chosen as u32
         }
+    }
+
+    /// From now on it gets what `forward` is given.
+    unsafe fn activate(&self) {
+        let handler = match unsafe { self.object.query(&ICONTEXT_MENU3) } {
+            Ok(o) => Some((o, true)),
+            Err(_) => unsafe { self.object.query(&ICONTEXT_MENU2) }.ok().map(|o| (o, false)),
+        };
+        ACTIVE.with(|a| *a.borrow_mut() = handler.map(std::rc::Rc::new));
     }
 
     /// Whether the entry with this id is the one for renaming, which is up to whoever shows it.
@@ -549,5 +562,146 @@ mod tests {
                 assert_eq!(left, [false, false, true, true]);
             }
         }
+    }
+
+    #[test]
+    fn offers_the_menu_for_empty_space() {
+        let (base, _) = sample("empty", "a");
+        unsafe {
+            OleInitialize(null());
+            let folder: Vec<u16> = base.to_string_lossy().encode_utf16().chain([0]).collect();
+            let menu = background(&folder).unwrap();
+            let popup = CreatePopupMenu();
+            menu.fill(popup, 0, false).unwrap();
+            let ids =
+                (0..GetMenuItemCount(popup)).map(|i| GetMenuItemID(popup, i)).filter(|i| (FIRST..=LAST).contains(i));
+            let verbs: Vec<String> = ids.map(|i| menu.verb(i)).collect();
+            DestroyMenu(popup);
+            assert!(verbs.iter().any(|v| v == "properties"), "{verbs:?}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, security: *const c_void) -> *mut c_void;
+        fn SetProcessWindowStation(station: *mut c_void) -> i32;
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const c_void,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            security: *const c_void,
+        ) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// Run by hand and alone, as it gives the whole program a clipboard of its own.
+    #[test]
+    #[ignore]
+    fn pastes_into_a_folder() {
+        const ALL: u32 = 0x1000_0000;
+        let (base, paths) = sample("paste", "a");
+        let target = base.join("to");
+        std::fs::create_dir(&target).unwrap();
+        unsafe {
+            let station = CreateWindowStationW(null(), 0, ALL, null());
+            assert!(SetProcessWindowStation(station) != 0, "{}", io::Error::last_os_error());
+            let name: Vec<u16> = "test\0".encode_utf16().collect();
+            let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0, ALL, null());
+            assert!(SetThreadDesktop(desktop) != 0, "{}", io::Error::last_os_error());
+            OleInitialize(null());
+            Files::new(&paths).unwrap().copy().unwrap();
+            let folder: Vec<u16> = target.to_string_lossy().encode_utf16().chain([0]).collect();
+            background(&folder).unwrap().run_verb(null_mut(), "paste").unwrap();
+        }
+        let mut there: Vec<_> = std::fs::read_dir(&target).unwrap().map(|e| e.unwrap().file_name()).collect();
+        there.sort();
+        assert_eq!(there, ["two.txt", "один.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Puts issai in the real menu for a moment, with something else in its place, and uses it. Run
+    /// by hand.
+    #[test]
+    #[ignore]
+    fn issai_is_in_the_menu() {
+        use super::super::integrate::menu::{CLASSES, add, is_on, remove};
+        struct Gone;
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                remove(CLASSES).unwrap();
+            }
+        }
+        assert!(!is_on(), "someone uses it");
+        let dir = std::env::temp_dir().join(format!("issai-test-menu-{}", std::process::id()));
+        let folder = dir.join("a b");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (program, said) = (dir.join("say it.cmd"), dir.join("said.txt"));
+        std::fs::write(&program, format!("@echo %*>>\"{}\"", said.display())).unwrap();
+        let gone = Gone;
+        add(CLASSES, &program).unwrap();
+        let entries = |menu: HMENU| -> Vec<(String, i32)> {
+            let title = |i: i32| unsafe {
+                let mut text = [0u16; 128];
+                let length = GetMenuStringW(menu, i as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
+                String::from_utf16_lossy(&text[..length as usize]).replace('&', "")
+            };
+            unsafe { (0..GetMenuItemCount(menu)).map(|i| (title(i), i)).collect() }
+        };
+        let wide = |p: &std::path::Path| -> Vec<u16> { p.to_string_lossy().encode_utf16().chain([0]).collect() };
+        let choose = |menu: Menu, name: &str, wanted: &str| unsafe {
+            let popup = CreatePopupMenu();
+            menu.fill(popup, 0, false).unwrap();
+            let at = entries(popup)
+                .into_iter()
+                .find(|e| e.0 == name)
+                .unwrap_or_else(|| panic!("no {name} for {wanted} in {:?}", entries(popup)))
+                .1;
+            let sub = GetSubMenu(popup, at);
+            let id = if sub.is_null() {
+                GetMenuItemID(popup, at)
+            } else {
+                menu.activate();
+                forward(WM_INITMENUPOPUP, sub as WPARAM, at as LPARAM);
+                ACTIVE.with(|a| a.borrow_mut().take());
+                let all = entries(sub);
+                let names: Vec<&str> = all.iter().map(|e| e.0.as_str()).collect();
+                assert_eq!(names, ["Search Here", "Disk Usage", "What Changed", "What's Using This?"]);
+                GetMenuItemID(sub, all.iter().find(|e| e.0 == wanted).unwrap().1)
+            };
+            let _ = std::fs::remove_file(&said);
+            menu.run(null_mut(), id).unwrap();
+            DestroyMenu(popup);
+            for _ in 0..100 {
+                if let Ok(text) = std::fs::read_to_string(&said)
+                    && text.ends_with('\n')
+                {
+                    return text.trim().to_string();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("{wanted} did nothing");
+        };
+        unsafe {
+            OleInitialize(null());
+            let menu = |p: &std::path::Path| Files::new(&[wide(p)]).unwrap().menu().unwrap();
+            let drive = std::path::Path::new(r"C:\");
+            let shown = folder.display();
+            assert_eq!(choose(menu(&folder), "issai", "Disk Usage"), format!("--usage \"{shown}\""));
+            assert_eq!(choose(menu(drive), "issai", "Search Here"), r#"--search "C:\""#);
+            // Windows fills in what is below it only once the menu is open, which the example
+            // `explorer` of issai-explorer tries out.
+            let popup = CreatePopupMenu();
+            background(&wide(&folder)).unwrap().fill(popup, 0, false).unwrap();
+            assert!(entries(popup).iter().any(|e| e.0 == "issai"));
+            DestroyMenu(popup);
+            let file = choose(menu(&program), "What's Using This?", "What's Using This?");
+            assert_eq!(file, format!("--using \"{}\"", program.display()));
+        }
+        drop(gone);
+        assert!(!is_on());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

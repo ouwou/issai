@@ -12,13 +12,15 @@ use crate::gui::text::{extension, full_path};
 use crate::pipe::Client;
 use crate::results::{Row, Sort};
 
-/// Fewer letters are in millions of names.
+/// Fewer letters are in millions of names, but not in one folder.
 const LEAST: usize = 3;
+const LEAST_IN_FOLDER: usize = 1;
 const PAUSE: Duration = Duration::from_millis(30);
 const FIRST: u32 = 40;
 const LATEST: u32 = 160;
 /// More are never shown.
 const MOST: usize = 8;
+const MOST_IN_FOLDER: usize = 29;
 /// Of one name.
 const SAME: usize = 2;
 /// What scores less is left out.
@@ -83,7 +85,8 @@ pub struct File {
 }
 
 enum Ask {
-    Find(u64, String),
+    /// Also in which folder. Everywhere without one, but only what is worth a look.
+    Find(u64, String, Option<String>),
     Rest,
 }
 
@@ -100,9 +103,11 @@ impl Files {
     }
 
     /// Whether there will be an answer.
-    pub fn find(&self, id: u64, text: &str) -> bool {
-        let enough = text.trim().chars().count() >= LEAST;
-        let ask = if enough { Ask::Find(id, text.trim().to_string()) } else { Ask::Rest };
+    pub fn find(&self, id: u64, text: &str, folder: Option<&str>) -> bool {
+        let least = if folder.is_some() { LEAST_IN_FOLDER } else { LEAST };
+        let enough = text.trim().chars().count() >= least;
+        let find = || Ask::Find(id, text.trim().to_string(), folder.map(str::to_string));
+        let ask = if enough { find() } else { Ask::Rest };
         self.to.send(ask).is_ok() && enough
     }
 
@@ -124,7 +129,7 @@ fn answer(pipe: &str, from: &Receiver<Ask>, deliver: impl Fn(u64, Vec<File>)) {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-        let Ask::Find(id, text) = ask else {
+        let Ask::Find(id, text, folder) = ask else {
             client = None;
             recent = HashMap::new();
             continue;
@@ -133,7 +138,13 @@ fn answer(pipe: &str, from: &Receiver<Ask>, deliver: impl Fn(u64, Vec<File>)) {
             client = Client::connect(pipe).ok();
             recent = opened_lately();
         }
-        let found = client.as_mut().and_then(|c| find(c, &text, &recent).ok());
+        let found = client.as_mut().and_then(|c| {
+            let found = match &folder {
+                Some(folder) => find_in(c, folder, &text),
+                None => find(c, &text, &recent),
+            };
+            found.ok()
+        });
         if found.is_none() {
             client = None;
         }
@@ -168,6 +179,53 @@ fn find(client: &mut Client, text: &str, recent: &HashMap<String, u64>) -> io::R
     }
     let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
     Ok(best(rows, text, searching, recent, now))
+}
+
+/// Everything that fits in one folder and below it. An empty one is everywhere.
+fn find_in(client: &mut Client, folder: &str, text: &str) -> io::Result<Vec<File>> {
+    let mut rows = Vec::new();
+    let searching = is_written_as_search(text);
+    let within = crate::gui::integrate::search_in(folder);
+    let mut ask = |text: &str, sort, descending, count| -> io::Result<()> {
+        if client.search_sorted(text, sort, descending, &[])?.count > 0 {
+            rows.extend(client.rows(0, count)?);
+        }
+        Ok(())
+    };
+    if !searching {
+        ask(&format!("{within}startwith:{text}"), Sort::Name, false, FIRST)?;
+    }
+    ask(&format!("{within}{text}"), Sort::Modified, true, LATEST)?;
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+    Ok(best_in(rows, folder, text, searching, now))
+}
+
+fn best_in(rows: Vec<Row>, inside: &str, text: &str, searching: bool, now: u64) -> Vec<File> {
+    let typed = Typed::new(text);
+    let mut out: Vec<File> = Vec::new();
+    for row in rows {
+        let (folder, name) = (String::from_utf8_lossy(&row.folder), String::from_utf8_lossy(&row.name));
+        let found = fit(&typed, &Name::new(&name), &[]);
+        // The index finds more than what fits best, and here nothing is left out.
+        let mut fit = found.unwrap_or(Fit { score: if searching { 60.0 } else { 30.0 }, marks: Vec::new() });
+        // Seen from there, as if it were a drive.
+        let below = folder.get(inside.trim_end_matches('\\').len()..).unwrap_or_default();
+        fit.score += worth(
+            &format!("{}{below}", if inside.is_empty() { "" } else { ":" }),
+            &name,
+            row.meta.is_dir,
+            row.meta.modified as u64,
+            now,
+        );
+        let path = full_path(&row.folder, &row.name);
+        if !out.iter().any(|f| f.path == path) {
+            let (folder, name) = (folder.into_owned(), name.into_owned());
+            out.push(File { path, folder, name, is_dir: row.meta.is_dir, fit });
+        }
+    }
+    out.sort_by(|a, b| b.fit.score.total_cmp(&a.fit.score));
+    out.truncate(MOST_IN_FOLDER);
+    out
 }
 
 fn best(rows: Vec<Row>, text: &str, searching: bool, recent: &HashMap<String, u64>, now: u64) -> Vec<File> {
@@ -289,6 +347,23 @@ mod tests {
         // What was opened today is probably meant.
         let all = names(rows(), "repo", &[("quarterly report.pdf", 0)]);
         assert_eq!(all[0], "Quarterly report.pdf", "{all:?}");
+    }
+
+    #[test]
+    fn finds_everything_in_a_folder() {
+        let rows = vec![
+            row(r"C:\Windows\deep\a\b\c\d", "note.dll", 1, false),
+            row(r"C:\Windows", "my notes.txt", 400, false),
+            row(r"C:\Windows", "notes.txt", 400, false),
+            row(r"C:\Windows\node_modules\x", "notes.txt", 1, false),
+            row(r"C:\Windows\other", "notes.txt", 1, false),
+            row(r"C:\Windows\third", "notes.txt", 1, false),
+        ];
+        let all = best_in(rows, r"C:\Windows\", "notes", false, NOW);
+        let paths: Vec<String> = all.iter().map(|f| String::from_utf16_lossy(&f.path)).collect();
+        assert_eq!(paths.len(), 6, "{paths:?}");
+        assert!(paths[2..].contains(&r"C:\Windows\node_modules\x\notes.txt".to_string()), "{paths:?}");
+        assert_eq!(paths[5], r"C:\Windows\deep\a\b\c\d\note.dll", "{paths:?}");
     }
 
     #[test]

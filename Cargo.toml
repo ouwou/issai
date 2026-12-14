@@ -10,6 +10,9 @@ readme = "README.md"
 publish = false
 default-run = "issai"
 
+[workspace]
+members = ["explorer"]
+
 [features]
 # Builds issai-setup, which holds the other two programs. Build those first.
 setup = []
@@ -76,3 +79,8 @@ windows-sys = { version = "0.61", features = [
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# What runs inside Explorer. A panic there must not take Explorer with it.
+[profile.explorer]
+inherits = "release"
+panic = "unwind"

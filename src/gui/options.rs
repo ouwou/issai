@@ -23,6 +23,10 @@ const ID_CTRL_SHIFT_ESC: i32 = 18;
 const ID_UPDATES: i32 = 19;
 const ID_REPLACE: i32 = 20;
 const ID_LAUNCHER: i32 = 21;
+const ID_MENU: i32 = 22;
+const ID_CTRL_F: i32 = 23;
+const ID_SIZES: i32 = 24;
+const ID_SIDE: i32 = 25;
 
 #[derive(Clone, Copy)]
 pub struct Choices {
@@ -37,6 +41,12 @@ pub struct Choices {
     pub launcher: bool,
     /// Wherever else Windows would open its Task Manager. Changing it takes administrator rights.
     pub replace: bool,
+    /// The rest is about Windows Explorer: its right-click menu, searching, sizes of folders, and
+    /// the list on its left side.
+    pub menu: bool,
+    pub ctrl_f: bool,
+    pub folder_sizes: bool,
+    pub side: bool,
     pub updates: bool,
     pub theme: super::theme::Choice,
 }
@@ -51,7 +61,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
             font,
             dpi,
             "Options - issai",
-            (388, 402),
+            (388, 534),
             |d| {
                 let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
                 d.add("STATIC", "Show or hide &hotkey:", 0, -1, [16, 19, 150, 20]);
@@ -89,19 +99,30 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                 let text = "&Replace Windows' Task Manager on the taskbar and elsewhere";
                 d.add("BUTTON", text, check, ID_REPLACE, [16, 260, 360, 22]);
                 d.send(ID_REPLACE, BM_SETCHECK, now.replace as usize, 0);
+                d.add("STATIC", "In Windows' own File Explorer:", 0, -1, [16, 294, 360, 18]);
+                for (title, id, on) in [
+                    ("Add issai to the right-click menu of &folders and files", ID_MENU, now.menu),
+                    ("Ctrl+F &opens issai's search, in the folder shown", ID_CTRL_F, now.ctrl_f),
+                    ("Show the si&zes of folders, and sort by them", ID_SIZES, now.folder_sizes),
+                    ("Add issai to the list on the &left", ID_SIDE, now.side),
+                ] {
+                    let y = 314 + (id - ID_MENU) * 26;
+                    d.add("BUTTON", title, check, id, [36, y, 340, 22]);
+                    d.send(id, BM_SETCHECK, on as usize, 0);
+                }
                 let text = "Check for &updates every day, on GitHub";
-                d.add("BUTTON", text, check, ID_UPDATES, [16, 286, 360, 22]);
+                d.add("BUTTON", text, check, ID_UPDATES, [16, 422, 360, 22]);
                 d.send(ID_UPDATES, BM_SETCHECK, now.updates as usize, 0);
-                d.add("STATIC", "&Theme:", 0, -1, [16, 323, 150, 20]);
+                d.add("STATIC", "&Theme:", 0, -1, [16, 459, 150, 20]);
                 let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
-                d.add("COMBOBOX", "", list, ID_THEME, [172, 319, 200, 200]);
+                d.add("COMBOBOX", "", list, ID_THEME, [172, 455, 200, 200]);
                 for c in super::theme::Choice::ALL {
                     d.send(ID_THEME, CB_ADDSTRING, 0, super::wide(c.title()).as_ptr() as isize);
                 }
                 let at = super::theme::Choice::ALL.iter().position(|&c| c == now.theme).unwrap_or(0);
                 d.send(ID_THEME, CB_SETCURSEL, at, 0);
-                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 364, 80, 26]);
-                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 364, 80, 26]);
+                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 496, 80, 26]);
+                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 496, 80, 26]);
                 hotkey
             },
             move |d, id, _| {
@@ -119,6 +140,10 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                         win_s: d.send(ID_WIN_S, BM_GETCHECK, 0, 0) != 0,
                         win_e: d.send(ID_WIN_E, BM_GETCHECK, 0, 0) != 0,
                         launcher: d.send(ID_LAUNCHER, BM_GETCHECK, 0, 0) != 0,
+                        menu: d.send(ID_MENU, BM_GETCHECK, 0, 0) != 0,
+                        ctrl_f: d.send(ID_CTRL_F, BM_GETCHECK, 0, 0) != 0,
+                        folder_sizes: d.send(ID_SIZES, BM_GETCHECK, 0, 0) != 0,
+                        side: d.send(ID_SIDE, BM_GETCHECK, 0, 0) != 0,
                         updates: d.send(ID_UPDATES, BM_GETCHECK, 0, 0) != 0,
                         replace: d.send(ID_REPLACE, BM_GETCHECK, 0, 0) != 0,
                         ctrl_shift_esc: d.send(ID_CTRL_SHIFT_ESC, BM_GETCHECK, 0, 0) != 0,

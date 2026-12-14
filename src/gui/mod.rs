@@ -9,6 +9,7 @@ mod changes;
 pub mod config;
 mod explorer;
 mod highlight;
+pub mod integrate;
 mod launch;
 mod modal;
 mod options;
@@ -41,6 +42,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Ole::{CF_UNICODETEXT, OleFlushClipboard, OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
+use windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -72,7 +74,12 @@ pub const WM_EXIT: u32 = WM_APP + 4;
 const WM_USAGE_CLOSED: u32 = WM_APP + 7;
 /// Opens a folder window, with the boxed path of a file or folder in `lparam`.
 const WM_BROWSE_TO: u32 = WM_APP + 9;
+/// Explorer went down with issai's folder sizes in it.
+const WM_EXPLORER_CRASHED: u32 = WM_APP + 10;
+/// The same with issai's entry on screen.
+const WM_ENTRY_CRASHED: u32 = WM_APP + 11;
 const HOTKEY: i32 = 1;
+const EXPLORER_HOTKEY: i32 = 3;
 const TIMER: usize = 1;
 /// How often to look for changes while the window is visible.
 const TICK_MS: u32 = 500;
@@ -129,6 +136,10 @@ const ID_CHANGES: u16 = 129;
 /// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
 const COPY_TASKS: usize = 0x746D;
+const COPY_SEARCH: usize = 0x7365;
+const COPY_USAGE: usize = 0x7573;
+const COPY_CHANGES: usize = 0x6368;
+const COPY_USING: usize = 0x7569;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -209,6 +220,35 @@ fn browse_to(path: &str) {
     }
 }
 
+/// Asks the main window for something, from any thread.
+fn tell_main(what: usize, text: &str) -> bool {
+    unsafe { send_text(main_window(), what, text) }
+}
+
+/// Whether a window is there to be seen, and the one that it may be part of not minimised.
+fn is_showing(window: HWND) -> bool {
+    unsafe { IsWindowVisible(window) != 0 && IsIconic(GetAncestor(window, GA_ROOT)) == 0 }
+}
+
+/// Whether there are windows other than the main one, which keep the program running.
+fn is_anything_open() -> bool {
+    usage::is_visible()
+        || changes::is_visible()
+        || browse::is_open()
+        || tasks::is_visible()
+        || integrate::side::is_shown()
+}
+
+/// How high a drop-down box is while closed. It says how high it is with its list, until it was seen.
+unsafe fn closed_height(drop_down: HWND) -> i32 {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(drop_down, &mut r);
+        let text = SendMessageW(drop_down, CB_GETITEMHEIGHT, usize::MAX, 0) as i32;
+        (r.bottom - r.top).min(text + 8 * GetDpiForWindow(drop_down) as i32 / 96)
+    }
+}
+
 fn with_app<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
     APP.with(|a| a.get().map(f))
 }
@@ -246,7 +286,10 @@ pub fn run() {
     let mut browse: Option<String> = None;
     let mut tasks: Option<String> = None;
     let mut changed: Option<String> = None;
+    let mut search_in: Option<String> = None;
+    let mut using: Option<String> = None;
     let mut launcher = false;
+    let mut find_in: Option<String> = None;
     let (mut dev, mut offscreen, mut background) = (false, false, false);
     let mut theme_arg = None;
     let mut instead = false;
@@ -262,13 +305,19 @@ pub fn run() {
             "--background" => background = true,
             "--shot" => shot = args.next(),
             // Opens Disk Usage at a folder, or at the system drive for "".
-            "--usage" => usage = Some(args.next().unwrap_or_default()),
+            "--usage" => usage = Some(integrate::menu::path(&args.next().unwrap_or_default())),
             // Opens What Changed at a folder, or for every drive for "".
-            "--changes" => changed = Some(args.next().unwrap_or_default()),
+            "--changes" => changed = Some(integrate::menu::path(&args.next().unwrap_or_default())),
+            // Shows the main window with a search in a folder.
+            "--search" => search_in = Some(integrate::menu::path(&args.next().unwrap_or_default())),
+            // Opens the Task Manager with whatever has a file or folder open.
+            "--using" => using = Some(integrate::menu::path(&args.next().unwrap_or_default())),
             // Opens a folder window, at This PC for "".
             "--browse" => browse = Some(args.next().unwrap_or_default()),
             // For development: only the Quick Launcher, next to an installed issai.
             "--launcher" => (launcher, dev) = (true, true),
+            // The same, as Ctrl+F in Explorer opens it for a folder.
+            "--find-in" => (launcher, dev, find_in) = (true, true, args.next()),
             // Opens the Task Manager, with a search unless it is "".
             "--tasks" => tasks = Some(args.next().unwrap_or_default()),
             // Run as administrator by the Task Manager, only to end something.
@@ -296,9 +345,18 @@ pub fn run() {
     dev |= offscreen;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if !dev && already_running(!background && browse.is_none()) {
-            if let Some(path) = &browse {
-                forward(COPY_BROWSE, path);
+        // Something other than the main window to show.
+        let wanted = [
+            (COPY_BROWSE, &browse),
+            (COPY_USAGE, &usage),
+            (COPY_CHANGES, &changed),
+            (COPY_USING, &using),
+            (COPY_SEARCH, &search_in),
+        ];
+        let wanted = wanted.into_iter().find_map(|(what, path)| Some((what, path.as_deref()?)));
+        if !dev && already_running(!background && wanted.is_none()) {
+            if let Some((what, path)) = wanted {
+                forward(what, path);
             }
             // Someone who needs a Task Manager gets one, even when issai is what is stuck.
             if instead && !forward(COPY_TASKS, "") {
@@ -400,6 +458,9 @@ pub fn run() {
             pipe,
         };
         APP.with(|a| a.set(app).ok().expect("set once"));
+        if let Some(folder) = &search_in {
+            query = integrate::search_in(folder);
+        }
         with_app(|a| {
             a.create_controls(&query);
             theme::apply(window);
@@ -440,6 +501,9 @@ pub fn run() {
                     return;
                 }
             }
+            if let Some(path) = &using {
+                tasks::show_users(&a.pipe, path);
+            }
             if let Some(search) = &tasks {
                 tasks::open(&a.pipe, Some(search), offscreen);
                 if offscreen {
@@ -451,8 +515,10 @@ pub fn run() {
             }
             if launcher {
                 launch::prepare(&a.pipe, dev, offscreen);
-                if !background {
-                    launch::toggle();
+                match &find_in {
+                    Some(folder) => launch::show_for(null_mut(), folder.clone()),
+                    None if !background => launch::toggle(),
+                    None => {}
                 }
                 return;
             }
@@ -471,13 +537,16 @@ pub fn run() {
                 a.restore_place();
                 tray::add(window);
                 a.take_windows_keys();
+                a.join_explorer(false);
+                integrate::side::keep_registered();
                 crate::update::clean();
                 a.schedule_updates();
                 if !a.register_hotkey() && !background {
                     tray::notify(window, "The hotkey is used by another program. Choose one in Tools, Options.");
                 }
             }
-            if !background {
+            // What was asked for is there already, unless that is this window.
+            if !background && (dev || [&usage, &changed, &using].iter().all(|w| w.is_none())) {
                 a.show();
             }
         });
@@ -549,11 +618,18 @@ unsafe fn forward(what: usize, text: &str) -> bool {
         let mut process = 0;
         GetWindowThreadProcessId(other, &mut process);
         AllowSetForegroundWindow(process);
+        send_text(other, what, text)
+    }
+}
+
+/// Whether the window took it.
+unsafe fn send_text(to: HWND, what: usize, text: &str) -> bool {
+    unsafe {
         let text: Vec<u16> = text.encode_utf16().collect();
         let data = COPYDATASTRUCT { dwData: what, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
         let mut result = 0;
         let data = &data as *const _ as LPARAM;
-        SendMessageTimeoutW(other, WM_COPYDATA, 0, data, SMTO_ABORTIFHUNG, 3000, &mut result) != 0 && result != 0
+        SendMessageTimeoutW(to, WM_COPYDATA, 0, data, SMTO_ABORTIFHUNG, 3000, &mut result) != 0 && result != 0
     }
 }
 
@@ -839,13 +915,7 @@ impl App {
     unsafe fn close(&self) {
         unsafe {
             if self.dev || !self.config.borrow().background {
-                // Disk Usage, folder windows and the Task Manager keep the program running while open.
-                if usage::is_visible()
-                    || changes::is_visible()
-                    || browse::is_open()
-                    || tasks::is_visible()
-                    || (self.dev && launch::is_ready())
-                {
+                if is_anything_open() || (self.dev && launch::is_ready()) {
                     self.hide();
                 } else {
                     DestroyWindow(self.window.get());
@@ -875,6 +945,70 @@ impl App {
             } else {
                 launch::rest();
             }
+        }
+    }
+
+    /// Ctrl+F and folder sizes in Windows Explorer, as chosen. A test window leaves it alone.
+    unsafe fn join_explorer(&self, asked: bool) {
+        if self.dev {
+            return;
+        }
+        let window = self.window.get();
+        let (ctrl_f, sizes) = {
+            let c = self.config.borrow();
+            (c.ctrl_f, c.folder_sizes)
+        };
+        let outcome = integrate::arrive::set(sizes, window, WM_EXPLORER_CRASHED);
+        if asked {
+            self.say_if_failed(outcome);
+        }
+        unsafe {
+            integrate::follow(ctrl_f || sizes, explorer_in_front);
+            self.in_front(GetForegroundWindow());
+        }
+    }
+
+    /// Another window came to the front. Ctrl+F is taken only while that is one of Explorer.
+    unsafe fn in_front(&self, front: HWND) {
+        let window = self.window.get();
+        let is_explorer = integrate::window::is_explorer(front);
+        unsafe {
+            if is_explorer && self.config.borrow().ctrl_f {
+                RegisterHotKey(window, EXPLORER_HOTKEY, MOD_CONTROL | MOD_NOREPEAT, b'F' as u32);
+            } else {
+                UnregisterHotKey(window, EXPLORER_HOTKEY);
+            }
+        }
+        if is_explorer {
+            integrate::arrive::visit(front, window, WM_EXPLORER_CRASHED);
+        }
+    }
+
+    /// Explorer did not survive folder sizes, so they are turned off.
+    unsafe fn explorer_crashed(&self) {
+        self.config.borrow_mut().folder_sizes = false;
+        self.save();
+        unsafe {
+            self.join_explorer(false);
+            let text = "Windows Explorer crashed while issai showed folder sizes in it. They are off now, in case \
+                        that was why. You can turn them on again in Tools, Options.";
+            tray::notify(self.window.get(), text);
+        }
+    }
+
+    unsafe fn entry_crashed(&self) {
+        if self.dev || integrate::side::set(false).is_err() {
+            return;
+        }
+        let text = "Windows Explorer crashed while it showed issai. issai is no longer in the list on the left, in \
+                    case that was why. You can turn it on again in Tools, Options.";
+        unsafe { tray::notify(self.window.get(), text) };
+    }
+
+    fn say_if_failed(&self, outcome: std::io::Result<()>) {
+        if let Err(e) = outcome {
+            let text = wide(&format!("Windows Explorer could not be changed: {e}"));
+            unsafe { MessageBoxW(self.window.get(), text.as_ptr(), wide(TITLE).as_ptr(), MB_ICONWARNING) };
         }
     }
 
@@ -910,6 +1044,10 @@ impl App {
                     ctrl_shift_esc: c.ctrl_shift_esc,
                     launcher: c.launcher,
                     replace: replace::is_on(),
+                    menu: integrate::menu::is_on(),
+                    ctrl_f: c.ctrl_f,
+                    folder_sizes: c.folder_sizes,
+                    side: integrate::side::is_on(),
                     theme: c.theme,
                 }
             };
@@ -932,12 +1070,22 @@ impl App {
                     config.updates = c.updates;
                     config.ctrl_shift_esc = c.ctrl_shift_esc;
                     config.launcher = c.launcher;
+                    config.ctrl_f = c.ctrl_f;
+                    config.folder_sizes = c.folder_sizes;
                     config.theme = c.theme;
                 }
                 theme::choose(c.theme);
                 tasks::theme_chosen();
+                integrate::side::look_again();
                 self.schedule_updates();
                 self.take_windows_keys();
+                self.join_explorer(true);
+                if c.menu != now.menu {
+                    self.say_if_failed(integrate::menu::set(c.menu));
+                }
+                if c.side != now.side {
+                    self.say_if_failed(integrate::side::set(c.side));
+                }
                 if c.claude != now.claude {
                     connect_claude(c.claude);
                 }
@@ -2111,15 +2259,13 @@ fn quit() {
 
 /// Shows the main window with a search.
 fn search_for(text: &str) {
-    with_app(|a| unsafe {
-        a.show();
-        SetWindowTextW(a.edit.get(), wide(text).as_ptr());
-        let end = text.encode_utf16().count();
-        SendMessageW(a.edit.get(), EM_SETSEL, end, end as LPARAM);
-    });
+    with_app(|a| unsafe { a.search_for(text) });
 }
 
 unsafe fn show_in_folder(path: &[u16]) {
+    if integrate::side::reveal(path) {
+        return;
+    }
     unsafe {
         let mut item = null_mut();
         if SHParseDisplayName(path.as_ptr(), null_mut(), &mut item, 0, null_mut()) >= 0 {
@@ -2187,6 +2333,10 @@ unsafe extern "system" fn edit_proc(
     }
 }
 
+unsafe extern "system" fn explorer_in_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
+    with_app(|a| unsafe { a.in_front(window) });
+}
+
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if let Some(r) =
@@ -2196,6 +2346,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
         }
         if message == WM_SETTINGCHANGE {
             theme::setting_changed(lparam);
+            integrate::side::look_again();
         }
         match message {
             WM_EVENT => {
@@ -2315,6 +2466,22 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| browse::open(&a.pipe, a.dev, window, Some(&path), false));
                 return 0;
             }
+            WM_HOTKEY if wparam == EXPLORER_HOTKEY as usize => {
+                with_app(|a| launch::find_in(GetForegroundWindow(), &a.pipe, a.dev, a.offscreen));
+                return 0;
+            }
+            n if n == integrate::side::message() => {
+                with_app(|a| integrate::side::fill(wparam as HWND, &a.pipe));
+                return 0;
+            }
+            WM_EXPLORER_CRASHED => {
+                with_app(|a| a.explorer_crashed());
+                return 0;
+            }
+            WM_ENTRY_CRASHED => {
+                with_app(|a| a.entry_crashed());
+                return 0;
+            }
             WM_HOTKEY => {
                 with_app(|a| a.toggle());
                 return 0;
@@ -2346,27 +2513,30 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_COPYDATA => {
                 let data = &*(lparam as *const COPYDATASTRUCT);
-                if data.dwData == COPY_BROWSE {
-                    let units = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
-                    let path = String::from_utf16_lossy(units);
-                    with_app(|a| {
-                        let path = Some(path.as_str()).filter(|p| !p.is_empty());
-                        browse::open(&a.pipe, a.dev, window, path, false);
-                    });
-                    return 1;
-                }
                 if data.dwData == COPY_TASKS {
                     with_app(|a| tasks::open(&a.pipe, None, false));
+                    return 1;
+                }
+                let is_known = [COPY_BROWSE, COPY_USAGE, COPY_CHANGES, COPY_USING, COPY_SEARCH].contains(&data.dwData);
+                if is_known {
+                    let length = if data.lpData.is_null() { 0 } else { data.cbData as usize / 2 };
+                    let units: Vec<u16> =
+                        (0..length).map(|i| (data.lpData as *const u16).add(i).read_unaligned()).collect();
+                    let text = String::from_utf16_lossy(&units);
+                    let path = Some(text.as_str()).filter(|p| !p.is_empty());
+                    with_app(|a| match data.dwData {
+                        COPY_BROWSE => browse::open(&a.pipe, a.dev, window, path, false),
+                        COPY_USAGE => usage::open(&a.pipe, path, None, a.dev, false),
+                        COPY_CHANGES => changes::open(&a.pipe, path, a.dev, false),
+                        COPY_USING => tasks::show_users(&a.pipe, &text),
+                        _ => a.search_for(&integrate::search_in(&text)),
+                    });
                     return 1;
                 }
             }
             WM_USAGE_CLOSED => {
                 with_app(|a| {
-                    let gone = IsWindowVisible(window) == 0
-                        && !usage::is_visible()
-                        && !changes::is_visible()
-                        && !browse::is_open()
-                        && !tasks::is_visible();
+                    let gone = IsWindowVisible(window) == 0 && !is_anything_open();
                     if gone && !a.config.borrow().background {
                         DestroyWindow(window);
                     }
@@ -2396,6 +2566,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_app(|a| {
                     if !a.dev {
                         tray::add(window);
+                        integrate::arrive::visit_taskbar(window, WM_EXPLORER_CRASHED);
                     }
                 });
             }

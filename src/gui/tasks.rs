@@ -4,7 +4,7 @@
 //! its turn before other programs and does not care what the rest of issai is busy with, it is
 //! made before it is needed, and it stays in memory. None of that does anything while it is closed.
 
-mod bars;
+pub(super) mod bars;
 mod draw;
 mod model;
 mod page;

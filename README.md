@@ -34,6 +34,8 @@ directly instead of walking folders, then follows Windows' change journal to sta
   what you pick.
 - **[Task Manager](#task-manager).** Searchable, with graphs, startup programs and what is using a
   file. It opens at once even when the computer is at its limit.
+- **[In Windows Explorer](#in-windows-explorer).** Real folder sizes, instant search and more in the
+  Explorer you have, if you turn that on.
 - **Light and dark**, as Windows is set or as you choose.
 - **[Useful to AI assistants](#ai-assistants).** Claude, Codex and anything else that speaks MCP can
   search with it too, and ask what takes up space, if you let them.
@@ -114,6 +116,28 @@ View > File Browser (<kbd>Ctrl</kbd>+<kbd>E</kbd>), or "Show in File Browser" on
   taken, artist, version and others.
 - Tools > Options can open it with <kbd>Win</kbd>+<kbd>E</kbd>, and the search with
   <kbd>Win</kbd>+<kbd>S</kbd>.
+
+## In Windows Explorer
+
+For those who would rather stay in Windows' own Explorer, Tools > Options can add four things to it.
+All are off until you turn them on, and gone again when you turn them off or uninstall issai.
+
+- **Folder sizes** in the Size column, where Windows leaves it empty, and sorting by them.
+- **<kbd>Ctrl</kbd>+<kbd>F</kbd>** searches everything below the folder you are looking at, as you
+  type. <kbd>Enter</kbd> takes that Explorer window to what you picked, and
+  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> opens it.
+- **The right-click menu** of folders and drives gets "issai", with Search Here, Disk Usage, What
+  Changed and What's Using This? Files get the last one. On Windows 11 this is under "Show more
+  options".
+- **The list on the left** gets "issai", which shows Disk Usage and What Changed right in the window.
+
+Two of these need code inside Explorer: a library of 0.3 MB. For the folder sizes it is there while they
+are on. For the entry on the left, Explorer loads it with the first window that shows the entry, and
+decides itself when to let go of it. It asks the service for the sizes on a thread of
+its own and shows what has arrived, so a slow answer does not hold Explorer up. Windows has no official
+way to fill in the Size column, so a future version of Windows can break that one; then folders are
+shown without a size as before. Should Explorer ever crash while it is on, issai turns it off and tells
+you.
 
 ## Disk Usage
 
@@ -277,12 +301,14 @@ With [Rust](https://rustup.rs/) and the Visual Studio C++ build tools:
 
 ```
 cargo build --release
-cargo test
+cargo build --profile explorer -p issai-explorer --lib
+copy target\explorer\issai_explorer.dll target\release\issai-explorer.dll
+cargo test --workspace
 target\release\issai.exe install
 ```
 
-`cargo build --release --features setup --bin issai-setup` then puts both programs into
-`issai-setup.exe`.
+`cargo build --release --features setup --bin issai-setup` then puts all three into
+`issai-setup.exe`. The second and third line are the part for Windows Explorer.
 
 `issai selftest` checks live updates, crashes and restarts against the real file system, in a
 folder of its own. It needs an administrator terminal. To work on the window without the service:

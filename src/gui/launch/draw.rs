@@ -147,6 +147,8 @@ fn keys(action: &Action, sure: bool) -> &'static str {
     match action {
         Action::App(..) => "Enter  open        Ctrl+Enter  show in folder        Ctrl+Shift+Enter  as administrator",
         Action::File(_) => "Enter  open        Ctrl+Enter  show in folder",
+        Action::Found(_, false) => "Enter  go to it        Ctrl+Enter  open",
+        Action::Found(_, true) => "Enter  go to it        Ctrl+Enter  open in a new window",
         Action::Copy(_) => "Enter  copy",
         Action::Window(_) => "Enter  switch to it",
         Action::Command(c) if c.asks() && sure => "Enter  yes, do it        Esc  no",
