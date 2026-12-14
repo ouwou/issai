@@ -7,10 +7,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::super::look::SYMBOLS;
 use super::listing::{wide, z};
-
-/// Icons of a font that comes with Windows 10 and later.
-pub const FONT: &str = "Segoe MDL2 Assets";
 
 pub struct Button {
     pub id: u16,
@@ -24,7 +22,7 @@ pub const fn button(id: u16, glyph: u16, text: &'static str) -> Button {
     Button { id, glyph, text, menu: false }
 }
 
-/// Glyphs of `FONT` as an image list, in one colour.
+/// Glyphs of `SYMBOLS` as an image list, in one colour.
 pub unsafe fn glyphs(chars: &[u16], size: i32, color: COLORREF) -> HIMAGELIST {
     unsafe {
         let list = ImageList_Create(size, size, ILC_COLOR32, chars.len() as i32, 0);
@@ -45,7 +43,7 @@ pub unsafe fn glyphs(chars: &[u16], size: i32, color: COLORREF) -> HIMAGELIST {
             0,
             ANTIALIASED_QUALITY as u32,
             0,
-            z(&wide(FONT)).as_ptr(),
+            z(&wide(SYMBOLS)).as_ptr(),
         );
         let old_font = SelectObject(dc, font);
         let (r, g, b) = (color & 0xFF, color >> 8 & 0xFF, color >> 16 & 0xFF);

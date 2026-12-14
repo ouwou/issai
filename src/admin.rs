@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
 use windows_sys::core::GUID;
 
 use crate::com::check;
@@ -73,6 +73,15 @@ pub fn is_elevated() -> bool {
 /// Runs a program with administrator rights, which Windows asks the user for, and returns its
 /// exit code.
 pub fn run_elevated(program: &Path, args: &str) -> io::Result<u32> {
+    run_as_administrator(program, args, SW_SHOWNORMAL)
+}
+
+/// The same for a program of Windows that would show an empty console.
+pub fn run_elevated_unseen(program: &Path, args: &str) -> io::Result<u32> {
+    run_as_administrator(program, args, SW_HIDE)
+}
+
+fn run_as_administrator(program: &Path, args: &str, show: SHOW_WINDOW_CMD) -> io::Result<u32> {
     let (verb, file, args) = (wide("runas"), wide(program), wide(args));
     unsafe {
         // Already initialised differently is fine too.
@@ -83,7 +92,7 @@ pub fn run_elevated(program: &Path, args: &str) -> io::Result<u32> {
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = args.as_ptr();
-        info.nShow = SW_SHOWNORMAL;
+        info.nShow = show;
         if ShellExecuteExW(&mut info) == 0 {
             return Err(io::Error::last_os_error());
         }

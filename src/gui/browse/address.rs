@@ -18,7 +18,6 @@ pub const CLASS: &str = "issai-address";
 const MAX_MENU: usize = 2000;
 /// Where the typed address starts, after the icon, at 96 DPI.
 pub const TEXT_LEFT: i32 = 26;
-const BLUE: COLORREF = 0x00_D7_78_00;
 
 #[derive(Clone)]
 enum Part {
@@ -147,8 +146,7 @@ impl Crumbs {
             let p = super::super::theme::palette();
             let brush = super::super::theme::brush;
             FillRect(dc, &r, brush(p.window));
-            let blue = b.editing.get() || self.hot.get().is_some();
-            FrameRect(dc, &r, brush(if blue { BLUE } else { p.border }));
+            FrameRect(dc, &r, brush(if b.editing.get() { p.accent } else { p.border }));
             // The icon of the place.
             let icon = match self.location.borrow().as_ref() {
                 Some(Location::Computer) | None => b.computer_icon,
@@ -179,7 +177,7 @@ impl Crumbs {
                 0,
                 ANTIALIASED_QUALITY as u32,
                 0,
-                z(&wide(super::toolbar::FONT)).as_ptr(),
+                z(&wide(super::super::look::SYMBOLS)).as_ptr(),
             );
             let parts = self.parts.borrow().clone();
             for (i, (area, part, label)) in parts.iter().enumerate() {
@@ -254,8 +252,8 @@ impl Crumbs {
         const EDIT: usize = 2;
         unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, COPY, z(&wide("&Copy address as text")).as_ptr());
-            AppendMenuW(menu, MF_STRING, EDIT, z(&wide("&Edit address")).as_ptr());
+            AppendMenuW(menu, MF_STRING, COPY, z(&wide("&Copy Address as Text")).as_ptr());
+            AppendMenuW(menu, MF_STRING, EDIT, z(&wide("&Edit Address")).as_ptr());
             let mut p = POINT { x, y };
             ClientToScreen(b.address, &mut p);
             let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;

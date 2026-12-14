@@ -98,11 +98,11 @@ pub unsafe fn ask_name(owner: HWND, font: HFONT, dpi: i32, suggestion: &str) -> 
             owner,
             font,
             dpi,
-            "Add bookmark - issai",
+            "Add Bookmark - issai",
             (388, 92),
             |d| {
                 d.add("STATIC", "&Name:", 0, -1, [16, 19, 60, 20]);
-                let style = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
+                let style = WS_TABSTOP | ES_AUTOHSCROLL as u32;
                 let edit = d.add("EDIT", suggestion, style, ID_NAME, [80, 16, 292, 24]);
                 d.send(ID_NAME, EM_LIMITTEXT, 200, 0);
                 d.send(ID_NAME, EM_SETSEL, 0, -1);
@@ -132,17 +132,17 @@ pub unsafe fn organize(owner: HWND, font: HFONT, dpi: i32, now: Vec<Bookmark>) -
             owner,
             font,
             dpi,
-            "Organize bookmarks - issai",
+            "Organize Bookmarks - issai",
             (420, 330),
             |d| {
                 let style = WS_TABSTOP | WS_BORDER | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
                 let list = d.add("LISTBOX", "", style, ID_LIST, [16, 16, 290, 222]);
-                let style = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
+                let style = WS_TABSTOP | ES_AUTOHSCROLL as u32;
                 d.add("EDIT", "", style, ID_NAME, [16, 248, 290, 24]);
                 d.send(ID_NAME, EM_LIMITTEXT, 200, 0);
                 for (text, id, y) in [
-                    ("Move &up", ID_UP, 16),
-                    ("Move &down", ID_DOWN, 48),
+                    ("Move &Up", ID_UP, 16),
+                    ("Move &Down", ID_DOWN, 48),
                     ("De&lete", ID_DELETE, 80),
                     ("&Rename", ID_RENAME, 247),
                 ] {

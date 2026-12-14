@@ -94,11 +94,6 @@ impl Formats {
         }
         out
     }
-
-    /// In kilobytes, rounded up.
-    pub fn size(&self, bytes: u64) -> String {
-        format!("{} KB", self.number(bytes.div_ceil(1024)))
-    }
 }
 
 /// In this computer's time zone. `None` for 0, which means unknown.
@@ -199,7 +194,6 @@ mod tests {
     fn formats_numbers() {
         let f = Formats { thousands: ",".into() };
         assert_eq!([0, 999, 1000, 1234567].map(|n| f.number(n)), ["0", "999", "1,000", "1,234,567"]);
-        assert_eq!([0, 1, 1024, 1025].map(|n| f.size(n)), ["0 KB", "1 KB", "1 KB", "2 KB"]);
         assert!(date(1_700_000_000).contains("2023"));
         assert_eq!(date(0), "");
     }

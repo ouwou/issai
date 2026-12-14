@@ -16,7 +16,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::integrate::side;
-use super::{TITLE, copy, popup, show_in_folder, theme, usage, wide};
+use super::text::Formats;
+use super::{TITLE, bars, copy, draw, look, popup, show_in_folder, theme, usage, wide};
 use crate::history::{Change, Item, Report, clock, now, offset, signed};
 use crate::pipe::Client;
 use crate::space::human;
@@ -35,6 +36,7 @@ const ID_DRIVES: u16 = 501;
 const ID_UP: u16 = 502;
 const ID_LIST: u16 = 503;
 const ID_CHART: u16 = 504;
+const ID_NOTICE: u16 = 505;
 
 const CMD_ONLY: u16 = 600;
 const CMD_USAGE: u16 = 601;
@@ -45,31 +47,34 @@ const CMD_UP: u16 = 604;
 const HOUR: u32 = 3600;
 const DAY: u32 = 24 * HOUR;
 const WEEK: u32 = 7 * DAY;
-/// Title, and how much time each column of the chart stands for, and how many there are: none for
-/// as many as it takes.
-const SPANS: [(&str, u32, u32); 5] = [
-    ("Last 24 hours", HOUR, 24),
-    ("Last 3 days", HOUR, 72),
-    ("Last 7 days", DAY, 7),
-    ("Last 30 days", DAY, 30),
-    ("Everything recorded", 0, 0),
+/// Title, the same on its tab, how much time each column of the chart stands for, and how many
+/// there are: none for as many as it takes.
+const SPANS: [(&str, &str, u32, u32); 5] = [
+    ("Last 24 hours", "24 Hours", HOUR, 24),
+    ("Last 3 days", "3 Days", HOUR, 72),
+    ("Last 7 days", "7 Days", DAY, 7),
+    ("Last 30 days", "30 Days", DAY, 30),
+    ("Everything recorded", "All", 0, 0),
 ];
 /// Fewer would be too wide to look like a course of time.
 const FEWEST_BARS: u32 = 12;
 
 const WHERE: i32 = 0;
 const CHANGE: i32 = 1;
-const COLUMNS: [(&str, i32, i32); 6] = [
-    ("Where", LVCFMT_LEFT, 470),
-    ("Change", LVCFMT_LEFT, 160),
+/// How big the change is, beside it.
+const SIZE: i32 = 2;
+const MORE: i32 = 3;
+const FREED: i32 = 4;
+const NEW: i32 = 5;
+const COLUMNS: [(&str, i32, i32); 7] = [
+    ("Where", LVCFMT_LEFT, 400),
+    ("Change", LVCFMT_RIGHT, 84),
+    ("", LVCFMT_LEFT, 160),
     ("More", LVCFMT_RIGHT, 80),
     ("Freed", LVCFMT_RIGHT, 80),
     ("New Files", LVCFMT_RIGHT, 80),
     ("Files Gone", LVCFMT_RIGHT, 80),
 ];
-
-const GROWN: COLORREF = theme::rgb(70, 130, 220);
-const FREED: COLORREF = theme::rgb(95, 165, 95);
 
 #[derive(Clone, PartialEq)]
 struct Ask {
@@ -98,12 +103,15 @@ struct Bar {
 
 struct Window {
     window: HWND,
-    span_box: HWND,
-    drives_box: HWND,
+    formats: Formats,
+    places: HWND,
     up: HWND,
+    drives_box: HWND,
+    spans: HWND,
     chart: HWND,
     list: HWND,
     status: HWND,
+    notice: HWND,
     font: Cell<HFONT>,
     big: Cell<HFONT>,
     dpi: Cell<u32>,
@@ -234,11 +242,9 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         class.hIcon = super::tray::icon(SM_CXICON);
         class.hIconSm = super::tray::icon(SM_CXSMICON);
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        class.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
         class.lpszClassName = class_name.as_ptr();
         RegisterClassExW(&class);
         class.lpfnWndProc = Some(chart_proc);
-        class.hbrBackground = null_mut();
         class.lpszClassName = chart_name.as_ptr();
         class.hIcon = null_mut();
         class.hIconSm = null_mut();
@@ -271,14 +277,13 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             let id = id as usize as HMENU;
             CreateWindowExW(0, class.as_ptr(), text.as_ptr(), style, 0, 0, 0, 0, window, id, instance, null())
         };
-        let drop_down = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
-        let span_box = child("COMBOBOX", "", drop_down, ID_SPAN);
-        for (title, ..) in SPANS {
-            SendMessageW(span_box, CB_ADDSTRING, 0, wide(title).as_ptr() as LPARAM);
-        }
-        SendMessageW(span_box, CB_SETCURSEL, 0, 0);
-        let drives_box = child("COMBOBOX", "", drop_down, ID_DRIVES);
-        let up = child("BUTTON", "Up", WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON as u32, ID_UP);
+        let places = look::places_button(window);
+        let up = look::button(window, ID_UP, "Up", look::UP | look::QUIET);
+        EnableWindow(up, 0);
+        let drives_box = child("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, ID_DRIVES);
+        let spans = child("SysTabControl32", "", WS_TABSTOP | TCS_FIXEDWIDTH, ID_SPAN);
+        bars::add_tabs(spans, &SPANS.map(|s| s.1));
+        SetWindowSubclass(spans, Some(bars::tabs_proc), 1, 0);
         let chart = child(CHART_CLASS, "", 0, ID_CHART);
         let style = WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS;
         let list = child("SysListView32", "", style, ID_LIST);
@@ -295,14 +300,19 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             column.pszText = title.as_mut_ptr();
             SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as LPARAM);
         }
+        let notice = look::notice(window, ID_NOTICE);
+        look::explain(window, &[(places, look::PLACES_TIP), (up, "Up (Backspace)")]);
         let made = Window {
             window,
-            span_box,
-            drives_box,
+            formats: Formats::new(),
+            places,
             up,
+            drives_box,
+            spans,
             chart,
             list,
             status,
+            notice,
             font: Cell::new(null_mut()),
             big: Cell::new(null_mut()),
             dpi: Cell::new(GetDpiForWindow(window)),
@@ -373,13 +383,13 @@ impl Scale {
 
 /// When the chart begins, unless that depends on what is recorded.
 fn first_bar(span: usize, now: u32, offset: i64) -> Option<u32> {
-    let (_, size, count) = SPANS[span];
+    let (.., size, count) = SPANS[span];
     let scale = (count > 0).then(|| Scale::new(size, offset))?;
     Some(scale.start(scale.number(now) + 1 - count as i64))
 }
 
 fn bars(report: &Report, span: usize, now: u32, offset: i64) -> Vec<Bar> {
-    let (_, size, count) = SPANS[span];
+    let (.., size, count) = SPANS[span];
     // Nothing at all is known before the first drive is.
     let began = if report.began == 0 { now } else { report.began };
     let size = match now.saturating_sub(began) {
@@ -406,7 +416,7 @@ fn bars(report: &Report, span: usize, now: u32, offset: i64) -> Vec<Bar> {
 fn round_up(bytes: u64) -> u64 {
     let mut unit = 1 << 20;
     loop {
-        for n in [1, 2, 5, 10, 20, 50, 100, 200, 500] {
+        for n in [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 150, 200, 300, 400, 500, 600, 800] {
             if bytes <= n * unit {
                 return n * unit;
             }
@@ -443,9 +453,12 @@ impl Window {
                     DeleteObject(old);
                 }
             }
-            for control in [self.span_box, self.drives_box, self.up, self.list, self.status] {
+            let controls = [self.places, self.up, self.drives_box, self.spans, self.list, self.status, self.notice];
+            for control in controls {
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
+            bars::lay_out_header(self.list);
+            look::set_closed_height(self.drives_box, look::bar(self.window, font).height);
             for (i, &(_, _, width)) in COLUMNS.iter().enumerate() {
                 SendMessageW(self.list, LVM_SETCOLUMNWIDTH, i, self.scaled(width) as LPARAM);
             }
@@ -462,16 +475,22 @@ impl Window {
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(self.status, &mut r);
             let bottom = client.bottom - (r.bottom - r.top);
-            let bar = super::closed_height(self.span_box).max(self.scaled(24));
-            let gap = self.scaled(4);
-            let (span, drives, up) = (self.scaled(170), self.scaled(330).min(client.right / 2), self.scaled(48));
-            MoveWindow(self.span_box, gap, gap, span, self.scaled(300), 1);
-            MoveWindow(self.drives_box, 2 * gap + span, gap, drives, self.scaled(400), 1);
-            MoveWindow(self.up, 3 * gap + span + drives, gap, up, bar, 1);
-            let top = bar + 2 * gap;
-            let chart = self.scaled(230).min((bottom - top) / 2).max(0);
+            let bar = look::bar(self.window, self.font.get());
+            let mut x = look::place_first(self.places, &bar);
+            let up = look::button_width(self.up);
+            MoveWindow(self.up, x, bar.top, up, bar.height, 1);
+            x += up + bar.gap;
+            let spans = bars::fit_tabs(self.spans, self.font.get(), bar.below - 1);
+            let spans_x = (client.right - spans - bar.gap).max(x);
+            MoveWindow(self.spans, spans_x, 0, spans, bar.below - 1, 1);
+            let drives = self.scaled(380).min(spans_x - bar.gap * 2 - x).max(0);
+            MoveWindow(self.drives_box, x, bar.top, drives, self.scaled(400), 1);
+            let top = bar.below;
+            let chart = self.scaled(224).min((bottom - top) / 2).max(0);
             MoveWindow(self.chart, 0, top, client.right, chart, 1);
             MoveWindow(self.list, 0, top + chart, client.right, (bottom - top - chart).max(0), 1);
+            MoveWindow(self.notice, 0, top, client.right, (bottom - top).max(0), 1);
+            bars::fill_list(self.list, WHERE as usize, self.scaled(240));
         }
     }
 
@@ -485,10 +504,12 @@ impl Window {
 
     fn go_to(&self, path: String) {
         *self.path.borrow_mut() = path;
-        let is_inside = !self.path.borrow().is_empty();
+        let path = self.path.borrow().clone();
+        let title = if path.is_empty() { String::new() } else { format!("{path} - ") };
         unsafe {
             self.fill_drives();
-            EnableWindow(self.up, is_inside as i32);
+            EnableWindow(self.up, !path.is_empty() as i32);
+            SetWindowTextW(self.window, wide(&format!("{title}What Changed - {TITLE}")).as_ptr());
         }
         self.refresh();
     }
@@ -527,10 +548,15 @@ impl Window {
             let answer = match answer {
                 Ok(a) => a,
                 Err(why) => {
+                    // What was there before is still worth seeing.
+                    if self.bars.borrow().is_empty() {
+                        look::say_away(self.notice, &why);
+                    }
                     *self.problem.borrow_mut() = why;
                     return self.show_status();
                 }
             };
+            look::say_away(self.notice, "");
             if answer.ask != self.wanted() {
                 return;
             }
@@ -568,9 +594,9 @@ impl Window {
                 let order = match column {
                     WHERE => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
                     CHANGE => x.net().cmp(&y.net()),
-                    2 => x.grown.cmp(&y.grown),
-                    3 => x.freed.cmp(&y.freed),
-                    4 => x.new.cmp(&y.new),
+                    MORE => x.grown.cmp(&y.grown),
+                    FREED => x.freed.cmp(&y.freed),
+                    NEW => x.new.cmp(&y.new),
                     _ => x.gone.cmp(&y.gone),
                 };
                 if descending { order.reverse() } else { order }
@@ -668,43 +694,32 @@ impl Window {
         let items = self.items.borrow();
         let Some(i) = items.get(index) else { return String::new() };
         let some = |n: u64, text: String| if n == 0 { String::new() } else { text };
+        let count = |n: u32| some(n as u64, self.formats.number(n as u64));
         match column {
             WHERE if !i.exists => format!("{}  (gone by now)", i.path),
             WHERE if i.rest => format!("{}  (the rest of it)", i.path),
             WHERE => i.path.clone(),
             CHANGE => signed(i.change.net()),
-            2 => some(i.change.grown, human(i.change.grown)),
-            3 => some(i.change.freed, human(i.change.freed)),
-            4 => some(i.change.new as u64, i.change.new.to_string()),
-            _ => some(i.change.gone as u64, i.change.gone.to_string()),
+            SIZE => String::new(),
+            MORE => some(i.change.grown, human(i.change.grown)),
+            FREED => some(i.change.freed, human(i.change.freed)),
+            NEW => count(i.change.new),
+            _ => count(i.change.gone),
         }
     }
 
-    /// A bar as long as the change is big, with the change on it.
-    unsafe fn draw_change(&self, dc: HDC, index: usize) -> bool {
+    /// A bar as long as the change is big.
+    unsafe fn draw_size(&self, dc: HDC, index: usize) -> bool {
         unsafe {
             let items = self.items.borrow();
             let Some(item) = items.get(index) else { return false };
             let most = items.iter().map(|i| i.change.net().unsigned_abs()).max().unwrap_or(1).max(1);
-            let mut r = RECT { left: LVIR_BOUNDS as i32, top: CHANGE, right: 0, bottom: 0 };
+            let mut r = RECT { left: LVIR_BOUNDS as i32, top: SIZE, right: 0, bottom: 0 };
             SendMessageW(self.list, LVM_GETSUBITEMRECT, index, &mut r as *mut _ as LPARAM);
-            let edge = self.scaled(3);
-            let net = item.change.net();
-            let width = (r.right - r.left - 2 * edge) as f64 * net.unsigned_abs() as f64 / most as f64;
-            let fill = RECT {
-                left: r.left + edge,
-                top: r.top + edge,
-                right: r.left + edge + (width.round() as i32).max(1),
-                bottom: r.bottom - edge,
-            };
-            FillRect(dc, &fill, theme::brush(if net < 0 { FREED } else { GROWN }));
-            let old = SelectObject(dc, self.font.get());
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, theme::palette().text);
-            r.left += 2 * edge;
-            let text = wide(&self.cell(index, CHANGE));
-            DrawTextW(dc, text.as_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, old);
+            InflateRect(&mut r, -self.scaled(4), -self.scaled(5));
+            let (p, net) = (theme::palette(), item.change.net());
+            let color = if net < 0 { p.good } else { p.accent };
+            look::share(dc, &r, net.unsigned_abs() as f64 / most as f64, color, false);
             true
         }
     }
@@ -714,10 +729,10 @@ impl Window {
     /// Where the columns are: left, right, top, bottom, within a size.
     fn plot(&self, width: i32, height: i32) -> RECT {
         RECT {
-            left: self.scaled(64),
-            top: self.scaled(48),
-            right: width - self.scaled(12),
-            bottom: height - self.scaled(24),
+            left: self.scaled(62),
+            top: self.scaled(44),
+            right: width - self.scaled(8),
+            bottom: height - self.scaled(21),
         }
     }
 
@@ -734,19 +749,7 @@ impl Window {
 
     unsafe fn paint_chart(&self, window: HWND) {
         unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let screen = BeginPaint(window, &mut ps);
-            let mut r: RECT = std::mem::zeroed();
-            GetClientRect(window, &mut r);
-            let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, r.right.max(1), r.bottom.max(1));
-            let old = SelectObject(dc, bitmap);
-            self.draw_chart(dc, r.right, r.bottom);
-            BitBlt(screen, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
-            SelectObject(dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            EndPaint(window, &ps);
+            draw::paint(window, |dc, r| self.draw_chart(dc, r.right, r.bottom));
         }
     }
 
@@ -756,6 +759,10 @@ impl Window {
             FillRect(dc, &RECT { left: 0, top: 0, right: width, bottom: height }, theme::brush(colors.window));
             SetBkMode(dc, TRANSPARENT as i32);
             let bars = self.bars.borrow();
+            // Nothing is known yet.
+            if bars.is_empty() {
+                return;
+            }
             let p = self.plot(width, height);
             let pad = self.scaled(12);
             let old = SelectObject(dc, self.big.get());
@@ -778,7 +785,7 @@ impl Window {
                 Some(b) => (b.change, format!("{} to {}", day(b.start, offset), day(b.end - 1, offset))),
                 None => (self.total.get(), SPANS[self.span.get()].0.to_string()),
             };
-            let head = RECT { left: pad, top: self.scaled(6), right: width - pad, bottom: self.scaled(38) };
+            let head = RECT { left: pad, top: self.scaled(4), right: width - pad, bottom: self.scaled(34) };
             let mut x = head.left;
             let mut add = |text: &str, color: COLORREF, font: HFONT| {
                 SelectObject(dc, font);
@@ -792,12 +799,12 @@ impl Window {
             add(&signed(change.net()), colors.text, self.big.get());
             add(&format!("    {when}:    "), colors.gray, font);
             // These tell what the colors mean.
-            add("\u{25A0} ", GROWN, font);
+            add("\u{25A0} ", colors.accent, font);
             add(&format!("{} more    ", human(change.grown)), colors.gray, font);
-            add("\u{25A0} ", FREED, font);
+            add("\u{25A0} ", colors.good, font);
             add(&format!("{} freed", human(change.freed)), colors.gray, font);
 
-            if bars.is_empty() || p.right <= p.left || p.bottom <= p.top {
+            if p.right <= p.left || p.bottom <= p.top {
                 SelectObject(dc, old);
                 return;
             }
@@ -859,10 +866,10 @@ impl Window {
                 };
                 // Whatever happened can be seen, however little.
                 if b.change.grown > 0 {
-                    column(y(b.change.grown as f64).min(y(0.0) - 1), y(0.0), GROWN);
+                    column(y(b.change.grown as f64).min(y(0.0) - 1), y(0.0), colors.accent);
                 }
                 if b.change.freed > 0 {
-                    column(y(0.0) + 1, y(-(b.change.freed as f64)).max(y(0.0) + 2), FREED);
+                    column(y(0.0) + 1, y(-(b.change.freed as f64)).max(y(0.0) + 2), colors.good);
                 }
                 // As many labels as fit.
                 let text = if hourly {
@@ -994,21 +1001,24 @@ impl Window {
                     let index = draw.nmcd.dwItemSpec;
                     Some(match draw.nmcd.dwDrawStage {
                         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
-                        BEFORE_SUBITEM if draw.iSubItem == CHANGE && self.draw_change(draw.nmcd.hdc, index) => {
+                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW | look::behind_row(draw),
+                        BEFORE_SUBITEM if draw.iSubItem == SIZE && self.draw_size(draw.nmcd.hdc, index) => {
                             CDRF_SKIPDEFAULT
                         }
                         BEFORE_SUBITEM => {
-                            let colors = theme::palette();
                             let exists = self.items.borrow().get(index).is_some_and(|i| i.exists);
-                            draw.clrText = if exists { colors.text } else { colors.gray };
+                            draw.clrText =
+                                if exists { look::row_text(self.list, index) } else { theme::palette().gray };
                             CDRF_DODEFAULT
                         }
                         _ => CDRF_DODEFAULT,
                     } as LRESULT)
                 }
                 LVN_COLUMNCLICK => {
-                    let column = (*(header as *const NMLISTVIEW)).iSubItem;
+                    let column = match (*(header as *const NMLISTVIEW)).iSubItem {
+                        SIZE => CHANGE,
+                        column => column,
+                    };
                     let (now, descending) = self.sort.get();
                     self.sort.set((column, if now == column { !descending } else { column != WHERE }));
                     self.show_sort();
@@ -1045,7 +1055,7 @@ impl Window {
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = theme::control_color(message, wparam) {
+        if let Some(r) = theme::control_color(window, message, wparam) {
             return r;
         }
         if message == WM_SETTINGCHANGE {
@@ -1056,6 +1066,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 let answer = Box::from_raw(lparam as *mut Result<Answer, String>);
                 with(|w| w.answered(*answer));
                 return 0;
+            }
+            WM_ERASEBKGND => {
+                if let Some(below) = with(|w| look::bar(window, w.font.get()).below) {
+                    return look::erase(window, wparam, below);
+                }
             }
             WM_SIZE => {
                 with(|w| w.layout());
@@ -1089,12 +1104,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_COMMAND => {
                 let (id, code) = (wparam as u16, (wparam >> 16) as u32);
                 with(|w| match (id, code) {
-                    (ID_SPAN, CBN_SELCHANGE) => {
-                        let at = SendMessageW(w.span_box, CB_GETCURSEL, 0, 0).max(0) as usize;
-                        w.span.set(at.min(SPANS.len() - 1));
-                        w.picked.set(None);
-                        w.refresh();
-                    }
                     (ID_DRIVES, CBN_SELCHANGE) => {
                         let at = SendMessageW(w.drives_box, CB_GETCURSEL, 0, 0).max(0) as usize;
                         let drive = at.checked_sub(1).and_then(|i| w.drives.borrow().get(i).map(|d| d.0.clone()));
@@ -1105,7 +1114,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                         }
                     }
                     (ID_UP, BN_CLICKED) => w.go_up(),
+                    (look::ID_PLACES, BN_CLICKED) => look::places_menu(window),
                     _ => {}
+                });
+                return 0;
+            }
+            WM_NOTIFY if (*(lparam as *const NMHDR)).code == TCN_SELCHANGE => {
+                with(|w| {
+                    let at = SendMessageW(w.spans, TCM_GETCURSEL, 0, 0).max(0) as usize;
+                    w.span.set(at.min(SPANS.len() - 1));
+                    w.picked.set(None);
+                    w.refresh();
                 });
                 return 0;
             }
@@ -1289,7 +1308,7 @@ mod tests {
         for (path, up) in [(r"C:\a\b", r"C:\a"), (r"C:\a", r"C:\"), (r"C:\", ""), ("", "")] {
             assert_eq!(parent_of(path), up);
         }
-        assert_eq!([round_up(0), round_up(3 << 20), round_up(501 << 20)], [1 << 20, 5 << 20, 1 << 30]);
+        assert_eq!([round_up(0), round_up(3 << 20), round_up(501 << 20)], [1 << 20, 3 << 20, 600 << 20]);
     }
 
     /// Keeps a made-up history on the pipe in `ISSAI_SAMPLE` for a while, to look at the window.

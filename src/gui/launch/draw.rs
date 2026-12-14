@@ -97,7 +97,7 @@ impl Launcher {
                 let y = s(INPUT + GAP) + (i - top) as i32 * s(ROW);
                 let row = rect(s(GAP), y, client.right - s(GAP), y + s(ROW));
                 if i == chosen {
-                    SelectObject(dc, theme::brush(p.hot));
+                    SelectObject(dc, theme::brush(p.selected));
                     SelectObject(dc, GetStockObject(NULL_PEN));
                     RoundRect(dc, row.left, row.top, row.right + 1, row.bottom + 1, s(8), s(8));
                 }

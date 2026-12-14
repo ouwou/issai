@@ -33,12 +33,14 @@ impl Rect {
 
 const NONE: u32 = u32::MAX;
 /// How high the cushion of the outermost rectangle is, and how much lower each level within.
-const HEIGHT: f64 = 0.5;
+const HEIGHT: f64 = 0.3;
 const FALLOFF: f64 = 0.8;
 /// Light from the top left, and how much of it is everywhere.
 const LIGHT: [f64; 3] = [-0.09759, -0.19518, 0.97590];
-const AMBIENT: f64 = 0.18;
+const AMBIENT: f64 = 0.74;
 const DIFFUSE: f64 = 1.0 - AMBIENT;
+/// Smallest leaf, in pixels, with a line between it and the next.
+const APART: usize = 7;
 
 /// Where each node of a map goes, in the order of the nodes.
 #[derive(Default)]
@@ -127,7 +129,8 @@ impl Layout {
     }
 
     /// Paints every leaf in its colour into a `width` by `height` picture of 0x00RRGGBB pixels.
-    pub fn paint(&self, colors: &[[u8; 3]], width: usize, height: usize, pixels: &mut [u32]) {
+    /// `between` is how bright the lines between them are.
+    pub fn paint(&self, colors: &[[u8; 3]], between: u8, width: usize, height: usize, pixels: &mut [u32]) {
         pixels.fill(0x00_20_20_20);
         for (i, rect) in self.rects.iter().enumerate() {
             if !self.leaves[i] {
@@ -137,6 +140,7 @@ impl Layout {
             let (x0, x1) = (x0.clamp(0, width as i32) as usize, x1.clamp(0, width as i32) as usize);
             let (y0, y1) = (y0.clamp(0, height as i32) as usize, y1.clamp(0, height as i32) as usize);
             let s = self.surfaces[i];
+            let has_lines = x1 - x0.min(x1) >= APART && y1 - y0.min(y1) >= APART;
             let [r, g, b] = colors.get(i).copied().unwrap_or([128, 128, 128]).map(|c| c as f64);
             for y in y0..y1 {
                 let ny = -(2.0 * s[1] * (y as f64 + 0.5) + s[3]);
@@ -145,7 +149,11 @@ impl Layout {
                     let nx = -(2.0 * s[0] * (x as f64 + 0.5) + s[2]);
                     let cos = (nx * LIGHT[0] + ny * LIGHT[1] + LIGHT[2]) / (nx * nx + ny * ny + 1.0).sqrt();
                     let light = AMBIENT + DIFFUSE * cos.max(0.0);
-                    let c = |v: f64| (v * light * 1.15).min(255.0) as u32;
+                    let is_line = has_lines && (x + 1 == x1 || y + 1 == y1);
+                    let c = |v: f64| {
+                        let v = (v * light * 1.06).min(255.0);
+                        (if is_line { (v + between as f64 * 2.0) / 3.0 } else { v }) as u32
+                    };
                     *pixel = c(r) << 16 | c(g) << 8 | c(b);
                 }
             }
@@ -299,7 +307,7 @@ mod tests {
         }
         assert_eq!(l.hit(-1.0, 5.0), None);
         let mut pixels = vec![0u32; 200 * 100];
-        l.paint(&[[200, 100, 50]; 6], 200, 100, &mut pixels);
+        l.paint(&[[200, 100, 50]; 6], 255, 200, 100, &mut pixels);
         assert!(pixels.iter().all(|&p| p != 0x00_20_20_20), "every pixel belongs to a leaf");
         // Cushions: brighter towards the top left of a rectangle than at its bottom right.
         let r = l.rects[2];

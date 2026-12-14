@@ -29,10 +29,10 @@ use windows_sys::core::{GUID, PCWSTR, w};
 
 use super::arrive;
 use super::window::{self, is_explorer};
-use crate::gui::tasks::bars;
 use crate::gui::{
     COPY_SEARCH, TITLE, WM_ENTRY_CRASHED, WM_USAGE_CLOSED, changes, main_window, tell_main, theme, usage, wide,
 };
+use crate::gui::{bars, look};
 use crate::registry::{Key, Root, Value, delete_if_empty, delete_tree};
 
 /// What Explorer knows the entry as.
@@ -142,6 +142,7 @@ struct Side {
     host: HWND,
     container: HWND,
     pipe: String,
+    places: HWND,
     tabs: HWND,
     search: HWND,
     pages: [Cell<HWND>; 2],
@@ -221,6 +222,9 @@ unsafe fn live(container: HWND, pipe: String) {
                     PostMessageW(container, message.message, message.wParam, message.lParam);
                     continue;
                 }
+                if look::translate(&message) {
+                    continue;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -240,7 +244,6 @@ unsafe fn create(container: HWND, pipe: String) -> bool {
         class.lpfnWndProc = Some(host_proc);
         class.hInstance = instance;
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        class.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
         class.lpszClassName = name.as_ptr();
         RegisterClassW(&class);
         let mut r: RECT = std::mem::zeroed();
@@ -269,13 +272,16 @@ unsafe fn create(container: HWND, pipe: String) -> bool {
             let (style, id) = (WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, id as usize as HMENU);
             CreateWindowExW(0, class.as_ptr(), text.as_ptr(), style, 0, 0, 0, 0, host, id, instance, null())
         };
+        let places = look::places_button(host);
+        look::explain(host, &[(places, look::PLACES_TIP)]);
         let tabs = child("SysTabControl32", "", TCS_FIXEDWIDTH, ID_TABS);
         bars::add_tabs(tabs, &["Disk Usage", "What Changed"]);
         SetWindowSubclass(tabs, Some(bars::tabs_proc), 1, 0);
         SetWindowSubclass(tabs, Some(tabs_keys), 2, 0);
         let search = child("BUTTON", "&Search Everything", BS_PUSHBUTTON as u32, ID_SEARCH);
         let pages = [const { Cell::new(null_mut()) }; 2];
-        let side = Side { host, container, pipe, tabs, search, pages, font: Cell::new(null_mut()), dpi: Cell::new(0) };
+        let side =
+            Side { host, container, pipe, places, tabs, search, pages, font: Cell::new(null_mut()), dpi: Cell::new(0) };
         SIDE.with(|s| s.set(side).ok().expect("one for each thread"));
         theme::apply(host);
         with(|s| s.apply_dpi());
@@ -333,10 +339,6 @@ fn go(path: &[u16], how: fn(&window::Window, &[u16]) -> io::Result<()>) -> bool 
 }
 
 impl Side {
-    fn scaled(&self, n: i32) -> i32 {
-        n * self.dpi.get() as i32 / 96
-    }
-
     /// Only windows of their own are told when the size of a pixel changes.
     unsafe fn resized(&self) {
         unsafe {
@@ -359,12 +361,10 @@ impl Side {
             let (size, to) = (metrics.cbSize, (&raw mut metrics).cast());
             SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, size, to, 0, dpi);
             let font = CreateFontIndirectW(&metrics.lfMessageFont);
-            for control in [self.tabs, self.search] {
+            for control in [self.places, self.tabs, self.search] {
                 SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
             }
             DeleteObject(self.font.replace(font));
-            let size = self.scaled(28) << 16 | self.scaled(112);
-            SendMessageW(self.tabs, TCM_SETITEMSIZE, 0, size as LPARAM);
             self.layout();
         }
     }
@@ -373,12 +373,17 @@ impl Side {
         unsafe {
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(self.host, &mut r);
-            let (bar, gap) = (self.scaled(30), self.scaled(3));
-            let button = self.scaled(130).min(r.right / 2);
-            MoveWindow(self.tabs, 0, 0, (r.right - button - 2 * gap).max(0), bar, 1);
-            MoveWindow(self.search, r.right - button - gap, gap, button, bar - 2 * gap, 1);
+            let bar = look::bar(self.host, self.font.get());
+            let cat = look::button_width(self.places);
+            MoveWindow(self.places, bar.gap, bar.top, cat, bar.height, 1);
+            let x = bar.gap + cat + bar.gap;
+            let button = look::button_width(self.search);
+            let tabs = bars::fit_tabs(self.tabs, self.font.get(), bar.below - 1);
+            let button_x = (r.right - button - bar.gap).max(x);
+            MoveWindow(self.tabs, x, 0, tabs.min(button_x - x), bar.below - 1, 1);
+            MoveWindow(self.search, button_x, bar.top, button, bar.height, 1);
             for page in &self.pages {
-                MoveWindow(page.get(), 0, bar, r.right, (r.bottom - bar).max(0), 1);
+                MoveWindow(page.get(), 0, bar.below, r.right, (r.bottom - bar.below).max(0), 1);
             }
         }
     }
@@ -409,10 +414,15 @@ impl Side {
 
 unsafe extern "system" fn host_proc(window: HWND, number: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = theme::control_color(number, wparam) {
+        if let Some(r) = theme::control_color(window, number, wparam) {
             return r;
         }
         match number {
+            WM_ERASEBKGND => {
+                if let Some(below) = with(|s| look::bar(window, s.font.get()).below) {
+                    return look::erase(window, wparam, below);
+                }
+            }
             WM_SIZE => {
                 with(|s| s.resized());
                 return 0;
@@ -447,6 +457,10 @@ unsafe extern "system" fn host_proc(window: HWND, number: u32, wparam: WPARAM, l
             }
             WM_COMMAND if wparam as u16 == ID_SEARCH => {
                 tell_main(COPY_SEARCH, "");
+                return 0;
+            }
+            WM_COMMAND if wparam as u16 == look::ID_PLACES => {
+                look::places_menu(window);
                 return 0;
             }
             WM_DESTROY => {

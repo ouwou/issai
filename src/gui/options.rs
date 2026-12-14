@@ -61,68 +61,96 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
             font,
             dpi,
             "Options - issai",
-            (388, 534),
+            (772, 344),
             |d| {
-                let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
-                d.add("STATIC", "Show or hide &hotkey:", 0, -1, [16, 19, 150, 20]);
-                let hotkey = d.add("msctls_hotkey32", "", WS_TABSTOP | WS_BORDER, ID_HOTKEY, [172, 16, 200, 24]);
-                // A plain letter would make it impossible to type that letter anywhere.
-                const NONE_OR_SHIFT: usize = 1 | 2;
-                const CONTROL_ALT: isize = 6;
-                d.send(ID_HOTKEY, HKM_SETRULES, NONE_OR_SHIFT, CONTROL_ALT);
-                d.send(ID_HOTKEY, HKM_SETHOTKEY, now.hotkey as usize, 0);
-                let text = "&Keep running in the notification area when closed";
-                d.add("BUTTON", text, check, ID_BACKGROUND, [16, 52, 360, 22]);
-                d.send(ID_BACKGROUND, BM_SETCHECK, now.background as usize, 0);
-                let text = "&Start with Windows, in the background";
-                d.add("BUTTON", text, check, ID_STARTUP, [16, 78, 360, 22]);
-                d.send(ID_STARTUP, BM_SETCHECK, now.startup as usize, 0);
-                let text = "Let &Claude search with issai (Claude Code, Claude Desktop)";
-                d.add("BUTTON", text, check, ID_CLAUDE, [16, 104, 360, 22]);
-                d.send(ID_CLAUDE, BM_SETCHECK, now.claude as usize, 0);
-                let text = "&Including drives that may be encrypted or removed";
-                let everywhere = d.add("BUTTON", text, check, ID_EVERYWHERE, [36, 130, 340, 22]);
-                d.send(ID_EVERYWHERE, BM_SETCHECK, now.claude_everywhere as usize, 0);
-                EnableWindow(everywhere, now.claude as i32);
-                let text = "Alt+Space opens the &Quick Launcher, for apps, files and settings";
-                d.add("BUTTON", text, check, ID_LAUNCHER, [16, 156, 360, 22]);
-                d.send(ID_LAUNCHER, BM_SETCHECK, now.launcher as usize, 0);
-                let text = "Windows+&S opens issai instead of Windows search";
-                d.add("BUTTON", text, check, ID_WIN_S, [16, 182, 360, 22]);
-                d.send(ID_WIN_S, BM_SETCHECK, now.win_s as usize, 0);
-                let text = "Windows+&E opens issai's File Browser instead of File Explorer";
-                d.add("BUTTON", text, check, ID_WIN_E, [16, 208, 360, 22]);
-                d.send(ID_WIN_E, BM_SETCHECK, now.win_e as usize, 0);
-                let text = "Ctrl+Shift+Esc opens issai's Task &Manager instead of Windows'";
-                d.add("BUTTON", text, check, ID_CTRL_SHIFT_ESC, [16, 234, 360, 22]);
-                d.send(ID_CTRL_SHIFT_ESC, BM_SETCHECK, now.ctrl_shift_esc as usize, 0);
-                let text = "&Replace Windows' Task Manager on the taskbar and elsewhere";
-                d.add("BUTTON", text, check, ID_REPLACE, [16, 260, 360, 22]);
-                d.send(ID_REPLACE, BM_SETCHECK, now.replace as usize, 0);
-                d.add("STATIC", "In Windows' own File Explorer:", 0, -1, [16, 294, 360, 18]);
-                for (title, id, on) in [
-                    ("Add issai to the right-click menu of &folders and files", ID_MENU, now.menu),
-                    ("Ctrl+F &opens issai's search, in the folder shown", ID_CTRL_F, now.ctrl_f),
-                    ("Show the si&zes of folders, and sort by them", ID_SIZES, now.folder_sizes),
-                    ("Add issai to the list on the &left", ID_SIDE, now.side),
-                ] {
-                    let y = 314 + (id - ID_MENU) * 26;
-                    d.add("BUTTON", title, check, id, [36, y, 340, 22]);
+                const LEFT: i32 = 16;
+                const RIGHT: i32 = 400;
+                const WIDTH: i32 = 356;
+                const ROW: i32 = 24;
+                let check = |text: &str, id: i32, on: bool, [x, y]: [i32; 2]| {
+                    let style = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+                    let control = d.add("BUTTON", text, style, id, [x, y, WIDTH - (x - LEFT) % (RIGHT - LEFT), 22]);
                     d.send(id, BM_SETCHECK, on as usize, 0);
-                }
-                let text = "Check for &updates every day, on GitHub";
-                d.add("BUTTON", text, check, ID_UPDATES, [16, 422, 360, 22]);
-                d.send(ID_UPDATES, BM_SETCHECK, now.updates as usize, 0);
-                d.add("STATIC", "&Theme:", 0, -1, [16, 459, 150, 20]);
+                    control
+                };
+                let checks = |x: i32, y: i32, rows: &[(&str, i32, bool)]| {
+                    for (i, &(text, id, on)) in rows.iter().enumerate() {
+                        check(text, id, on, [x, y + i as i32 * ROW]);
+                    }
+                };
+
+                d.heading("General", [LEFT, 14, WIDTH, 20]);
+                d.add("STATIC", "&Theme:", 0, -1, [LEFT, 41, 150, 20]);
                 let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
-                d.add("COMBOBOX", "", list, ID_THEME, [172, 455, 200, 200]);
+                d.add("COMBOBOX", "", list, ID_THEME, [172, 38, 200, 200]);
                 for c in super::theme::Choice::ALL {
                     d.send(ID_THEME, CB_ADDSTRING, 0, super::wide(c.title()).as_ptr() as isize);
                 }
                 let at = super::theme::Choice::ALL.iter().position(|&c| c == now.theme).unwrap_or(0);
                 d.send(ID_THEME, CB_SETCURSEL, at, 0);
-                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [204, 496, 80, 26]);
-                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [292, 496, 80, 26]);
+                checks(
+                    LEFT,
+                    69,
+                    &[
+                        ("&Keep running in the notification area when closed", ID_BACKGROUND, now.background),
+                        ("&Start with Windows, in the background", ID_STARTUP, now.startup),
+                        ("Check for &updates every day, on GitHub", ID_UPDATES, now.updates),
+                    ],
+                );
+
+                d.heading("Keys", [LEFT, 154, WIDTH, 20]);
+                d.add("STATIC", "Show or hide &hotkey:", 0, -1, [LEFT, 181, 150, 20]);
+                let hotkey = d.add("msctls_hotkey32", "", WS_TABSTOP | WS_BORDER, ID_HOTKEY, [172, 178, 200, 24]);
+                // A plain letter would make it impossible to type that letter anywhere.
+                const NONE_OR_SHIFT: usize = 1 | 2;
+                const CONTROL_ALT: isize = 6;
+                d.send(ID_HOTKEY, HKM_SETRULES, NONE_OR_SHIFT, CONTROL_ALT);
+                d.send(ID_HOTKEY, HKM_SETHOTKEY, now.hotkey as usize, 0);
+                checks(
+                    LEFT,
+                    209,
+                    &[
+                        (
+                            "Alt+Space opens the &Quick Launcher, for apps, files and settings",
+                            ID_LAUNCHER,
+                            now.launcher,
+                        ),
+                        ("&Windows+S opens issai instead of Windows search", ID_WIN_S, now.win_s),
+                        ("Windows+&E opens issai's File Browser instead of File Explorer", ID_WIN_E, now.win_e),
+                    ],
+                );
+
+                d.heading("Task Manager", [RIGHT, 14, WIDTH, 20]);
+                checks(
+                    RIGHT,
+                    36,
+                    &[
+                        ("Ctrl+Shift+Esc o&pens issai's instead of Windows'", ID_CTRL_SHIFT_ESC, now.ctrl_shift_esc),
+                        ("&Replace Windows' on the taskbar and elsewhere", ID_REPLACE, now.replace),
+                    ],
+                );
+
+                d.heading("In Windows' Own File Explorer", [RIGHT, 97, WIDTH, 20]);
+                checks(
+                    RIGHT,
+                    119,
+                    &[
+                        ("Add issai to the right-click menu of &folders and files", ID_MENU, now.menu),
+                        ("Ctrl+F &opens issai's search, in the folder shown", ID_CTRL_F, now.ctrl_f),
+                        ("Show the si&zes of folders, and sort by them", ID_SIZES, now.folder_sizes),
+                        ("Add issai to the list on the &left", ID_SIDE, now.side),
+                    ],
+                );
+
+                d.heading("Claude", [RIGHT, 228, WIDTH, 20]);
+                let text = "Let &Claude search with issai (Claude Code, Claude Desktop)";
+                check(text, ID_CLAUDE, now.claude, [RIGHT, 250]);
+                let text = "&Including drives that may be encrypted or removed";
+                let everywhere = check(text, ID_EVERYWHERE, now.claude_everywhere, [RIGHT + 20, 274]);
+                EnableWindow(everywhere, now.claude as i32);
+
+                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [588, 306, 80, 26]);
+                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [676, 306, 80, 26]);
                 hotkey
             },
             move |d, id, _| {

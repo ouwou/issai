@@ -2,13 +2,14 @@
 //!
 //! Windows has dark versions of most standard controls, used once a program asks for them through
 //! functions of uxtheme.dll that are exported only by number, as Explorer and Notepad++ use them.
-//! What has none (the text of column headers and checkboxes, status bars, the menu bar) is drawn
-//! here, and everything issai draws itself takes its colours from `palette`.
+//! What has none (the text of checkboxes, status bars, the menu bar) is drawn here or in `look`,
+//! and everything issai draws itself takes its colours from `palette`.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows_sys::Win32::Foundation::*;
@@ -28,7 +29,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::BOOL;
 
-use super::wide;
+use super::{bars, draw};
+use super::{look, wide};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Choice {
@@ -65,9 +67,15 @@ impl Choice {
 
 static CHOICE: AtomicU8 = AtomicU8::new(0);
 static DARK: AtomicBool = AtomicBool::new(false);
+static CONTRAST: AtomicBool = AtomicBool::new(false);
 
 pub fn is_dark() -> bool {
     DARK.load(Ordering::Relaxed)
+}
+
+/// Whether the user picked the colours, for high contrast.
+pub fn is_contrast() -> bool {
+    CONTRAST.load(Ordering::Relaxed)
 }
 
 fn choice() -> Choice {
@@ -107,14 +115,18 @@ pub fn is_windows_dark() -> bool {
     !high_contrast() && system_dark()
 }
 
-/// Dark, as chosen. High contrast always wins, with the colours the user picked for it.
-fn wanted() -> bool {
-    !high_contrast()
+/// Dark, as chosen, or in high contrast, which always wins, with the colours the user picked.
+fn look() -> (bool, bool) {
+    let contrast = high_contrast();
+    let dark = !contrast
         && match choice() {
             Choice::System => system_dark(),
             Choice::Light => false,
             Choice::Dark => true,
-        }
+        };
+    DARK.store(dark, Ordering::Relaxed);
+    CONTRAST.store(contrast, Ordering::Relaxed);
+    (dark, contrast)
 }
 
 /// The version of Windows, as the number of its build, such as 19045.
@@ -185,20 +197,18 @@ unsafe fn allow_dark(window: HWND, dark: bool) {
 /// At start, before any window.
 pub fn init(chosen: Choice) {
     CHOICE.store(chosen as u8, Ordering::Relaxed);
-    let dark = wanted();
-    DARK.store(dark, Ordering::Relaxed);
-    set_app_mode(dark);
+    set_app_mode(look().0);
     begin_thread();
 }
 
 thread_local! {
     /// How the windows of this thread look.
-    static SHOWN: Cell<bool> = const { Cell::new(false) };
+    static SHOWN: Cell<(bool, bool)> = const { Cell::new((false, false)) };
 }
 
 /// For every other thread with windows, before it has any.
 pub fn begin_thread() {
-    SHOWN.set(is_dark());
+    SHOWN.set((is_dark(), is_contrast()));
 }
 
 /// After Options; whether it looks different now.
@@ -210,12 +220,11 @@ pub fn choose(chosen: Choice) -> bool {
 /// After a change of Windows' settings: whether it looks different now. Then all windows of this
 /// thread have been made to match.
 pub fn refresh() -> bool {
-    let dark = wanted();
-    DARK.store(dark, Ordering::Relaxed);
-    if SHOWN.replace(dark) == dark {
+    let look = look();
+    if SHOWN.replace(look) == look {
         return false;
     }
-    set_app_mode(dark);
+    set_app_mode(look.0);
     unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
         unsafe {
             apply(window);
@@ -257,11 +266,11 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Behind lists, trees and boxes to type in.
+    /// Behind lists, trees, boxes to type in and the bars on top.
     pub window: COLORREF,
     pub text: COLORREF,
     pub gray: COLORREF,
-    /// Behind everything else, such as dialogs, bars and the menu bar.
+    /// Behind dialogs, status bars and what separates the parts of a window.
     pub face: COLORREF,
     /// Frames of boxes.
     pub border: COLORREF,
@@ -272,66 +281,103 @@ pub struct Palette {
     pub pressed: COLORREF,
     pub icon: COLORREF,
     pub icon_disabled: COLORREF,
-    /// Where there is nothing to show yet.
-    pub empty: COLORREF,
-    pub empty_text: COLORREF,
-    /// Frames of the bars that show a share.
-    pub bar_frame: COLORREF,
+    /// Says where to look: the chosen tab, the box with the keyboard, the size of something.
+    pub accent: COLORREF,
+    /// Behind what is selected, and the same while the keyboard is elsewhere.
+    pub selected: COLORREF,
+    pub selected_away: COLORREF,
+    pub selected_text: COLORREF,
+    /// Space that became free.
+    pub good: COLORREF,
+    /// What is left of a bar that shows a share.
+    pub track: COLORREF,
 }
 
 pub fn palette() -> Palette {
     let system = |i| unsafe { GetSysColor(i) };
-    if is_dark() {
+    if is_contrast() {
+        let (window, text) = (system(COLOR_WINDOW), system(COLOR_WINDOWTEXT));
+        Palette {
+            window,
+            text,
+            gray: text,
+            face: window,
+            border: text,
+            line: text,
+            hot: window,
+            pressed: window,
+            icon: text,
+            icon_disabled: system(COLOR_GRAYTEXT),
+            accent: system(COLOR_HIGHLIGHT),
+            selected: system(COLOR_HIGHLIGHT),
+            selected_away: system(COLOR_HIGHLIGHT),
+            selected_text: system(COLOR_HIGHLIGHTTEXT),
+            good: system(COLOR_HOTLIGHT),
+            track: window,
+        }
+    } else if is_dark() {
         Palette {
             window: rgb(25, 25, 25),
             text: rgb(255, 255, 255),
-            gray: rgb(150, 150, 150),
+            gray: rgb(160, 160, 166),
             face: rgb(32, 32, 32),
-            border: rgb(80, 80, 80),
-            line: rgb(55, 55, 55),
-            hot: rgb(55, 55, 55),
-            pressed: rgb(75, 75, 75),
+            border: rgb(80, 79, 86),
+            line: rgb(52, 51, 56),
+            hot: rgb(45, 43, 54),
+            pressed: rgb(66, 60, 90),
             icon: rgb(230, 230, 230),
             icon_disabled: rgb(95, 95, 95),
-            empty: rgb(45, 45, 45),
-            empty_text: rgb(170, 170, 170),
-            bar_frame: rgb(85, 90, 100),
+            accent: rgb(0x8F, 0x79, 0xF2),
+            selected: rgb(58, 50, 94),
+            selected_away: rgb(50, 49, 56),
+            selected_text: rgb(255, 255, 255),
+            good: rgb(0x2E, 0xA5, 0x6C),
+            track: rgb(48, 47, 54),
         }
     } else {
         Palette {
             window: system(COLOR_WINDOW),
             text: system(COLOR_WINDOWTEXT),
-            gray: system(COLOR_GRAYTEXT),
+            gray: rgb(0x68, 0x66, 0x70),
             face: system(COLOR_BTNFACE),
-            border: rgb(0xD9, 0xD9, 0xD9),
-            line: rgb(0xE5, 0xE5, 0xE5),
-            hot: rgb(0xE5, 0xF3, 0xFF),
-            pressed: rgb(0xCC, 0xE8, 0xFF),
+            border: rgb(0xC6, 0xC4, 0xCE),
+            line: rgb(0xE3, 0xE2, 0xE8),
+            hot: rgb(0xF2, 0xF0, 0xFB),
+            pressed: rgb(0xDF, 0xD8, 0xFA),
             icon: rgb(0x33, 0x33, 0x33),
-            icon_disabled: rgb(0xBB, 0xBB, 0xBB),
-            empty: system(COLOR_APPWORKSPACE),
-            empty_text: system(COLOR_WINDOW),
-            bar_frame: rgb(200, 205, 215),
+            icon_disabled: rgb(0xB4, 0xB3, 0xBA),
+            accent: rgb(0x5B, 0x3F, 0xD6),
+            selected: rgb(0xE6, 0xE0, 0xFC),
+            selected_away: rgb(0xEB, 0xEA, 0xF0),
+            selected_text: system(COLOR_WINDOWTEXT),
+            good: rgb(0x1F, 0x9D, 0x63),
+            track: rgb(0xEC, 0xEB, 0xF1),
         }
     }
 }
 
-thread_local! {
-    static BRUSHES: RefCell<HashMap<COLORREF, isize>> = RefCell::new(HashMap::new());
-}
+/// Handles of things to draw with, by color or size. There are only a few, so they are kept for as
+/// long as the program runs, and shared by its threads, which come and go with Explorer's windows.
+pub type Kept = Mutex<BTreeMap<u32, isize>>;
 
-/// Kept for as long as the program runs; there are only a few colours.
 pub fn brush(color: COLORREF) -> HBRUSH {
-    BRUSHES.with(|b| *b.borrow_mut().entry(color).or_insert_with(|| unsafe { CreateSolidBrush(color) } as isize))
-        as HBRUSH
+    static BRUSHES: Kept = Mutex::new(BTreeMap::new());
+    let make = || unsafe { CreateSolidBrush(color) } as isize;
+    *BRUSHES.lock().unwrap().entry(color).or_insert_with(make) as HBRUSH
 }
 
 // ---- windows
 
-/// The class of the folder windows, whose background is that of lists rather than of dialogs.
-const WINDOW_COLOURED: [&str; 1] = ["issai-browse"];
+/// The classes of dialogs, whose background is not that of lists and bars.
+const FACE_COLOURED: [&str; 1] = ["issai-dialog"];
 
-fn class_of(window: HWND) -> String {
+/// What is behind the controls of a window.
+pub(super) fn ground(window: HWND) -> COLORREF {
+    let p = palette();
+    if FACE_COLOURED.contains(&class_of(window).as_str()) { p.face } else { p.window }
+}
+
+pub(super) fn class_of(window: HWND) -> String {
     let mut name = [0u16; 64];
     let n = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..n.max(0) as usize])
@@ -356,15 +402,7 @@ pub unsafe fn apply(window: HWND) {
         let attribute = if build() >= 18985 { 20 } else { 19 };
         let on: BOOL = dark as BOOL;
         DwmSetWindowAttribute(window, attribute, (&raw const on).cast(), size_of::<BOOL>() as u32);
-        let p = palette();
-        let background = if WINDOW_COLOURED.contains(&class_of(window).as_str()) { p.window } else { p.face };
-        let background = if dark {
-            brush(background)
-        } else {
-            let i = if background == p.window { COLOR_WINDOW } else { COLOR_BTNFACE };
-            GetSysColorBrush(i)
-        };
-        SetClassLongPtrW(window, GCLP_HBRBACKGROUND, background as isize);
+        SetClassLongPtrW(window, GCLP_HBRBACKGROUND, brush(ground(window)) as isize);
         unsafe extern "system" fn each(child: HWND, _: LPARAM) -> BOOL {
             unsafe { apply_control(child) };
             1
@@ -397,6 +435,7 @@ unsafe fn apply_control(control: HWND) {
                 if !header.is_null() {
                     allow_dark(header, dark);
                     set_theme(header, Some("ItemsView"));
+                    bars::take_header(control, header);
                     SendMessageW(header, WM_THEMECHANGED, 0, 0);
                 }
                 tooltips(SendMessageW(control, LVM_GETTOOLTIPS, 0, 0) as HWND);
@@ -412,7 +451,10 @@ unsafe fn apply_control(control: HWND) {
                 SendMessageW(control, TVM_SETTEXTCOLOR, 0, text);
                 tooltips(SendMessageW(control, TVM_GETTOOLTIPS, 0, 0) as HWND);
             }
-            "edit" | "combobox" => set_theme(control, if dark { Some("DarkMode_CFD") } else { None }),
+            "edit" | "combobox" => {
+                set_theme(control, if dark { Some("DarkMode_CFD") } else { None });
+                if class == "edit" { look::field(control) } else { look::drop_down(control) }
+            }
             "button" => {
                 let style = GetWindowLongW(control, GWL_STYLE) as u32 & BS_TYPEMASK as u32;
                 let check = matches!(
@@ -422,28 +464,21 @@ unsafe fn apply_control(control: HWND) {
                 set_theme(control, if dark { Some("DarkMode_Explorer") } else { None });
                 if check {
                     SetWindowSubclass(control, Some(check_proc), SUBCLASS, 0);
+                } else if matches!(style as i32, BS_PUSHBUTTON | BS_DEFPUSHBUTTON) {
+                    look::flat(control);
                 }
             }
             "msctls_statusbar32" => {
                 SetWindowSubclass(control, Some(status_proc), SUBCLASS, 0);
             }
             "toolbarwindow32" => tooltips(SendMessageW(control, TB_GETTOOLTIPS, 0, 0) as HWND),
-            "scrollbar" | "listbox" => set_theme(control, Some("Explorer")),
+            "scrollbar" => set_theme(control, Some("Explorer")),
+            "listbox" => {
+                set_theme(control, Some("Explorer"));
+                look::outline(control);
+            }
             "msctls_hotkey32" => {
                 SetWindowSubclass(control, Some(hotkey_proc), SUBCLASS, 0);
-            }
-            // Windows of issai's own with a sunken frame, such as the map of Disk Usage.
-            _ if GetWindowLongW(control, GWL_EXSTYLE) as u32 & WS_EX_CLIENTEDGE != 0 => {
-                SetWindowSubclass(control, Some(frame_proc), SUBCLASS, 0);
-                SetWindowPos(
-                    control,
-                    null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
             }
             _ => {}
         }
@@ -460,20 +495,16 @@ unsafe fn tooltips(tips: HWND) {
     }
 }
 
-const SUBCLASS: usize = 0x7EE3;
+pub const SUBCLASS: usize = 0x7EE3;
 
-/// For WM_CTLCOLOR* messages to a window: its controls' colours, when dark.
-pub unsafe fn control_color(message: u32, dc: WPARAM) -> Option<LRESULT> {
-    if !is_dark() {
-        return None;
-    }
-    let p = palette();
-    let dc = dc as HDC;
+/// For WM_CTLCOLOR* messages to a window: its controls' colours.
+pub unsafe fn control_color(window: HWND, message: u32, dc: WPARAM) -> Option<LRESULT> {
     let back = match message {
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => p.window,
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORDLG => p.face,
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => palette().window,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORDLG => ground(window),
         _ => return None,
     };
+    let (p, dc) = (palette(), dc as HDC);
     unsafe {
         SetTextColor(dc, p.text);
         SetBkColor(dc, back);
@@ -481,11 +512,11 @@ pub unsafe fn control_color(message: u32, dc: WPARAM) -> Option<LRESULT> {
     Some(brush(back) as LRESULT)
 }
 
-/// For WM_NOTIFY to a window: toolbars' text, when dark.
+/// For WM_NOTIFY to a window: the colours of toolbars.
 pub unsafe fn notify(lparam: LPARAM) -> Option<LRESULT> {
     unsafe {
         let header = &*(lparam as *const NMHDR);
-        if !is_dark() || header.code != NM_CUSTOMDRAW || class_of(header.hwndFrom) != "ToolbarWindow32" {
+        if is_contrast() || header.code != NM_CUSTOMDRAW || class_of(header.hwndFrom) != "ToolbarWindow32" {
             return None;
         }
         let draw = &mut *(lparam as *mut NMTBCUSTOMDRAW);
@@ -511,8 +542,7 @@ pub unsafe fn notify(lparam: LPARAM) -> Option<LRESULT> {
     }
 }
 
-/// The gaps between groups of buttons, which the dark style draws as wide grey bars: a thin
-/// line instead.
+/// The gaps between groups of buttons, as thin lines.
 unsafe fn separators(bar: HWND, dc: HDC) {
     unsafe {
         let p = palette();
@@ -536,7 +566,7 @@ unsafe fn separators(bar: HWND, dc: HDC) {
     }
 }
 
-/// Column headers: their text, which their dark style leaves black.
+/// A column that is being dragged elsewhere is for Windows to draw.
 unsafe extern "system" fn list_proc(
     window: HWND,
     message: u32,
@@ -546,19 +576,16 @@ unsafe extern "system" fn list_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        if message == WM_NOTIFY && is_dark() {
+        if message == WM_NOTIFY {
             let header = &*(lparam as *const NMHDR);
-            if header.code == NM_CUSTOMDRAW && header.hwndFrom == SendMessageW(window, LVM_GETHEADER, 0, 0) as HWND {
-                let draw = &*(lparam as *const NMCUSTOMDRAW);
-                match draw.dwDrawStage {
-                    CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
-                    CDDS_ITEMPREPAINT => {
-                        SetTextColor(draw.hdc, palette().text);
-                        return CDRF_DODEFAULT as LRESULT;
-                    }
-                    _ => {}
-                }
+            if matches!(header.code, HDN_BEGINDRAG | HDN_ENDDRAG) {
+                bars::dragging(header.hwndFrom, header.code == HDN_BEGINDRAG);
             }
+            if matches!(header.code, HDN_ENDTRACKW | HDN_DIVIDERDBLCLICKW) {
+                bars::columns_chosen(window);
+            }
+        } else if message == WM_NCDESTROY {
+            bars::forget(window);
         }
         DefSubclassProc(window, message, wparam, lparam)
     }
@@ -608,7 +635,7 @@ unsafe fn paint_check(window: HWND, dc: HDC) {
         let p = palette();
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(window, &mut r);
-        FillRect(dc, &r, brush(p.face));
+        FillRect(dc, &r, brush(ground(GetParent(window))));
         let style = GetWindowLongW(window, GWL_STYLE) as u32;
         let kind = style & BS_TYPEMASK as u32;
         let radio = matches!(kind as i32, BS_RADIOBUTTON | BS_AUTORADIOBUTTON);
@@ -672,33 +699,7 @@ unsafe fn paint_check(window: HWND, dc: HDC) {
     }
 }
 
-/// A sunken frame, drawn in the colours of the theme.
-unsafe extern "system" fn frame_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _: usize,
-    _: usize,
-) -> LRESULT {
-    unsafe {
-        if message != WM_NCPAINT || !is_dark() {
-            return DefSubclassProc(window, message, wparam, lparam);
-        }
-        let p = palette();
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(window, &mut r);
-        OffsetRect(&mut r, -r.left, -r.top);
-        let dc = GetWindowDC(window);
-        FrameRect(dc, &r, brush(p.border));
-        InflateRect(&mut r, -1, -1);
-        FrameRect(dc, &r, brush(p.window));
-        ReleaseDC(window, dc);
-        0
-    }
-}
-
-/// The box for choosing a hotkey, which takes no colours: drawn here when dark.
+/// The box for choosing a hotkey, which takes no colours.
 unsafe extern "system" fn hotkey_proc(
     window: HWND,
     message: u32,
@@ -708,9 +709,6 @@ unsafe extern "system" fn hotkey_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        if !is_dark() {
-            return DefSubclassProc(window, message, wparam, lparam);
-        }
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
@@ -727,7 +725,7 @@ unsafe extern "system" fn hotkey_proc(
                 SetTextColor(dc, if enabled { p.text } else { p.gray });
                 let text = wide(&hotkey_text(SendMessageW(window, HKM_GETHOTKEY, 0, 0) as u16));
                 let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window) as i32;
-                let mut area = RECT { left: r.left + 2 * dpi / 96, ..r };
+                let mut area = RECT { left: r.left + 6 * dpi / 96, ..r };
                 DrawTextW(dc, text.as_ptr(), -1, &mut area, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 let mut measured = area;
                 DrawTextW(dc, text.as_ptr(), -1, &mut measured, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
@@ -743,9 +741,15 @@ unsafe extern "system" fn hotkey_proc(
                 GetWindowRect(window, &mut r);
                 OffsetRect(&mut r, -r.left, -r.top);
                 let dc = GetWindowDC(window);
-                FrameRect(dc, &r, brush(palette().border));
+                let p = palette();
+                FrameRect(dc, &r, brush(if GetFocus() == window { p.accent } else { p.border }));
                 ReleaseDC(window, dc);
                 0
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                let result = DefSubclassProc(window, message, wparam, lparam);
+                RedrawWindow(window, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
+                result
             }
             _ => {
                 let result = DefSubclassProc(window, message, wparam, lparam);
@@ -780,7 +784,7 @@ fn hotkey_text(value: u16) -> String {
     parts.join(" + ")
 }
 
-/// Status bars, which have no dark style.
+/// Status bars, which have no dark style, and the same look in light.
 unsafe extern "system" fn status_proc(
     window: HWND,
     message: u32,
@@ -790,16 +794,10 @@ unsafe extern "system" fn status_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        if !is_dark() {
-            return DefSubclassProc(window, message, wparam, lparam);
-        }
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let dc = BeginPaint(window, &mut ps);
-                paint_status(window, dc);
-                EndPaint(window, &ps);
+                draw::paint(window, |dc, _| paint_status(window, dc));
                 0
             }
             WM_PRINTCLIENT => {

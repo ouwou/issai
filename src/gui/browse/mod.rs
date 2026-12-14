@@ -41,6 +41,8 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::text::Formats;
+use super::{draw, look};
+use crate::space::human;
 use listing::{BACKSLASH, Column, Entry, Settings, join, last_name, normalize, parent, text, wide, z};
 use pictures::{Done, Picture, Pictures};
 use service::{Answer, Ask, Service};
@@ -129,7 +131,7 @@ const C_COLUMN: u16 = 300;
 const C_PLACE: u16 = 2000;
 
 const TOOLS: [toolbar::Button; 12] = [
-    toolbar::button(C_NEW_FOLDER, 0xE8F4, "New folder"),
+    toolbar::button(C_NEW_FOLDER, 0xE8F4, "New Folder"),
     toolbar::button(C_CUT, 0xE8C6, "Cut"),
     toolbar::button(C_COPY, 0xE8C8, "Copy"),
     toolbar::button(C_PASTE, 0xE77F, "Paste"),
@@ -140,7 +142,7 @@ const TOOLS: [toolbar::Button; 12] = [
     toolbar::Button { id: C_VIEW, glyph: 0xE8A9, text: "View", menu: true },
     toolbar::button(C_TERMINAL, 0xE756, "Terminal"),
     toolbar::button(C_USAGE, 0xEB05, "Disk Usage"),
-    toolbar::button(C_SELECT_ALL, 0xE8B3, "Select all"),
+    toolbar::button(C_SELECT_ALL, 0xE8B3, "Select All"),
 ];
 /// Where gaps go between the buttons above.
 const TOOL_GROUPS: [usize; 4] = [1, 6, 7, 9];
@@ -196,10 +198,10 @@ impl Mode {
 
     fn title(self) -> &'static str {
         match self {
-            Mode::ExtraLarge => "E&xtra large icons\tCtrl+Shift+1",
-            Mode::Large => "&Large icons\tCtrl+Shift+2",
-            Mode::Medium => "&Medium icons\tCtrl+Shift+3",
-            Mode::Small => "&Small icons\tCtrl+Shift+4",
+            Mode::ExtraLarge => "E&xtra Large Icons\tCtrl+Shift+1",
+            Mode::Large => "&Large Icons\tCtrl+Shift+2",
+            Mode::Medium => "&Medium Icons\tCtrl+Shift+3",
+            Mode::Small => "&Small Icons\tCtrl+Shift+4",
             Mode::List => "L&ist\tCtrl+Shift+5",
             Mode::Details => "&Details\tCtrl+Shift+6",
         }
@@ -471,6 +473,7 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
 
 pub struct Browser {
     window: HWND,
+    places: HWND,
     tools: HWND,
     nav: HWND,
     refresh: HWND,
@@ -697,6 +700,8 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
                 null(),
             )
         };
+        let places = look::places_button(window);
+        look::explain(window, &[(places, look::PLACES_TIP)]);
         let tools = toolbar::create(window, ID_TOOLS, true);
         let nav = toolbar::create(window, ID_NAV, false);
         let refresh = toolbar::create(window, ID_REFRESH_BAR, false);
@@ -715,7 +720,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
         let address_edit = child("EDIT", "", 0, ES_AUTOHSCROLL as u32, ID_ADDRESS_EDIT);
         ShowWindow(address_edit, SW_HIDE);
         SHAutoComplete(address_edit, SHACF_FILESYS_DIRS);
-        let search = child("EDIT", "", 0, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_SEARCH);
+        let search = child("EDIT", "", WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_SEARCH);
         for edit in [address_edit, search] {
             SetWindowSubclass(edit, Some(edit_proc), 1, 0);
         }
@@ -768,8 +773,10 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
         let picture_post = post.clone();
         let details_post = post.clone();
         let service_post = post.clone();
+        look::mark_field(search, look::FIND);
         let browser = Browser {
             window,
+            places,
             tools,
             nav,
             refresh,
@@ -942,10 +949,11 @@ impl Browser {
             SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, metrics.cbSize, (&raw mut metrics).cast(), 0, dpi);
             let font = CreateFontIndirectW(&metrics.lfMessageFont);
             let old = self.font.replace(font);
-            for control in [self.tools, self.address, self.address_edit, self.search, self.tree, self.list, self.status]
-            {
+            let bar = [self.places, self.address, self.address_edit, self.search];
+            for control in bar.into_iter().chain([self.tools, self.tree, self.list, self.status]) {
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
+            super::bars::lay_out_header(self.list);
             if !old.is_null() {
                 DeleteObject(old);
             }
@@ -958,6 +966,7 @@ impl Browser {
                 tools.push(Some(b));
             }
             let [a, b] = toolbar::set_glyphs(self.tools, &tools, size);
+            let size = self.scaled(14);
             let [c, d] = toolbar::set_glyphs(self.nav, &NAV.iter().map(Some).collect::<Vec<_>>(), size);
             let [e, f] = toolbar::set_glyphs(self.refresh, &REFRESH.iter().map(Some).collect::<Vec<_>>(), size);
             for old in self.images.replace([a, b, c, d, e, f]) {
@@ -965,7 +974,7 @@ impl Browser {
                     ImageList_Destroy(old);
                 }
             }
-            let padding = self.scaled(8) as u32 | (self.scaled(6) as u32) << 16;
+            let padding = self.scaled(8) as u32 | (self.scaled(5) as u32) << 16;
             SendMessageW(self.tools, TB_SETPADDING, 0, padding as LPARAM);
             SendMessageW(self.tools, TB_AUTOSIZE, 0, 0);
             let cue = z(&wide(&format!("Search {}", self.location.borrow().name())));
@@ -992,24 +1001,19 @@ impl Browser {
             let parts = [self.scaled(160), self.scaled(420), -1];
             SendMessageW(self.status, SB_SETPARTS, parts.len(), parts.as_ptr() as LPARAM);
 
-            let pad = self.scaled(4);
-            let tools = toolbar::size(self.tools);
-            let tools_h = tools.cy.max(self.scaled(30));
-            MoveWindow(self.tools, pad, 0, w - 2 * pad, tools_h, 1);
-            let row_top = tools_h + self.scaled(5);
-            let row_h = self.scaled(26);
+            let bar = look::bar(self.window, self.font.get());
+            let (pad, field_y, field_h) = (bar.gap, bar.top, bar.height);
+            let nav_x = look::place_first(self.places, &bar);
             let nav = toolbar::size(self.nav);
-            let nav_y = row_top + (row_h - nav.cy) / 2;
-            MoveWindow(self.nav, pad, nav_y, nav.cx, nav.cy, 1);
+            let nav_y = field_y + (field_h - nav.cy) / 2;
+            MoveWindow(self.nav, nav_x, nav_y, nav.cx, nav.cy, 1);
             let refresh = toolbar::size(self.refresh);
             let search_w = self.scaled(240).min(w / 3);
             let search_x = w - pad - search_w;
-            let refresh_x = search_x - self.scaled(6) - refresh.cx;
+            let refresh_x = search_x - pad - refresh.cx;
             MoveWindow(self.refresh, refresh_x, nav_y, refresh.cx, refresh.cy, 1);
-            let address_x = pad + nav.cx + self.scaled(6);
+            let address_x = nav_x + nav.cx + pad;
             let address_w = (refresh_x - address_x).max(self.scaled(60));
-            let field_h = self.scaled(24);
-            let field_y = row_top + (row_h - field_h) / 2;
             MoveWindow(self.address, address_x, field_y, address_w, field_h, 1);
             let text_h = self.text_height();
             let inset = self.scaled(address::TEXT_LEFT);
@@ -1024,7 +1028,11 @@ impl Browser {
             MoveWindow(self.search, search_x, field_y, search_w, field_h, 1);
             self.crumbs.layout(self);
 
-            let main_top = row_top + row_h + self.scaled(6);
+            // The commands follow, with a line under them.
+            let tools_y = field_y + field_h + self.scaled(2);
+            let tools_h = toolbar::size(self.tools).cy;
+            MoveWindow(self.tools, pad, tools_y, w - 2 * pad, tools_h, 1);
+            let main_top = tools_y + tools_h + self.scaled(1) + 1;
             let main_h = (h - status_h - main_top).max(0);
             let tree_w = self.scaled(self.tree_width()).min(w / 2);
             let show_tree = tree_w > 0;
@@ -1121,7 +1129,7 @@ impl Browser {
                 }
             }
             self.details.hurry(self.sort.get().0.is_detail());
-            let title = z(&wide(&location.name()));
+            let title = z(&wide(&format!("{} - File Browser - {}", location.name(), super::TITLE)));
             SetWindowTextW(self.window, title.as_ptr());
             let cue = z(&wide(&format!("Search {}", location.name())));
             SendMessageW(self.search, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
@@ -1456,7 +1464,7 @@ impl Browser {
                     // Something is written all the time, mostly too little to see.
                     let mut changed = false;
                     let first = self.entries.borrow().iter().all(|e| e.sum.is_none());
-                    let shown = |sum: Option<crate::space::Sum>| sum.map(|s| list::byte_size(s.size));
+                    let shown = |sum: Option<crate::space::Sum>| sum.map(|s| human(s.size));
                     for e in self.entries.borrow_mut().iter_mut() {
                         if let Some(&sum) = by_name.get(&e.name)
                             && e.sum != sum
@@ -2179,15 +2187,15 @@ impl Browser {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let s = self.settings.get();
             let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(menu, MF_STRING | check(s.hidden), C_HIDDEN as usize, z(&wide("&Hidden items")).as_ptr());
+            AppendMenuW(menu, MF_STRING | check(s.hidden), C_HIDDEN as usize, z(&wide("&Hidden Items")).as_ptr());
             AppendMenuW(
                 menu,
                 MF_STRING | check(s.extensions),
                 C_EXTENSIONS as usize,
-                z(&wide("File name e&xtensions")).as_ptr(),
+                z(&wide("File Name E&xtensions")).as_ptr(),
             );
             let tree = with_store(|s| s.tree > 0);
-            AppendMenuW(menu, MF_STRING | check(tree), C_NAV_PANE as usize, z(&wide("&Navigation pane")).as_ptr());
+            AppendMenuW(menu, MF_STRING | check(tree), C_NAV_PANE as usize, z(&wide("&Navigation Pane")).as_ptr());
             menu
         }
     }
@@ -2266,7 +2274,7 @@ unsafe extern "system" fn list_proc(
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = super::theme::control_color(message, wparam) {
+        if let Some(r) = super::theme::control_color(window, message, wparam) {
             return r;
         }
         if message == WM_NOTIFY
@@ -2352,6 +2360,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                             b.search_changed();
                         }
                     } else if id == ID_ADDRESS_EDIT {
+                    } else if id == look::ID_PLACES {
+                        look::places_menu(window);
                     } else if lparam == 0 || code == BN_CLICKED {
                         b.command(id);
                     }
@@ -2430,15 +2440,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(window, &mut ps);
                 with(window, |b| {
-                    // A line under the commands, as Explorer has.
+                    // A line under the commands, and one beside the folders.
                     let mut r: RECT = std::mem::zeroed();
-                    GetWindowRect(b.tools, &mut r);
-                    let mut p = POINT { x: 0, y: r.bottom };
-                    ScreenToClient(window, &mut p);
+                    GetWindowRect(b.tree, &mut r);
+                    MapWindowPoints(null_mut(), window, (&raw mut r).cast(), 2);
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(window, &mut client);
-                    let line = RECT { left: 0, top: p.y + 1, right: client.right, bottom: p.y + 2 };
-                    FillRect(dc, &line, super::theme::brush(super::theme::palette().line));
+                    let color = super::theme::palette().line;
+                    draw::fill(dc, &RECT { top: r.top - 1, bottom: r.top, ..client }, color);
+                    if IsWindowVisible(b.tree) != 0 {
+                        let x = r.right + b.scaled(2);
+                        draw::fill(dc, &RECT { left: x, right: x + 1, top: r.top, bottom: r.bottom }, color);
+                    }
                 });
                 EndPaint(window, &ps);
                 return 0;

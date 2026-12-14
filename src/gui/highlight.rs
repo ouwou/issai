@@ -5,8 +5,6 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 
 use super::text::to_wide;
 
@@ -133,16 +131,6 @@ fn is_right_to_left(c: u16) -> bool {
     matches!(c, 0x0590..0x0900 | 0x200F | 0x202A..0x202F | 0x2066..0x206A | 0xFB1D..0xFE00 | 0xFE70..0xFEFF)
         // First halves of those outside the basic plane.
         || matches!(c, 0xD802 | 0xD803 | 0xD83A | 0xD83B)
-}
-
-/// High contrast has its own colors for selected text, so drawing is best left to Windows.
-pub fn is_high_contrast() -> bool {
-    unsafe {
-        let mut info: HIGHCONTRASTW = std::mem::zeroed();
-        info.cbSize = size_of::<HIGHCONTRASTW>() as u32;
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, info.cbSize, (&raw mut info).cast(), 0);
-        info.dwFlags & HCF_HIGHCONTRASTON != 0
-    }
 }
 
 #[cfg(test)]

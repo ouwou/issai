@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::draw::{self, Hue, Smooth};
+use crate::gui::draw::{self, Hue, Smooth};
 use crate::gui::{theme, wide};
 use crate::performance::{Hardware, Now, gpu};
 use crate::space::human;
@@ -898,9 +898,9 @@ impl Page {
                 let fonts = self.fonts.get();
                 let r = item.rcItem;
                 let chosen = item.itemState & ODS_SELECTED != 0;
-                draw::fill(dc, &r, if chosen { p.hot } else { p.window });
+                draw::fill(dc, &r, if chosen { p.selected } else { p.window });
                 if chosen {
-                    draw::fill(dc, &RECT { right: r.left + self.scaled(3), ..r }, Hue::Blue.color());
+                    draw::fill(dc, &RECT { right: r.left + self.scaled(3), ..r }, p.accent);
                 }
                 let pad = self.scaled(8);
                 let picture = RECT {
@@ -917,9 +917,7 @@ impl Page {
                 text.top += fonts.line;
                 draw::text(dc, fonts.normal, p.gray, &self.summary(subject), text, DT_LEFT | DT_TOP);
                 if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
-                    SetTextColor(dc, p.text);
-                    SetBkColor(dc, p.window);
-                    DrawFocusRect(dc, &r);
+                    draw::frame(dc, &r, p.accent);
                 }
             });
         }
@@ -939,7 +937,7 @@ impl Page {
 
 unsafe extern "system" fn page_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = theme::control_color(message, wparam) {
+        if let Some(r) = theme::control_color(window, message, wparam) {
             return r;
         }
         match message {

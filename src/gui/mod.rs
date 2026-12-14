@@ -3,14 +3,17 @@
 //! Win32 calls can re-enter the window procedure, so state lives in cells and no borrow is ever
 //! held across a call that sends messages.
 
+mod bars;
 mod bookmarks;
 mod browse;
 mod changes;
 pub mod config;
+mod draw;
 mod explorer;
 mod highlight;
 pub mod integrate;
 mod launch;
+mod look;
 mod modal;
 mod options;
 pub mod replace;
@@ -52,6 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::pipe::{MAX_FOLLOWED, PIPE};
 use crate::query::{HELP, Query};
 use crate::results::{Row, Sort};
+use crate::space::human;
 use bookmarks::{Bookmark, FILTERS};
 use config::Config;
 use highlight::{Fonts, Line};
@@ -78,6 +82,8 @@ const WM_BROWSE_TO: u32 = WM_APP + 9;
 const WM_EXPLORER_CRASHED: u32 = WM_APP + 10;
 /// The same with issai's entry on screen.
 const WM_ENTRY_CRASHED: u32 = WM_APP + 11;
+/// Other rows are selected, which the status bar tells of once that has settled.
+const WM_SELECTED: u32 = WM_APP + 12;
 const HOTKEY: i32 = 1;
 const EXPLORER_HOTKEY: i32 = 3;
 const TIMER: usize = 1;
@@ -133,6 +139,10 @@ const ID_USERS: u16 = 126;
 const ID_UPDATE: u16 = 127;
 const ID_WINDOWS_TASKS: u16 = 128;
 const ID_CHANGES: u16 = 129;
+const ID_MENU_BAR: u16 = 130;
+const ID_MORE: u16 = 131;
+const ID_FILTERS: u16 = 132;
+const ID_NOTICE: u16 = 133;
 /// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
 const COPY_TASKS: usize = 0x746D;
@@ -159,6 +169,14 @@ struct App {
     edit: Cell<HWND>,
     list: Cell<HWND>,
     status: Cell<HWND>,
+    places: Cell<HWND>,
+    /// What kinds of files to look for, and the menus.
+    filters: Cell<HWND>,
+    more: Cell<HWND>,
+    notice: Cell<HWND>,
+    /// What the status bar says of the results.
+    found: RefCell<String>,
+    selected_soon: Cell<bool>,
     /// The list had the focus when the user last left.
     left_list: Cell<bool>,
     font: Cell<HFONT>,
@@ -190,6 +208,7 @@ struct App {
     update: RefCell<Option<crate::update::Release>>,
     /// It is being installed.
     updating: Cell<bool>,
+    menu_bar: HMENU,
     search_menu: Cell<HMENU>,
     bookmarks_menu: Cell<HMENU>,
     /// Started for development: leaves no traces and does not take over keys.
@@ -237,16 +256,6 @@ fn is_anything_open() -> bool {
         || browse::is_open()
         || tasks::is_visible()
         || integrate::side::is_shown()
-}
-
-/// How high a drop-down box is while closed. It says how high it is with its list, until it was seen.
-unsafe fn closed_height(drop_down: HWND) -> i32 {
-    unsafe {
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(drop_down, &mut r);
-        let text = SendMessageW(drop_down, CB_GETITEMHEIGHT, usize::MAX, 0) as i32;
-        (r.bottom - r.top).min(text + 8 * GetDpiForWindow(drop_down) as i32 / 96)
-    }
 }
 
 fn with_app<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
@@ -384,7 +393,7 @@ pub fn run() {
             hInstance: instance,
             hIcon: tray::icon(SM_CXICON),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
             hIconSm: tray::icon(SM_CXSMICON),
@@ -393,7 +402,7 @@ pub fn run() {
 
         let (style, x) = if offscreen { (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20_000) } else { (0, CW_USEDEFAULT) };
         let dpi = GetDpiForSystem() as i32;
-        let (menu, search_menu, bookmarks_menu) = menu_bar();
+        let (menu_bar, search_menu, bookmarks_menu) = menu_bar();
         let window = CreateWindowExW(
             style,
             class_name.as_ptr(),
@@ -404,7 +413,7 @@ pub fn run() {
             1000 * dpi / 96,
             640 * dpi / 96,
             null_mut(),
-            menu,
+            null_mut(),
             instance,
             null(),
         );
@@ -427,6 +436,12 @@ pub fn run() {
             edit: Cell::new(null_mut()),
             list: Cell::new(null_mut()),
             status: Cell::new(null_mut()),
+            places: Cell::new(null_mut()),
+            filters: Cell::new(null_mut()),
+            more: Cell::new(null_mut()),
+            notice: Cell::new(null_mut()),
+            found: RefCell::default(),
+            selected_soon: Cell::new(false),
             left_list: Cell::new(false),
             font: Cell::new(null_mut()),
             bold: Cell::new(null_mut()),
@@ -450,6 +465,7 @@ pub fn run() {
             bookmarks: RefCell::new(if dev { Vec::new() } else { bookmarks::load() }),
             update: RefCell::default(),
             updating: Cell::new(false),
+            menu_bar,
             search_menu: Cell::new(search_menu),
             bookmarks_menu: Cell::new(bookmarks_menu),
             dev,
@@ -464,6 +480,7 @@ pub fn run() {
         with_app(|a| {
             a.create_controls(&query);
             theme::apply(window);
+            a.show_menu_bar();
             a.show_bookmarks();
             if let Some(path) = &browse {
                 let path = Some(path.as_str()).filter(|p| !p.is_empty());
@@ -554,7 +571,7 @@ pub fn run() {
         let keys = accelerators();
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if browse::translate(&message) {
+            if look::translate(&message) || browse::translate(&message) {
                 continue;
             }
             // The keys are for the main window only, not for Disk Usage.
@@ -673,10 +690,11 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
                 (ID_SORT_MODIFIED, "Sort by &Date Modified"),
                 (0, ""),
                 (ID_REFRESH, "&Refresh\tF5"),
+                (ID_MENU_BAR, "&Menu Bar"),
                 (0, ""),
-                (ID_USAGE, "Disk &Usage\tCtrl+U"),
-                (ID_CHANGES, "What &Changed\tCtrl+H"),
                 (ID_BROWSE, "File &Browser\tCtrl+E"),
+                (ID_CHANGES, "What &Changed\tCtrl+H"),
+                (ID_USAGE, "Disk &Usage\tCtrl+U"),
                 (ID_TASKS, "&Task Manager\tCtrl+T"),
             ],
         );
@@ -685,13 +703,7 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
         for (id, (name, _)) in (ID_FILTER..).zip(FILTERS) {
             AppendMenuW(search, MF_STRING, id as usize, wide(name).as_ptr());
         }
-        CheckMenuRadioItem(
-            search,
-            ID_FILTER as u32,
-            (ID_FILTER as usize + FILTERS.len() - 1) as u32,
-            ID_FILTER as u32,
-            MF_BYCOMMAND,
-        );
+        check_filter(search, 0);
         let bookmarks = add(
             "&Bookmarks",
             &[(ID_ADD_BOOKMARK, "&Add to Bookmarks...\tCtrl+D"), (ID_ORGANIZE, "&Organize Bookmarks...")],
@@ -707,6 +719,11 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
         );
         (bar, search, bookmarks)
     }
+}
+
+unsafe fn check_filter(menu: HMENU, index: usize) {
+    let (first, last) = (ID_FILTER as u32, ID_FILTER as u32 + FILTERS.len() as u32 - 1);
+    unsafe { CheckMenuRadioItem(menu, first, last, first + index as u32, MF_BYCOMMAND) };
 }
 
 unsafe fn popup(items: &[(u16, &str)]) -> HMENU {
@@ -766,6 +783,16 @@ impl App {
             SetWindowSubclass(edit, Some(word_proc), 1, 0);
             SetWindowSubclass(edit, Some(edit_proc), 1, 0);
             SendMessageW(edit, EM_LIMITTEXT, MAX_TEXT, 0);
+            let hint = wide("Search every drive, such as  report ext:pdf size:>1mb dm:lastmonth");
+            SendMessageW(edit, EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
+            look::mark_field(edit, look::FIND);
+            let places = look::places_button(window);
+            let filters = look::button(window, ID_FILTERS, FILTERS[0].0, look::MENU);
+            let more = look::button(window, ID_MORE, "Menu", look::MORE | look::QUIET);
+            look::explain(
+                window,
+                &[(places, look::PLACES_TIP), (filters, "Kinds of files to look for"), (more, "Menu (Alt)")],
+            );
             let list = child(
                 WC_LISTVIEWW,
                 "",
@@ -780,6 +807,10 @@ impl App {
             self.edit.set(edit);
             self.list.set(list);
             self.status.set(status);
+            self.places.set(places);
+            self.filters.set(filters);
+            self.more.set(more);
+            self.notice.set(look::notice(window, ID_NOTICE));
 
             let mut info: SHFILEINFOW = std::mem::zeroed();
             let images = SHGetFileInfoW(
@@ -827,9 +858,12 @@ impl App {
             metrics.lfMessageFont.lfWeight = FW_BOLD as i32;
             let old_bold = self.bold.replace(CreateFontIndirectW(&metrics.lfMessageFont));
             let old = self.font.replace(font);
-            for control in [self.edit.get(), self.list.get(), self.status.get()] {
-                SendMessageW(control, WM_SETFONT, font as usize, 1);
+            let controls =
+                [&self.edit, &self.list, &self.status, &self.places, &self.filters, &self.more, &self.notice];
+            for control in controls {
+                SendMessageW(control.get(), WM_SETFONT, font as usize, 1);
             }
+            bars::lay_out_header(self.list.get());
             for old in [old, old_bold] {
                 if !old.is_null() {
                     DeleteObject(old);
@@ -852,15 +886,73 @@ impl App {
             GetWindowRect(self.status.get(), &mut status);
             let bottom = client.bottom - (status.bottom - status.top);
 
-            let dc = GetDC(self.edit.get());
-            let old = SelectObject(dc, self.font.get());
-            let mut metrics: TEXTMETRICW = std::mem::zeroed();
-            GetTextMetricsW(dc, &mut metrics);
-            SelectObject(dc, old);
-            ReleaseDC(self.edit.get(), dc);
-            let edit_height = metrics.tmHeight + self.scaled(8);
-            MoveWindow(self.edit.get(), 0, 0, client.right, edit_height, 1);
-            MoveWindow(self.list.get(), 0, edit_height, client.right, (bottom - edit_height).max(0), 1);
+            let bar = look::bar(self.window.get(), self.font.get());
+            let x = look::place_first(self.places.get(), &bar);
+            let mut right = client.right - bar.gap;
+            let mut from_right = |button: HWND, width: i32| {
+                right -= width;
+                MoveWindow(button, right, bar.top, width, bar.height, 1);
+                right -= bar.gap;
+            };
+            let has_menu_bar = self.config.borrow().menu_bar;
+            ShowWindow(self.more.get(), if has_menu_bar { SW_HIDE } else { SW_SHOWNA });
+            if !has_menu_bar {
+                from_right(self.more.get(), look::button_width(self.more.get()));
+            }
+            from_right(self.filters.get(), look::widest_button(self.filters.get(), FILTERS.map(|f| f.0)));
+            MoveWindow(self.edit.get(), x, bar.top, (right - x).max(0), bar.height, 1);
+            let height = (bottom - bar.below).max(0);
+            MoveWindow(self.list.get(), 0, bar.below, client.right, height, 1);
+            MoveWindow(self.notice.get(), 0, bar.below, client.right, height, 1);
+        }
+    }
+
+    // ---- menus
+
+    unsafe fn show_menu_bar(&self) {
+        unsafe {
+            let shown = self.config.borrow().menu_bar;
+            let check = if shown { MF_CHECKED } else { MF_UNCHECKED };
+            CheckMenuItem(self.menu_bar, ID_MENU_BAR as u32, MF_BYCOMMAND | check);
+            SetMenu(self.window.get(), if shown { self.menu_bar } else { null_mut() });
+            self.layout();
+        }
+    }
+
+    /// The menus of the menu bar, in one that a button opens.
+    unsafe fn open_menus(&self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            let count = GetMenuItemCount(self.menu_bar);
+            for i in 0..count {
+                let mut title = [0u16; 64];
+                GetMenuStringW(self.menu_bar, i as u32, title.as_mut_ptr(), title.len() as i32, MF_BYPOSITION);
+                AppendMenuW(menu, MF_POPUP, GetSubMenu(self.menu_bar, i) as usize, title.as_ptr());
+            }
+            let id = look::drop_menu(self.window.get(), self.more.get(), menu);
+            // They are still those of the menu bar.
+            for _ in 0..count {
+                RemoveMenu(menu, 0, MF_BYPOSITION);
+            }
+            DestroyMenu(menu);
+            if id != 0 {
+                self.command(id as u16);
+            }
+        }
+    }
+
+    unsafe fn open_filters(&self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            for (id, (name, _)) in (ID_FILTER..).zip(FILTERS) {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
+            }
+            check_filter(menu, self.filter.get());
+            let id = look::drop_menu(self.window.get(), self.filters.get(), menu);
+            DestroyMenu(menu);
+            if id != 0 {
+                self.command(id as u16);
+            }
         }
     }
 
@@ -1198,7 +1290,8 @@ impl App {
     fn search(&self, refresh: bool) {
         let text = unsafe { window_text(self.edit.get()) };
         let filter = FILTERS[self.filter.get()].1;
-        let title = if text.is_empty() { TITLE.to_string() } else { format!("{text} - {TITLE}") };
+        let what = if text.is_empty() { String::new() } else { format!("{text} - ") };
+        let title = format!("{what}Search - {TITLE}");
         unsafe { SetWindowTextW(self.window.get(), wide(&title).as_ptr()) };
         self.request.borrow_mut().text = format!("{filter} {text}").trim_start().to_string();
         let id = self.asked.get() + 1;
@@ -1256,7 +1349,11 @@ impl App {
                 if !indexing.is_empty() {
                     status += &format!(", still indexing {indexing}");
                 }
-                self.set_status(&problem.unwrap_or(status));
+                *self.found.borrow_mut() = problem.unwrap_or(status);
+                unsafe {
+                    look::say_away(self.notice.get(), "");
+                    self.show_status();
+                }
             }
             Event::Rows { id, page, rows } if id == self.shown.get() => {
                 let (first, last) = (page * PAGE, page * PAGE + rows.len());
@@ -1278,6 +1375,10 @@ impl App {
             Event::Failed(why) => {
                 self.failed.set(true);
                 self.next_check.set(Instant::now() + RETRY);
+                // What was found before is still worth seeing.
+                if self.count.get() == 0 {
+                    unsafe { look::say_away(self.notice.get(), &why) };
+                }
                 self.set_status(&why);
             }
             // Overtaken by a newer search.
@@ -1345,6 +1446,20 @@ impl App {
         }
     }
 
+    /// What was found, and how much of it is selected.
+    fn show_status(&self) {
+        let found = self.found.borrow().clone();
+        let one = self.selected().filter(|_| self.selected_count() == 1);
+        let size = one.and_then(|i| self.row(i, |r| (!r.meta.is_dir).then_some(r.meta.size))).flatten();
+        let more = match (size, self.selected_count()) {
+            (Some(1), _) => "    1 byte".to_string(),
+            (Some(n), _) => format!("    {} bytes", self.formats.number(n)),
+            (None, 0 | 1) => String::new(),
+            (None, n) => format!("    {} selected", self.formats.number(n as u64)),
+        };
+        self.set_status(&(found + &more));
+    }
+
     fn set_status(&self, text: &str) {
         unsafe { SendMessageW(self.status.get(), SB_SETTEXTW, 0, wide(text).as_ptr() as LPARAM) };
     }
@@ -1371,7 +1486,7 @@ impl App {
             NAME => to_wide(&r.name),
             PATH => to_wide(&r.folder),
             SIZE if r.meta.is_dir => Vec::new(),
-            SIZE => self.formats.size(r.meta.size).encode_utf16().collect(),
+            SIZE => human(r.meta.size).encode_utf16().collect(),
             MODIFIED => date(r.meta.modified).encode_utf16().collect(),
             _ => Vec::new(),
         });
@@ -1419,12 +1534,12 @@ impl App {
     }
 
     /// The list draws everything but the cells in which something matched.
-    unsafe fn custom_draw(&self, draw: &NMLVCUSTOMDRAW) -> u32 {
+    unsafe fn custom_draw(&self, draw: &mut NMLVCUSTOMDRAW) -> u32 {
         const BEFORE_SUBITEM: u32 = CDDS_SUBITEM | CDDS_ITEMPREPAINT;
         match draw.nmcd.dwDrawStage {
-            CDDS_PREPAINT if highlight::is_high_contrast() => CDRF_DODEFAULT,
+            CDDS_PREPAINT if theme::is_contrast() => CDRF_DODEFAULT,
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-            CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
+            CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW | unsafe { look::behind_row(draw) },
             BEFORE_SUBITEM => {
                 let (index, column) = (draw.nmcd.dwItemSpec, draw.iSubItem);
                 if unsafe { self.draw_cell(draw.nmcd.hdc, index, column) } { CDRF_SKIPDEFAULT } else { CDRF_DODEFAULT }
@@ -1632,15 +1747,9 @@ impl App {
 
     fn set_filter(&self, index: usize) {
         self.filter.set(index);
-        let last = ID_FILTER as usize + FILTERS.len() - 1;
         unsafe {
-            CheckMenuRadioItem(
-                self.search_menu.get(),
-                ID_FILTER as u32,
-                last as u32,
-                (ID_FILTER as usize + index) as u32,
-                MF_BYCOMMAND,
-            );
+            check_filter(self.search_menu.get(), index);
+            SetWindowTextW(self.filters.get(), wide(FILTERS[index].0).as_ptr());
         }
     }
 
@@ -1735,6 +1844,12 @@ impl App {
                 SendMessageW(self.edit.get(), EM_SETSEL, 0, -1);
             },
             ID_REFRESH => self.search(true),
+            ID_MENU_BAR => {
+                let shown = !self.config.borrow().menu_bar;
+                self.config.borrow_mut().menu_bar = shown;
+                unsafe { self.show_menu_bar() };
+                self.save();
+            }
             ID_USAGE => usage::open(&self.pipe, None, None, self.dev, false),
             ID_CHANGES => changes::open(&self.pipe, None, self.dev, false),
             ID_SHOW_USAGE => unsafe { self.show_usage() },
@@ -1753,7 +1868,7 @@ impl App {
             ID_OPTIONS => unsafe { self.options() },
             ID_SYNTAX => unsafe {
                 let help = wide(&HELP.replace('\t', "\t    "));
-                MessageBoxW(self.window.get(), help.as_ptr(), wide("Search syntax").as_ptr(), MB_OK);
+                MessageBoxW(self.window.get(), help.as_ptr(), wide("Search Syntax").as_ptr(), MB_OK);
             },
             ID_SORT_NAME => self.sort_by(Sort::Name),
             ID_SORT_PATH => self.sort_by(Sort::Path),
@@ -1990,12 +2105,15 @@ impl App {
                     }
                 }
                 NM_CUSTOMDRAW if from_list => {
-                    return self.custom_draw(&*(header as *const NMLVCUSTOMDRAW)) as LRESULT;
+                    return self.custom_draw(&mut *(header as *mut NMLVCUSTOMDRAW)) as LRESULT;
                 }
                 HDN_DIVIDERDBLCLICKW | HDN_DIVIDERDBLCLICKA => {
                     // The list acts on this only afterwards.
                     let column = (*(header as *const NMHEADERW)).iItem;
                     PostMessageW(self.window.get(), WM_FITTED, column as usize, 0);
+                }
+                LVN_ITEMCHANGED | LVN_ODSTATECHANGED if from_list && !self.selected_soon.replace(true) => {
+                    PostMessageW(self.window.get(), WM_SELECTED, 0, 0);
                 }
                 LVN_COLUMNCLICK if from_list => match (*(header as *const NMLISTVIEW)).iSubItem {
                     NAME => self.sort_by(Sort::Name),
@@ -2340,7 +2458,7 @@ unsafe extern "system" fn explorer_in_front(_: HWINEVENTHOOK, _: u32, window: HW
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if let Some(r) =
-            theme::menu_bar(window, message, wparam, lparam).or_else(|| theme::control_color(message, wparam))
+            theme::menu_bar(window, message, wparam, lparam).or_else(|| theme::control_color(window, message, wparam))
         {
             return r;
         }
@@ -2361,6 +2479,33 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_FITTED => {
                 with_app(|a| a.fit_bold(wparam as i32));
                 return 0;
+            }
+            WM_SELECTED => {
+                with_app(|a| {
+                    a.selected_soon.set(false);
+                    if !a.failed.get() {
+                        a.show_status();
+                    }
+                });
+                return 0;
+            }
+            WM_ERASEBKGND => {
+                if let Some(below) = with_app(|a| look::bar(window, a.font.get()).below) {
+                    return look::erase(window, wparam, below);
+                }
+            }
+            // Alt shows the menus for as long as they are used. With the space bar it is another menu.
+            WM_SYSCOMMAND if wparam & 0xFFF0 == SC_KEYMENU as usize && lparam != ' ' as LPARAM => {
+                let hidden = with_app(|a| a.menu_bar).filter(|_| GetMenu(window).is_null());
+                if let Some(bar) = hidden {
+                    SetMenu(window, bar);
+                    let result = DefWindowProcW(window, message, wparam, lparam);
+                    // Unless that was what was chosen.
+                    if with_app(|a| a.config.borrow().menu_bar) == Some(false) {
+                        SetMenu(window, null_mut());
+                    }
+                    return result;
+                }
             }
             WM_SIZE => {
                 with_app(|a| a.layout());
@@ -2418,6 +2563,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     }
                 } else if lparam == 0 {
                     with_app(|a| a.command(id));
+                } else if code == BN_CLICKED {
+                    with_app(|a| match id {
+                        look::ID_PLACES => look::places_menu(window),
+                        ID_MORE => a.open_menus(),
+                        ID_FILTERS => a.open_filters(),
+                        _ => {}
+                    });
                 }
                 return 0;
             }

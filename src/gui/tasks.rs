@@ -4,8 +4,6 @@
 //! its turn before other programs and does not care what the rest of issai is busy with, it is
 //! made before it is needed, and it stays in memory. None of that does anything while it is closed.
 
-pub(super) mod bars;
-mod draw;
 mod model;
 mod page;
 mod programs;
@@ -37,7 +35,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::text::date;
-use super::{TITLE, copy, popup, shell, wide};
+use super::{TITLE, bars, copy, look, popup, shell, wide};
 use crate::processes::{self, Id, SYSTEM};
 use crate::space::human;
 use model::{Column, Item, Key, View};
@@ -84,20 +82,21 @@ const CMD_PROPERTIES: u16 = 725;
 
 /// In the order of `Column::ALL`: title, alignment, width at 96 DPI.
 const COLUMNS: [(&str, i32, i32); 10] = [
-    ("Name", LVCFMT_LEFT, 300),
+    ("Name", LVCFMT_LEFT, 230),
     ("PID", LVCFMT_RIGHT, 60),
     ("CPU", LVCFMT_RIGHT, 64),
     ("Memory", LVCFMT_RIGHT, 80),
     ("In RAM", LVCFMT_RIGHT, 80),
     ("Disk", LVCFMT_RIGHT, 92),
     ("GPU", LVCFMT_RIGHT, 64),
-    ("Started", LVCFMT_LEFT, 130),
-    ("Started By", LVCFMT_LEFT, 220),
+    ("Started", LVCFMT_LEFT, 126),
+    ("Started By", LVCFMT_LEFT, 150),
     ("Command Line", LVCFMT_LEFT, 420),
 ];
 
 struct Tasks {
     window: HWND,
+    places: HWND,
     tabs: HWND,
     search: HWND,
     end: HWND,
@@ -149,6 +148,15 @@ thread_local! {
     static TASKS: OnceCell<Tasks> = const { OnceCell::new() };
 }
 
+/// What the headers of the list say above the name of a column, and in which font.
+pub(super) fn total(column: usize) -> Option<String> {
+    with_tasks(|t| t.total(column)).flatten()
+}
+
+pub(super) fn total_font() -> Option<HFONT> {
+    with_tasks(|t| t.total_font.get())
+}
+
 fn with_tasks<T>(f: impl FnOnce(&Tasks) -> T) -> Option<T> {
     TASKS.with(|t| t.get().map(f))
 }
@@ -181,8 +189,10 @@ pub fn prepare(pipe: &str, offscreen: bool) {
             with_tasks(|t| SetTimer(t.window, READY_TIMER, READY_AFTER_MS, None));
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+                if !look::translate(&message) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
         }
     };
@@ -247,7 +257,6 @@ unsafe fn create(pipe: &str, offscreen: bool) -> bool {
         class.hIcon = super::tray::icon(SM_CXICON);
         class.hIconSm = super::tray::icon(SM_CXSMICON);
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        class.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
         class.lpszClassName = class_name.as_ptr();
         RegisterClassExW(&class);
 
@@ -260,7 +269,8 @@ unsafe fn create(pipe: &str, offscreen: bool) -> bool {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             if offscreen { 0 } else { CW_USEDEFAULT },
-            1000 * dpi / 96,
+            // All columns of an app, where the screen has room for them.
+            (1120 * dpi / 96).min((GetSystemMetrics(SM_CXSCREEN) * 4 / 5).max(1000 * dpi / 96)),
             680 * dpi / 96,
             null_mut(),
             null_mut(),
@@ -286,15 +296,21 @@ unsafe fn create(pipe: &str, offscreen: bool) -> bool {
                 null(),
             )
         };
+        let places = look::places_button(window);
+        look::explain(window, &[(places, look::PLACES_TIP)]);
+        SetWindowSubclass(places, Some(button_proc), 1, 0);
         let style = WS_TABSTOP | TCS_FIXEDWIDTH;
         let tabs = child("SysTabControl32", "", 0, style, ID_TABS);
         bars::add_tabs(tabs, &["Processes", "Performance", "Details", "Startup"]);
         SetWindowSubclass(tabs, Some(bars::tabs_proc), 1, 0);
+        SetWindowSubclass(tabs, Some(tabs_proc), 1, 0);
         let search = child("EDIT", "", WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_SEARCH);
         let hint = wide("Search by name or path, or cpu:>5  mem:>1gb  disk:>1mb  port:3000  by:claude  using:C:\\file");
         SendMessageW(search, EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
         SetWindowSubclass(search, Some(search_proc), 1, 0);
-        let end = child("BUTTON", "&End Task", 0, WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON as u32, ID_END);
+        look::mark_field(search, look::FIND);
+        let end = look::button(window, ID_END, "&End Task", look::STRONG);
+        EnableWindow(end, 0);
         SetWindowSubclass(end, Some(button_proc), 1, 0);
         let style = WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS;
         let list = child("SysListView32", "", 0, style, ID_LIST);
@@ -334,6 +350,7 @@ unsafe fn create(pipe: &str, offscreen: bool) -> bool {
         });
         let tasks = Tasks {
             window,
+            places,
             tabs,
             search,
             end,
@@ -434,7 +451,7 @@ impl Tasks {
             large.lfHeight = large.lfHeight * 5 / 4;
             let large = CreateFontIndirectW(&large);
             let old = [self.font.replace(font), self.total_font.replace(large)];
-            for control in [self.tabs, self.search, self.end, self.list, self.status] {
+            for control in [self.places, self.tabs, self.search, self.end, self.list, self.status] {
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
             page::set_fonts(font, large, dpi);
@@ -442,8 +459,6 @@ impl Tasks {
             for font in old.into_iter().filter(|f| !f.is_null()) {
                 DeleteObject(font);
             }
-            let size = self.scaled(112) | self.scaled(29) << 16;
-            SendMessageW(self.tabs, TCM_SETITEMSIZE, 0, size as LPARAM);
             bars::lay_out_header(self.list);
             let old = self.theme.replace(OpenThemeDataForDpi(self.list, wide("Explorer::TreeView").as_ptr(), dpi));
             if old != 0 {
@@ -466,20 +481,48 @@ impl Tasks {
             GetWindowRect(self.status, &mut status);
             let parts = [(client.right - self.scaled(470)).max(self.scaled(120)), -1];
             SendMessageW(self.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
-            let (gap, bar) = (self.scaled(4), self.scaled(26));
-            let end = self.scaled(84);
-            let tabs = self.scaled(30);
-            let bottom = client.bottom - (status.bottom - status.top);
-            MoveWindow(self.tabs, 0, 0, client.right, tabs, 1);
-            for page in [self.page, self.startup] {
-                MoveWindow(page, 0, tabs, client.right, (bottom - tabs).max(0), 1);
+            let bar = look::bar(self.window, self.font.get());
+            let x = look::place_first(self.places, &bar);
+            let tabs = bars::fit_tabs(self.tabs, self.font.get(), bar.below - 1);
+            MoveWindow(self.tabs, x, 0, tabs, bar.below - 1, 1);
+            let x = x + tabs + 2 * bar.gap;
+            let end = look::button_width(self.end);
+            let end_x = client.right - bar.gap - end;
+            MoveWindow(self.end, end_x, bar.top, end, bar.height, 1);
+            MoveWindow(self.search, x, bar.top, (end_x - bar.gap - x).max(0), bar.height, 1);
+            let height = client.bottom - (status.bottom - status.top) - bar.below;
+            for part in [self.page, self.startup, self.list] {
+                MoveWindow(part, 0, bar.below, client.right, height.max(0), 1);
             }
-            let row = tabs + gap;
-            let x = client.right - gap - end;
-            MoveWindow(self.end, x, row, end, bar, 1);
-            MoveWindow(self.search, gap, row, (x - 3 * gap).max(0), bar, 1);
-            let top = row + bar + gap;
-            MoveWindow(self.list, 0, top, client.right, (bottom - top).max(0), 1);
+            self.fit_columns();
+        }
+    }
+
+    /// Shares out the width of the window, until someone says how wide a column should be.
+    unsafe fn fit_columns(&self) {
+        if !bars::fits_columns(self.list) {
+            return;
+        }
+        const NAME: usize = 0;
+        const BY: usize = COLUMNS.len() - 2;
+        const COMMAND: usize = COLUMNS.len() - 1;
+        unsafe {
+            let fixed: i32 = COLUMNS[NAME + 1..BY].iter().map(|c| self.scaled(c.2)).sum();
+            let (name, by) = (self.scaled(COLUMNS[NAME].2), self.scaled(COLUMNS[BY].2));
+            let least = self.scaled(130);
+            let spare = bars::room(self.list) - fixed - name - by;
+            // What belongs to an app is easier to see without scrolling. Every detail of its
+            // processes has a page of its own, which may be wider than the window.
+            let has_command = !self.is_by_app() || spare >= least;
+            let spare = if has_command { spare - least } else { spare }.max(0);
+            let more = if has_command { (spare / 4).min(self.scaled(70)) } else { spare };
+            let command = if has_command { least + spare - 2 * more } else { 0 };
+            let widths = [(NAME, name + more), (BY, if has_command { by + more } else { by }), (COMMAND, command)];
+            for (column, width) in widths {
+                if SendMessageW(self.list, LVM_GETCOLUMNWIDTH, column, 0) as i32 != width {
+                    SendMessageW(self.list, LVM_SETCOLUMNWIDTH, column, width as LPARAM);
+                }
+            }
         }
     }
 
@@ -500,6 +543,7 @@ impl Tasks {
         let chosen = self.selected_row().and_then(|r| self.row(r, |i| i.main_process())).flatten();
         self.listed.set(page);
         unsafe {
+            self.fit_columns();
             self.show_sort();
             self.refresh(true);
             let count = self.rows.borrow().len();
@@ -1091,7 +1135,7 @@ impl Tasks {
                 } else if hung && kind == Column::Name {
                     red
                 } else {
-                    p.text
+                    look::row_text(self.list, row)
                 },
             );
             let edge = self.scaled(6);
@@ -1322,7 +1366,7 @@ impl Tasks {
                 (CMD_SWITCH, "&Switch To"),
                 (0, ""),
                 (CMD_SHOW, "Show in File &Browser"),
-                (CMD_COPY_PATH, "Copy &Path"),
+                (CMD_COPY_PATH, "Copy Full &Path"),
                 (CMD_COPY_COMMAND, if using { "&Copy What It Uses" } else { "&Copy Command Line" }),
                 (0, ""),
                 (CMD_PROPERTIES, "P&roperties"),
@@ -1370,11 +1414,11 @@ impl Tasks {
                     Some(0)
                 }
                 NM_CUSTOMDRAW => {
-                    let draw = &*(header as *const NMLVCUSTOMDRAW);
+                    let draw = &mut *(header as *mut NMLVCUSTOMDRAW);
                     const BEFORE_SUBITEM: u32 = CDDS_SUBITEM | CDDS_ITEMPREPAINT;
                     let result = match draw.nmcd.dwDrawStage {
                         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
+                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW | look::behind_row(draw),
                         BEFORE_SUBITEM if self.draw(draw.nmcd.hdc, draw.nmcd.dwItemSpec, draw.iSubItem as usize) => {
                             CDRF_SKIPDEFAULT
                         }
@@ -1460,7 +1504,7 @@ impl Tasks {
 
     unsafe fn next_control(&self, from: HWND) {
         unsafe {
-            let mut order = vec![self.tabs, self.search, self.end, self.list, self.page_list];
+            let mut order = vec![self.places, self.tabs, self.search, self.end, self.list, self.page_list];
             order.extend(self.startup_controls);
             let at = order.iter().position(|&c| c == from).unwrap_or(0);
             let step = if GetKeyState(VK_SHIFT as i32) < 0 { order.len() - 1 } else { 1 };
@@ -1475,7 +1519,7 @@ impl Tasks {
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = super::theme::control_color(message, wparam) {
+        if let Some(r) = super::theme::control_color(window, message, wparam) {
             return r;
         }
         if message == WM_SETTINGCHANGE {
@@ -1512,6 +1556,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 super::shoot(window, *(lparam as *const &str));
                 return 0;
             }
+            WM_ERASEBKGND => {
+                if let Some(below) = with_tasks(|t| look::bar(window, t.font.get()).below) {
+                    return look::erase(window, wparam, below);
+                }
+            }
             WM_SIZE => {
                 with_tasks(|t| t.layout());
                 return 0;
@@ -1537,6 +1586,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 with_tasks(|t| match (id, code) {
                     (ID_SEARCH, EN_CHANGE) => t.typed(),
                     (ID_END, BN_CLICKED) => t.end_selected(),
+                    (look::ID_PLACES, BN_CLICKED) => {
+                        t.menu_open.set(true);
+                        look::places_menu(window);
+                        t.menu_open.set(false);
+                    }
                     _ => {}
                 });
                 return 0;
@@ -1624,6 +1678,24 @@ unsafe fn page_key(control: HWND, key: u16) -> bool {
 fn is_handled_char(c: WPARAM) -> bool {
     // Tab, Ctrl+F, Ctrl+W, Enter and Escape.
     [0x09, 0x06, 0x17, 0x0D, 0x1B].contains(&c)
+}
+
+/// For the keys. How the tabs look is the same as everywhere.
+unsafe extern "system" fn tabs_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_KEYDOWN if page_key(window, wparam as u16) => 0,
+            WM_CHAR if is_handled_char(wparam) => 0,
+            _ => DefSubclassProc(window, message, wparam, lparam),
+        }
+    }
 }
 
 unsafe extern "system" fn search_proc(

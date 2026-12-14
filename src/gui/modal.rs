@@ -28,6 +28,8 @@ thread_local! {
 pub struct Dialog {
     pub window: HWND,
     font: HFONT,
+    /// Of headings.
+    strong: HFONT,
     dpi: i32,
 }
 
@@ -36,8 +38,9 @@ impl Dialog {
     pub unsafe fn add(&self, class: &str, text: &str, style: u32, id: i32, r: [i32; 4]) -> HWND {
         let px = |n: i32| n * self.dpi / 96;
         unsafe {
+            let extended = if class == "EDIT" { WS_EX_CLIENTEDGE } else { 0 };
             let control = CreateWindowExW(
-                0,
+                extended,
                 wide(class).as_ptr(),
                 wide(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
@@ -55,6 +58,14 @@ impl Dialog {
                 SetWindowSubclass(control, Some(super::word_proc), 1, 0);
             }
             control
+        }
+    }
+
+    /// The title of a group of controls.
+    pub unsafe fn heading(&self, text: &str, r: [i32; 4]) {
+        unsafe {
+            let title = self.add("STATIC", text, 0, -1, r);
+            SendMessageW(title, WM_SETFONT, self.strong as usize, 1);
         }
     }
 
@@ -118,7 +129,10 @@ pub unsafe fn show(
             OPEN.set(false);
             return;
         }
-        let dialog = Dialog { window, font, dpi };
+        let mut face: LOGFONTW = std::mem::zeroed();
+        GetObjectW(font, size_of::<LOGFONTW>() as i32, (&raw mut face).cast());
+        face.lfWeight = FW_BOLD as i32;
+        let dialog = Dialog { window, font, strong: CreateFontIndirectW(&face), dpi };
         let focus = build(&dialog);
         super::theme::apply(window);
         let on_command: OnCommand = Rc::new(on_command);
@@ -138,6 +152,7 @@ pub unsafe fn show(
                 DispatchMessageW(&message);
             }
         }
+        DeleteObject(dialog.strong);
     }
     CURRENT.with(|c| c.borrow_mut().take());
     OPEN.set(false);
@@ -153,7 +168,7 @@ unsafe fn close(window: HWND) {
 
 unsafe extern "system" fn proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = super::theme::control_color(message, wparam) {
+        if let Some(r) = super::theme::control_color(window, message, wparam) {
             return r;
         }
         match message {

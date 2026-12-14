@@ -29,6 +29,8 @@ use crate::state::Shared;
 pub const PIPE: &str = r"\\.\pipe\issai";
 
 const VERSION: u8 = 7;
+/// Why there is no answer when the service was stopped, or never installed.
+pub const NOT_RUNNING: &str = "the issai service is not running";
 const OP_SEARCH: u8 = 1;
 const OP_ROWS: u8 = 2;
 const OP_STATUS: u8 = 3;
@@ -621,7 +623,7 @@ impl Client {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(io::Error::new(e.kind(), "the issai service is not running"));
+                    return Err(io::Error::new(e.kind(), NOT_RUNNING));
                 }
                 Err(e) => return Err(e),
             }

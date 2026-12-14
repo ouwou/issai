@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::integrate::side;
 use super::text::{Formats, date, to_wide};
 use super::treemap::Layout;
-use super::{TITLE, copy, explorer, popup, shell, show_in_folder, wide};
+use super::{TITLE, bars, copy, draw, explorer, look, popup, shell, show_in_folder, wide};
 use crate::space::{Drive, Listing, Measure, Node, NodeKind, Sum, Type, extension, human};
 use fetch::{Event, Fetcher, Job};
 
@@ -47,6 +47,7 @@ const ID_PATH: u16 = 502;
 const ID_TREE: u16 = 503;
 const ID_TYPES: u16 = 504;
 const ID_MAP: u16 = 505;
+const ID_NOTICE: u16 = 506;
 
 const CMD_OPEN: u16 = 600;
 const CMD_SHOW: u16 = 601;
@@ -67,19 +68,19 @@ const MODIFIED: i32 = 6;
 /// Title, alignment, width at 96 DPI.
 const TREE_COLUMNS: [(&str, i32, i32); 7] = [
     ("Name", LVCFMT_LEFT, 230),
-    ("% of Parent", LVCFMT_LEFT, 100),
+    ("% of Parent", LVCFMT_LEFT, 122),
     ("Size", LVCFMT_RIGHT, 72),
-    ("Size on Disk", LVCFMT_RIGHT, 84),
+    ("Size on Disk", LVCFMT_RIGHT, 98),
     ("Files", LVCFMT_RIGHT, 66),
     ("Folders", LVCFMT_RIGHT, 60),
-    ("Modified", LVCFMT_LEFT, 125),
+    ("Date Modified", LVCFMT_LEFT, 125),
 ];
 const TYPE_COLUMNS: [(&str, i32, i32); 5] = [
-    ("Type", LVCFMT_LEFT, 72),
-    ("Description", LVCFMT_LEFT, 132),
-    ("Size", LVCFMT_RIGHT, 72),
-    ("%", LVCFMT_RIGHT, 50),
-    ("Files", LVCFMT_RIGHT, 64),
+    ("Type", LVCFMT_LEFT, 64),
+    ("Description", LVCFMT_LEFT, 120),
+    ("Size", LVCFMT_RIGHT, 86),
+    ("%", LVCFMT_RIGHT, 48),
+    ("Files", LVCFMT_RIGHT, 58),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +124,8 @@ struct Map {
     layout: Layout,
     colors: Vec<[u8; 3]>,
     pixels: Vec<u32>,
+    /// What it was painted for: a size, and light or dark.
+    dark: bool,
     width: i32,
     height: i32,
     /// The area the nodes were asked for, to know when more detail is worth asking for.
@@ -133,6 +136,8 @@ struct Map {
 
 struct Usage {
     window: HWND,
+    places: HWND,
+    notice: HWND,
     drives_box: HWND,
     up: HWND,
     path_box: HWND,
@@ -224,13 +229,11 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         class.hIcon = super::tray::icon(SM_CXICON);
         class.hIconSm = super::tray::icon(SM_CXSMICON);
         class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        class.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
         class.lpszClassName = class_name.as_ptr();
         RegisterClassExW(&class);
         let map_name = wide(MAP_CLASS);
         class.lpfnWndProc = Some(map_proc);
         class.style = CS_DBLCLKS;
-        class.hbrBackground = null_mut();
         class.lpszClassName = map_name.as_ptr();
         class.hIcon = null_mut();
         class.hIconSm = null_mut();
@@ -274,8 +277,10 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
                 null(),
             )
         };
+        let places = look::places_button(window);
+        let up = look::button(window, ID_UP, "Up", look::UP | look::QUIET);
+        look::explain(window, &[(places, look::PLACES_TIP), (up, "Up (Backspace)")]);
         let drives_box = child("COMBOBOX", "", 0, WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, ID_DRIVES);
-        let up = child("BUTTON", "Up", 0, WS_TABSTOP | BS_PUSHBUTTON as u32, ID_UP);
         let path_box = child("EDIT", "", WS_EX_CLIENTEDGE, WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_PATH);
         SetWindowSubclass(path_box, Some(path_proc), 1, 0);
         let list_style =
@@ -284,7 +289,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         let types_list = child("SysListView32", "", 0, list_style, ID_TYPES);
         SetWindowSubclass(tree, Some(tree_proc), 1, 0);
         let map_window = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             map_name.as_ptr(),
             null(),
             WS_CHILD | WS_VISIBLE,
@@ -331,6 +336,8 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
         });
         let usage = Usage {
             window,
+            places,
+            notice: look::notice(window, ID_NOTICE),
             drives_box,
             up,
             path_box,
@@ -363,7 +370,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             next_refresh: Cell::new(Instant::now()),
             failed: Cell::new(false),
             problem: RefCell::default(),
-            split: Cell::new((0.65, 0.5)),
+            split: Cell::new((0.66, 0.5)),
             dragging: Cell::new(0),
         };
         USAGE.with(|u| u.set(usage).ok().expect("set once"));
@@ -489,11 +496,12 @@ impl Usage {
             );
             let font = CreateFontIndirectW(&metrics.lfMessageFont);
             let old = self.font.replace(font);
-            for control in
-                [self.drives_box, self.up, self.path_box, self.tree, self.types_list, self.status, self.map_window]
-            {
+            let bar = [self.places, self.up, self.drives_box, self.path_box];
+            let below = [self.tree, self.types_list, self.status, self.map_window, self.notice];
+            for control in bar.into_iter().chain(below) {
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
+            look::set_closed_height(self.drives_box, look::bar(self.window, font).height);
             if !old.is_null() {
                 DeleteObject(old);
             }
@@ -506,6 +514,7 @@ impl Usage {
                 for (i, &(_, _, width)) in columns.iter().enumerate() {
                     SendMessageW(list, LVM_SETCOLUMNWIDTH, i, self.scaled(width) as LPARAM);
                 }
+                bars::lay_out_header(list);
             }
             self.show_sort();
             self.layout();
@@ -525,17 +534,18 @@ impl Usage {
             let parts = [client.right - self.scaled(260), -1];
             SendMessageW(self.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
 
-            let gap = self.scaled(4);
-            let bar = super::closed_height(self.drives_box).max(self.scaled(24));
-            let (x, w) = (gap, client.right - 2 * gap);
-            let drives_width = self.scaled(300).min(w / 3);
-            let up_width = self.scaled(48);
-            MoveWindow(self.drives_box, x, gap, drives_width, self.scaled(400), 1);
-            MoveWindow(self.up, x + drives_width + gap, gap, up_width, bar, 1);
-            let path_x = x + drives_width + up_width + 2 * gap;
-            MoveWindow(self.path_box, path_x, gap, (x + w - path_x).max(0), bar, 1);
+            let bar = look::bar(self.window, self.font.get());
+            let mut x = look::place_first(self.places, &bar);
+            let up = look::button_width(self.up);
+            MoveWindow(self.up, x, bar.top, up, bar.height, 1);
+            x += up + bar.gap;
+            let drives = self.scaled(250).min((client.right - x) / 2).max(0);
+            MoveWindow(self.drives_box, x, bar.top, drives, self.scaled(400), 1);
+            x += drives + bar.gap;
+            MoveWindow(self.path_box, x, bar.top, (client.right - bar.gap - x).max(0), bar.height, 1);
 
-            let top = bar + 2 * gap;
+            let gap = self.scaled(4);
+            let top = bar.below;
             let bottom = (client.bottom - status_height).max(top);
             let (fx, fy) = self.split.get();
             let height = bottom - top;
@@ -544,6 +554,9 @@ impl Usage {
             MoveWindow(self.tree, 0, top, left, upper, 1);
             MoveWindow(self.types_list, left + gap, top, (client.right - left - gap).max(0), upper, 1);
             MoveWindow(self.map_window, 0, top + upper + gap, client.right, (height - upper - gap).max(0), 1);
+            MoveWindow(self.notice, 0, top, client.right, height, 1);
+            bars::fill_list(self.tree, NAME as usize, self.scaled(170));
+            bars::fill_list(self.types_list, 1, self.scaled(80));
         }
     }
 
@@ -575,9 +588,7 @@ impl Usage {
         unsafe {
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(self.window, &mut client);
-            let mut bar: RECT = std::mem::zeroed();
-            GetWindowRect(self.path_box, &mut bar);
-            let top = (bar.bottom - bar.top) + 2 * self.scaled(4);
+            let top = look::bar(self.window, self.font.get()).below;
             let mut status: RECT = std::mem::zeroed();
             GetWindowRect(self.status, &mut status);
             let bottom = client.bottom - (status.bottom - status.top);
@@ -688,6 +699,9 @@ impl Usage {
             *self.highlight.borrow_mut() = None;
             *self.reveal.borrow_mut() = reveal;
             self.problem.borrow_mut().clear();
+            if !self.failed.get() {
+                look::say(self.notice, "", "");
+            }
             *self.root.borrow_mut() = root.clone();
             let measure = self.measure.get();
             let path = text(&root);
@@ -784,6 +798,7 @@ impl Usage {
             match event {
                 Event::Drives(drives, indexing) => {
                     self.failed.set(false);
+                    look::say(self.notice, "", "");
                     *self.drives.borrow_mut() = drives;
                     *self.indexing.borrow_mut() = indexing;
                     self.fill_drives();
@@ -834,6 +849,10 @@ impl Usage {
                 Event::Failed(why) => {
                     self.failed.set(true);
                     self.next_refresh.set(Instant::now() + RETRY);
+                    // What was there before is still worth seeing.
+                    if self.rows.borrow().first().is_none_or(|r| r.loading && r.sum == Sum::default()) {
+                        look::say_away(self.notice, &why);
+                    }
                     *self.problem.borrow_mut() = why;
                     self.show_status();
                 }
@@ -894,6 +913,9 @@ impl Usage {
                             let end = self.subtree_end(&rows, at);
                             rows.drain(at..end);
                         }
+                    }
+                    if at == 0 {
+                        look::say(self.notice, "There is nothing to show here", &why);
                     }
                     *self.problem.borrow_mut() = why;
                     self.restructured();
@@ -1080,7 +1102,8 @@ impl Usage {
     /// Lays out and paints the map for the window's size, if that changed.
     fn render_map(&self, width: i32, height: i32) {
         let mut map = self.map.borrow_mut();
-        if map.width == width && map.height == height && !map.pixels.is_empty() {
+        let dark = super::theme::is_dark();
+        if (map.width, map.height, map.dark) == (width, height, dark) && !map.pixels.is_empty() {
             return;
         }
         let measure = self.measure.get();
@@ -1089,8 +1112,73 @@ impl Usage {
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         m.pixels.clear();
         m.pixels.resize(w * h, 0);
-        m.layout.paint(&m.colors, w, h, &mut m.pixels);
-        (m.width, m.height) = (width, height);
+        let colors: Vec<[u8; 3]> = m.colors.iter().map(|&c| shown(c, dark)).collect();
+        m.layout.paint(&colors, if dark { 24 } else { 255 }, w, h, &mut m.pixels);
+        unsafe { self.write_names(m, &colors, width, height) };
+        (m.width, m.height, m.dark) = (width, height, dark);
+    }
+
+    /// Writes on everything with enough room what it is, and on folders whose contents have not.
+    unsafe fn write_names(&self, map: &mut Map, colors: &[[u8; 3]], width: i32, height: i32) {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = picture(width, height);
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return;
+            }
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), map.pixels.len());
+            pixels.copy_from_slice(&map.pixels);
+            let old = [SelectObject(dc, bitmap), SelectObject(dc, self.font.get())];
+            SetBkMode(dc, TRANSPARENT as i32);
+            let p = super::theme::palette();
+            let line = draw::text_size(dc, self.font.get(), "X").cy;
+            let pad = self.scaled(4);
+            let (narrow, low) = (self.scaled(52), line + pad);
+            // Those within come after what they are in.
+            let mut told = vec![false; map.nodes.len()];
+            for (i, node) in map.nodes.iter().enumerate().rev() {
+                let (x0, y0, x1, y1) = map.layout.rects[i].pixels();
+                let has_room = x1 - x0 >= narrow && y1 - y0 >= low;
+                if !told[i] && has_room && i > 0 && node.kind != NodeKind::Rest {
+                    told[i] = true;
+                    let mut r =
+                        RECT { left: x0 + pad, top: y0 + pad / 2, right: x1 - pad, bottom: y0 + pad / 2 + line };
+                    let name = text(&node.name);
+                    let how = DT_LEFT | DT_TOP;
+                    if map.layout.leaves[i] {
+                        let [red, green, blue] = colors[i].map(u32::from);
+                        let bright = red * 3 + green * 6 + blue > 1400;
+                        let ink = if bright { rgb(24, 22, 30) } else { rgb(255, 255, 255) };
+                        draw::text(dc, self.font.get(), ink, &name, r, how);
+                        if y1 - y0 >= 2 * line + pad {
+                            OffsetRect(&mut r, 0, line);
+                            draw::text(dc, self.font.get(), ink, &human(self.measure.get().of(&node.sum)), r, how);
+                        }
+                    } else {
+                        // On many colours at once, only its own ground makes it readable.
+                        let wide = draw::text_size(dc, self.font.get(), &name).cx.min(r.right - r.left);
+                        let ground = RECT { left: x0 + pad / 2, right: r.left + wide + pad / 2, ..r };
+                        draw::fill(dc, &ground, p.window);
+                        draw::text(dc, self.font.get(), p.text, &name, r, how);
+                    }
+                }
+                let parent = map.layout.parents[i] as usize;
+                if told[i] && parent < told.len() {
+                    told[parent] = true;
+                }
+            }
+            GdiFlush();
+            map.pixels.copy_from_slice(pixels);
+            for o in old {
+                SelectObject(dc, o);
+            }
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
     }
 
     /// The full path of a node of the map.
@@ -1391,7 +1479,8 @@ impl Usage {
             let old_font = SelectObject(dc, self.font.get());
             SetBkMode(dc, TRANSPARENT as i32);
             let p = super::theme::palette();
-            SetTextColor(dc, p.text);
+            let ink = look::row_text(self.tree, index);
+            SetTextColor(dc, ink);
             if column == NAME {
                 let saved = SaveDC(dc);
                 IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
@@ -1434,25 +1523,16 @@ impl Usage {
                 );
                 RestoreDC(dc, saved);
             } else {
-                let bar =
-                    RECT { left: r.left + edge, top: r.top + edge, right: r.right - edge, bottom: r.bottom - edge };
-                if bar.right > bar.left {
-                    FrameRect(dc, &bar, super::theme::brush(p.bar_frame));
-                    let width = ((bar.right - bar.left - 2) as f64 * row.share.clamp(0.0, 1.0)).round() as i32;
-                    let fill = RECT {
-                        left: bar.left + 1,
-                        top: bar.top + 1,
-                        right: bar.left + 1 + width,
-                        bottom: bar.bottom - 1,
-                    };
-                    let shade = [rgb(70, 130, 220), rgb(95, 165, 95), rgb(225, 150, 60), rgb(170, 110, 200)];
-                    let brush = CreateSolidBrush(shade[row.depth as usize % shade.len()]);
-                    FillRect(dc, &fill, brush);
-                    DeleteObject(brush);
-                    let mut t = RECT { left: bar.left + edge, ..bar };
-                    let label = wide(&self.cell(index, SHARE));
-                    DrawTextW(dc, label.as_ptr(), -1, &mut t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                }
+                let number = RECT { right: (r.left + self.scaled(48)).min(r.right), ..r };
+                draw::text(dc, self.font.get(), ink, &percent(row.share), number, DT_RIGHT | DT_VCENTER);
+                let (around, above) = (self.scaled(6), (r.bottom - r.top - self.scaled(8)) / 2);
+                let bar = RECT {
+                    left: number.right + around,
+                    top: r.top + above,
+                    right: r.right - around,
+                    bottom: r.bottom - above,
+                };
+                look::share(dc, &bar, row.share, p.accent, true);
             }
             SelectObject(dc, old_font);
             true
@@ -1466,6 +1546,7 @@ impl Usage {
             let edge = self.scaled(3);
             let side = (r.bottom - r.top - 2 * edge).max(4);
             let color = types.get(index).map_or(OTHER_COLOR, |t| self.color_of(&t.extension));
+            let color = shown(color, super::theme::is_dark());
             let swatch = RECT {
                 left: r.left + edge,
                 top: r.top + edge,
@@ -1475,12 +1556,9 @@ impl Usage {
             let brush = CreateSolidBrush(rgb(color[0], color[1], color[2]));
             FillRect(dc, &swatch, brush);
             DeleteObject(brush);
-            let frame = CreateSolidBrush(rgb(110, 110, 110));
-            FrameRect(dc, &swatch, frame);
-            DeleteObject(frame);
             let old_font = SelectObject(dc, self.font.get());
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, super::theme::palette().text);
+            SetTextColor(dc, look::row_text(self.types_list, index));
             let mut t = RECT { left: swatch.right + edge * 2, ..r };
             let label = wide(&self.type_cell(index, 0));
             DrawTextW(
@@ -1581,7 +1659,8 @@ impl Usage {
                             self.formats.number(root.sum.files as u64),
                             self.formats.number(root.sum.folders as u64),
                         ),
-                        Some(_) => "Adding up...".into(),
+                        Some(_) if self.problem.borrow().is_empty() => "Adding up...".into(),
+                        Some(_) => String::new(),
                         None => String::new(),
                     }
                 }
@@ -1763,11 +1842,11 @@ impl Usage {
                         return Some(0);
                     }
                     NM_CUSTOMDRAW => {
-                        let draw = &*(header as *const NMLVCUSTOMDRAW);
+                        let draw = &mut *(header as *mut NMLVCUSTOMDRAW);
                         const BEFORE_SUBITEM: u32 = CDDS_SUBITEM | CDDS_ITEMPREPAINT;
                         let result = match draw.nmcd.dwDrawStage {
                             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-                            CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
+                            CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW | look::behind_row(draw),
                             BEFORE_SUBITEM => {
                                 let (index, column) = (draw.nmcd.dwItemSpec, draw.iSubItem);
                                 let drawn = if from == self.tree {
@@ -1958,12 +2037,12 @@ impl Usage {
             let empty = self.map.borrow().nodes.is_empty();
             if empty || w <= 0 || h <= 0 {
                 let p = super::theme::palette();
-                FillRect(dc, &r, super::theme::brush(p.empty));
+                FillRect(dc, &r, super::theme::brush(p.window));
                 let loading = self.rows.borrow().first().is_some_and(|r| r.loading) || self.map.borrow().asked_area > 0;
                 let message = if self.root.borrow().is_empty() || loading { "" } else { "Nothing to show" };
                 let old_font = SelectObject(dc, self.font.get());
                 SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, p.empty_text);
+                SetTextColor(dc, p.gray);
                 let mut t = r;
                 DrawTextW(dc, wide(message).as_ptr(), -1, &mut t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old_font);
@@ -1973,11 +2052,7 @@ impl Usage {
             self.render_map(w, h);
             let map = self.map.borrow();
             let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w;
-            info.bmiHeader.biHeight = -h;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader = picture(w, h);
             SetDIBitsToDevice(
                 dc,
                 0,
@@ -1992,11 +2067,11 @@ impl Usage {
                 &info,
                 DIB_RGB_COLORS,
             );
-            let frame = |node: usize, outer: COLORREF, inner: COLORREF| {
+            let frame = |node: usize, colors: &[COLORREF]| {
                 let Some(rect) = map.layout.rects.get(node) else { return };
                 let (x0, y0, x1, y1) = rect.pixels();
                 let mut box_ = RECT { left: x0, top: y0, right: x1, bottom: y1 };
-                for color in [outer, inner] {
+                for &color in colors {
                     if box_.right - box_.left < 1 || box_.bottom - box_.top < 1 {
                         break;
                     }
@@ -2007,10 +2082,11 @@ impl Usage {
                 }
             };
             if let Some(h) = map.hover.filter(|&h| Some(h) != map.selected) {
-                frame(h, rgb(255, 255, 255), rgb(255, 255, 255));
+                frame(h, &[rgb(0, 0, 0), rgb(255, 255, 255)]);
             }
             if let Some(s) = map.selected {
-                frame(s, rgb(255, 255, 255), rgb(0, 0, 0));
+                let accent = super::theme::palette().accent;
+                frame(s, &[rgb(255, 255, 255), accent, accent, rgb(255, 255, 255)]);
             }
             EndPaint(window, &ps);
         }
@@ -2107,13 +2183,30 @@ impl Usage {
     }
 }
 
+/// A picture of 0x00RRGGBB pixels, from the top down.
+fn picture(width: i32, height: i32) -> BITMAPINFOHEADER {
+    let mut header: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
+    header.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    header.biWidth = width;
+    header.biHeight = -height;
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header
+}
+
+/// A colour of a type as it is on screen: softer, so that the map does not shout down the rest.
+fn shown(color: [u8; 3], dark: bool) -> [u8; 3] {
+    let (to, share) = if dark { (30, 18) } else { (255, 34) };
+    color.map(|c| ((c as u32 * (100 - share) + to * share) / 100) as u8)
+}
+
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = super::theme::control_color(message, wparam) {
+        if let Some(r) = super::theme::control_color(window, message, wparam) {
             return r;
         }
         if message == WM_SETTINGCHANGE {
@@ -2124,6 +2217,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 let event = Box::from_raw(lparam as *mut Event);
                 with_usage(|u| u.handle(*event));
                 return 0;
+            }
+            WM_ERASEBKGND => {
+                if let Some(below) = with_usage(|u| look::bar(window, u.font.get()).below) {
+                    look::erase(window, wparam, below);
+                    // Between the parts, which can be moved there.
+                    let mut r: RECT = std::mem::zeroed();
+                    GetClientRect(window, &mut r);
+                    draw::fill(wparam as HDC, &RECT { top: below, ..r }, super::theme::palette().face);
+                    return 1;
+                }
             }
             WM_SIZE => {
                 with_usage(|u| {
@@ -2166,6 +2269,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                         }
                     }
                     (ID_UP, BN_CLICKED) => u.go_up(),
+                    (look::ID_PLACES, BN_CLICKED) => look::places_menu(window),
                     _ => {}
                 });
                 return 0;

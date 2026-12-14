@@ -573,6 +573,15 @@ pub fn wait_until_indexed() -> io::Result<()> {
     }
 }
 
+/// Starts the service for someone who found it stopped. Windows asks them first.
+pub fn start_as_administrator() -> io::Result<()> {
+    let program = admin::windows_dir().join(r"System32\sc.exe");
+    match admin::run_elevated_unseen(&program, &format!("start {NAME}"))? {
+        0 | ERROR_SERVICE_ALREADY_RUNNING => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
 pub fn uninstall() -> io::Result<()> {
     let manager = manager()?;
     // First of all, as Windows would be left without any Task Manager.

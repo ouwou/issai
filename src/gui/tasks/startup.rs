@@ -17,7 +17,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::BOOL;
 
 use super::programs::{Program, Programs};
-use super::{bars, draw, with_tasks};
+use super::with_tasks;
+use crate::gui::look::{self, Bar};
+use crate::gui::{bars, draw};
 use crate::gui::{copy, popup, shell, theme, wide, window_text};
 use crate::startup::{self, Entry, Files, Kind};
 
@@ -56,8 +58,8 @@ const COLUMNS: [(&str, i32); 7] = [
     ("Name", 290),
     ("Status", 64),
     ("Type", 108),
-    ("Publisher", 170),
-    ("Starts For", 84),
+    ("Publisher", 150),
+    ("Starts For", 78),
     ("Runs", 400),
     ("Set In", 380),
 ];
@@ -172,9 +174,11 @@ pub unsafe fn create(parent: HWND) -> (HWND, [HWND; 4]) {
         let search = child("EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32, ID_SEARCH, search_proc);
         let hint = wide("Search what starts by itself, by name, path, publisher or type");
         SendMessageW(search, EM_SETCUEBANNER, 1, hint.as_ptr() as LPARAM);
-        let hide = child("BUTTON", "&Hide parts of Windows", 0, BS_AUTOCHECKBOX as u32, ID_HIDE, button_proc);
+        let hide = child("BUTTON", "&Hide Parts of Windows", 0, BS_AUTOCHECKBOX as u32, ID_HIDE, button_proc);
         SendMessageW(hide, BM_SETCHECK, BST_CHECKED as usize, 0);
         let switch = child("BUTTON", "Turn &Off", 0, WS_DISABLED | BS_PUSHBUTTON as u32, ID_SWITCH, button_proc);
+        look::mark_field(search, look::FIND);
+        SetWindowLongPtrW(switch, GWLP_USERDATA, look::STRONG as isize);
         let style = LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS;
         let list = child("SysListView32", "", 0, style, ID_LIST, list_proc);
         let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
@@ -346,17 +350,40 @@ impl Page {
         unsafe {
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(self.window, &mut client);
-            let (gap, bar, button) = (self.scaled(6), self.scaled(25), self.scaled(88));
+            let Bar { gap, top: y, height: bar, below } = self.bar();
+            let button = look::widest_button(self.switch, ["Turn &Off", "Turn &On"]);
             let dc = GetDC(self.window);
             let check = draw::text_size(dc, self.font.get(), &window_text(self.hide)).cx + self.scaled(22);
             ReleaseDC(self.window, dc);
             let button_x = client.right - gap - button;
             let check_x = button_x - 2 * gap - check;
-            MoveWindow(self.search, gap, gap, (check_x - 3 * gap).max(0), bar, 1);
-            MoveWindow(self.hide, check_x, gap, check, bar, 1);
-            MoveWindow(self.switch, button_x, gap, button, bar, 1);
-            let top = 2 * gap + bar;
-            MoveWindow(self.list, 0, top, client.right, (client.bottom - top).max(0), 1);
+            MoveWindow(self.search, gap, y, (check_x - 3 * gap).max(0), bar, 1);
+            MoveWindow(self.hide, check_x, y, check, bar, 1);
+            MoveWindow(self.switch, button_x, y, button, bar, 1);
+            MoveWindow(self.list, 0, below, client.right, (client.bottom - below).max(0), 1);
+            self.fit_columns();
+        }
+    }
+
+    fn bar(&self) -> Bar {
+        unsafe { look::bar(self.window, self.font.get()) }
+    }
+
+    /// The last two, which are the longest, share what the others leave.
+    unsafe fn fit_columns(&self) {
+        if !bars::fits_columns(self.list) {
+            return;
+        }
+        const RUNS: usize = COLUMNS.len() - 2;
+        const PLACE: usize = COLUMNS.len() - 1;
+        unsafe {
+            let fixed: i32 = COLUMNS[..RUNS].iter().map(|c| self.scaled(c.1)).sum();
+            let rest = (bars::room(self.list) - fixed).max(self.scaled(240));
+            for (column, width) in [(RUNS, rest * 3 / 5), (PLACE, rest - rest * 3 / 5)] {
+                if SendMessageW(self.list, LVM_GETCOLUMNWIDTH, column, 0) as i32 != width {
+                    SendMessageW(self.list, LVM_SETCOLUMNWIDTH, column, width as LPARAM);
+                }
+            }
         }
     }
 
@@ -630,7 +657,7 @@ impl Page {
             let cell = self.cell_rect(row, 0);
             let edge = self.box_rect(&cell);
             if on {
-                draw::fill(dc, &edge, if locked { p.gray } else { draw::Hue::Blue.color() });
+                draw::fill(dc, &edge, if locked { p.gray } else { p.accent });
                 let (w, h) = ((edge.right - edge.left) as f32, (edge.bottom - edge.top) as f32);
                 let at = |x: f32, y: f32| PointF { X: edge.left as f32 + x * w, Y: edge.top as f32 + y * h };
                 if let Some(smooth) = draw::Smooth::new(dc) {
@@ -648,7 +675,14 @@ impl Page {
             }
             x += size + self.scaled(6);
             let area = RECT { left: x, right: cell.right - self.scaled(6), ..cell };
-            draw::text(dc, self.font.get(), if on { p.text } else { p.gray }, &text, area, DT_LEFT | DT_VCENTER);
+            draw::text(
+                dc,
+                self.font.get(),
+                if on { look::row_text(self.list, row) } else { p.gray },
+                &text,
+                area,
+                DT_LEFT | DT_VCENTER,
+            );
         }
     }
 
@@ -678,7 +712,7 @@ impl Page {
                     let row = draw.nmcd.dwItemSpec;
                     let result = match draw.nmcd.dwDrawStage {
                         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
+                        CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW | look::behind_row(draw),
                         BEFORE_SUBITEM if draw.iSubItem == 0 => {
                             self.draw_name(draw.nmcd.hdc, row);
                             CDRF_SKIPDEFAULT
@@ -686,7 +720,7 @@ impl Page {
                         BEFORE_SUBITEM => {
                             let p = theme::palette();
                             let on = self.row(row, |r| self.is_on(&r.entry)) == Some(true);
-                            draw.clrText = if on { p.text } else { p.gray };
+                            draw.clrText = if on { look::row_text(self.list, row) } else { p.gray };
                             CDRF_NEWFONT
                         }
                         _ => CDRF_DODEFAULT,
@@ -720,7 +754,7 @@ impl Page {
 
 unsafe extern "system" fn page_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = theme::control_color(message, wparam) {
+        if let Some(r) = theme::control_color(window, message, wparam) {
             return r;
         }
         match message {
@@ -730,10 +764,7 @@ unsafe extern "system" fn page_proc(window: HWND, message: u32, wparam: WPARAM, 
                 return 0;
             }
             WM_ERASEBKGND => {
-                let mut area: RECT = std::mem::zeroed();
-                GetClientRect(window, &mut area);
-                draw::fill(wparam as HDC, &area, theme::palette().face);
-                return 1;
+                return look::erase(window, wparam, with_page(|p| p.bar().below).unwrap_or(0));
             }
             WM_SIZE => {
                 with_page(|p| p.layout());

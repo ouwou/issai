@@ -1,4 +1,4 @@
-//! Drawing for the Task Manager: without flicker, and with smooth lines.
+//! Drawing: without flicker, and with smooth lines.
 
 use std::ptr::null_mut;
 use std::sync::Once;

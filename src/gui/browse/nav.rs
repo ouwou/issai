@@ -342,7 +342,7 @@ impl Tree {
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, C_OPEN as usize, z(&wide("&Open")).as_ptr());
             SetMenuDefaultItem(menu, C_OPEN as u32, 0);
-            AppendMenuW(menu, MF_STRING, C_OPEN_NEW_WINDOW as usize, z(&wide("Open in new &window")).as_ptr());
+            AppendMenuW(menu, MF_STRING, C_OPEN_NEW_WINDOW as usize, z(&wide("Open in New &Window")).as_ptr());
             let shell = explorer::Files::new(&[z(&path)]).and_then(|f| f.menu());
             let id = match &shell {
                 Ok(m) => {

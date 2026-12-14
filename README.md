@@ -64,8 +64,12 @@ Actions; `gh attestation verify issai-setup.exe --repo ouwou/issai` checks that 
 ![Searching for "report": a list of files with the matching text in bold](assets/search.png)
 
 Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to show or hide the window; the hotkey can be
-changed in Tools > Options. Closing the window keeps it in the notification area. Files can be
-dragged out of the list, and renamed with <kbd>F2</kbd>.
+changed in the options. Closing the window keeps it in the notification area. Files can be dragged
+out of the list, and renamed with <kbd>F2</kbd>.
+
+The cat at the top left of every window leads to the others, as do <kbd>Ctrl</kbd>+<kbd>1</kbd> to
+<kbd>Ctrl</kbd>+<kbd>5</kbd>, and to the options. All menus are behind the `···` button;
+<kbd>Alt</kbd> shows them as a bar, which View > Menu Bar keeps there.
 
 | Search | Finds |
 |---|---|
@@ -98,7 +102,7 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 
 ![The Quick Launcher with "vi" typed: an app, an open window and a page of Windows' settings](assets/quick-launcher.png)
 
-Turn it on in Tools > Options, and <kbd>Alt</kbd>+<kbd>Space</kbd> opens a box over whatever you are
+Turn it on in the options, and <kbd>Alt</kbd>+<kbd>Space</kbd> opens a box over whatever you are
 doing.
 
 - **Finds** apps, open windows, files, folders and pages of Windows' settings, by part of their name
@@ -120,14 +124,14 @@ View > File Browser (<kbd>Ctrl</kbd>+<kbd>E</kbd>), or "Show in File Browser" on
 - **Knows the size of every folder,** from the index, so they can be sorted by it.
 - **More columns** with a right-click on a header, also from inside files: length, dimensions, date
   taken, artist, version and others.
-- Tools > Options can open it with <kbd>Win</kbd>+<kbd>E</kbd>, and the search with
+- The options can open it with <kbd>Win</kbd>+<kbd>E</kbd>, and the search with
   <kbd>Win</kbd>+<kbd>S</kbd>.
 
 ## In Windows Explorer
 
 ![Windows Explorer with folders sorted by their size, and issai in the list on the left](assets/explorer.png)
 
-For those who would rather stay in Windows' own Explorer, Tools > Options can add four things to it.
+For those who would rather stay in Windows' own Explorer, the options can add four things to it.
 All are off until you turn them on, and gone again when you turn them off or uninstall issai.
 
 - **Folder sizes** in the Size column, where Windows leaves it empty, and sorting by them.
@@ -208,7 +212,7 @@ View > Task Manager (<kbd>Ctrl</kbd>+<kbd>T</kbd>), or the notification area ico
   `disk:>1mb`, `gpu:>10`, `pid:4242`, `port:3000`, `by:claude` for what Claude started, or
   `using:C:\path`, which finds what keeps a file from being deleted. "What's Using This?" on any file
   or folder does the same.
-- **In place of Windows' own,** if you turn that on in Tools > Options: with
+- **In place of Windows' own,** if you turn that on in the options: with
   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, or everywhere, such as in the taskbar's menu and
   after <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd>. Uninstalling issai brings the other one back.
 - **For emergencies.** It is then kept ready in memory, and opens within milliseconds even when
@@ -237,7 +241,7 @@ freed a drive lately (`disk_changes`). So "how can I free up space on C:?" or "w
 yesterday?" gets an answer in about a second, without any scripts. issai never deletes anything itself.
 
 **Claude Code and Claude Desktop** are set up for you if they are installed. Claude Code picks it up
-in new conversations, Claude Desktop once it is restarted. Tools > Options turns this off, which takes
+in new conversations, Claude Desktop once it is restarted. The options turn this off, which takes
 issai out of Claude's settings again, and later updates leave it out. By hand:
 
 ```
@@ -258,7 +262,7 @@ Cursor and Gemini CLI, take this in their settings:
 ```
 
 The paths that an assistant finds go into your conversation with it, and so to the company behind it.
-issai itself still sends nothing anywhere. Tools > Options can leave out drives that may be encrypted
+issai itself still sends nothing anywhere. The options can leave out drives that may be encrypted
 or removed (USB, VeraCrypt, virtual disks; BitLocker on an internal disk is not recognised there).
 
 ## Which drives are indexed, and where the index is kept

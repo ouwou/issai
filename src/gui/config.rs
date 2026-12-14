@@ -16,6 +16,8 @@ pub struct Config {
     pub order: [i32; 4],
     pub sort: Sort,
     pub descending: bool,
+    /// The menus are always there, not only in a button and with Alt.
+    pub menu_bar: bool,
     /// Closing the window keeps it ready in the notification area.
     pub background: bool,
     /// Key in the low byte, HOTKEYF_ flags in the high one. 0 means none.
@@ -58,6 +60,7 @@ impl Default for Config {
             order: [0, 1, 2, 3],
             sort: Sort::Name,
             descending: false,
+            menu_bar: false,
             background: true,
             hotkey: CONTROL_ALT | b'F' as u16,
             told: false,
@@ -123,6 +126,7 @@ impl Config {
                     }
                 }
                 "descending" => c.descending = yes,
+                "menu_bar" => c.menu_bar = yes,
                 "background" => c.background = yes,
                 "hotkey" => c.hotkey = value.trim().parse().unwrap_or(c.hotkey),
                 "told" => c.told = yes,
@@ -160,6 +164,7 @@ impl Config {
         for (key, value) in [
             ("maximized", self.maximized),
             ("descending", self.descending),
+            ("menu_bar", self.menu_bar),
             ("background", self.background),
             ("told", self.told),
             ("claude", self.claude),
@@ -191,6 +196,7 @@ mod tests {
             order: [3, 1, 0, 2],
             sort: Sort::Modified,
             descending: true,
+            menu_bar: true,
             background: false,
             hotkey: 0,
             told: true,

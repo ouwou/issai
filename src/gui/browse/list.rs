@@ -53,14 +53,6 @@ fn has_detail(e: &Entry, column: Column) -> bool {
     !e.is_dir() && e.attributes & RECALL == 0 && e.reader.gives(column)
 }
 
-/// Like Explorer's, such as "1.45 GB".
-pub fn byte_size(bytes: u64) -> String {
-    let mut buf = [0u16; 32];
-    unsafe { StrFormatByteSizeW(bytes as i64, buf.as_mut_ptr(), buf.len() as u32) };
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    text(&buf[..end])
-}
-
 impl Browser {
     pub(super) fn column_title(&self, c: Column) -> String {
         let computer = *self.listed.borrow() == Location::Computer;
@@ -387,7 +379,10 @@ impl Browser {
                         });
                     }
                     if all_files {
-                        second += &format!("  {}", byte_size(total));
+                        second += &format!("  {}", human(total));
+                        if total >= 1024 && selected == 1 {
+                            second += &format!(" ({} bytes)", self.formats.number(total));
+                        }
                     }
                 }
             }
@@ -421,6 +416,9 @@ impl Browser {
             let from = (*header).hwndFrom;
             let code = (*header).code;
             if from == self.tree {
+                if code == NM_CUSTOMDRAW {
+                    return Some(look::behind_branch(&mut *(header as *mut NMTVCUSTOMDRAW)) as LRESULT);
+                }
                 return self.folders.notify(self, header);
             }
             if code == TTN_GETDISPINFOW {
@@ -516,7 +514,7 @@ impl Browser {
                     info.dwFlags = EMF_CENTERED;
                     Some(1)
                 }
-                NM_CUSTOMDRAW => Some(self.custom_draw(&*(header as *const NMLVCUSTOMDRAW))),
+                NM_CUSTOMDRAW => Some(self.custom_draw(&mut *(header as *mut NMLVCUSTOMDRAW))),
                 _ => None,
             }
         }
@@ -542,13 +540,13 @@ impl Browser {
                         Column::Modified => Vec::new(),
                         Column::Type => e.kind.to_vec(),
                         Column::Size => match (e.space, e.is_dir(), e.sum) {
-                            (Some((total, _)), _, _) => wide(&byte_size(total)),
-                            (None, true, Some(s)) => wide(&byte_size(s.size)),
+                            (Some((total, _)), _, _) => wide(&human(total)),
+                            (None, true, Some(s)) => wide(&human(s.size)),
                             (None, true, None) => Vec::new(),
-                            (None, false, _) => wide(&self.formats.size(e.size)),
+                            (None, false, _) => wide(&human(e.size)),
                         },
                         Column::Folder => e.folder.as_deref().unwrap_or_default().to_vec(),
-                        Column::Free => e.space.map(|(_, free)| wide(&byte_size(free))).unwrap_or_default(),
+                        Column::Free => e.space.map(|(_, free)| wide(&human(free))).unwrap_or_default(),
                         Column::Created => date(e.created),
                         Column::Accessed => date(e.accessed),
                         Column::Attributes => wide(&listing::attribute_letters(e.attributes)),
@@ -618,14 +616,14 @@ impl Browser {
         }
     }
 
-    unsafe fn custom_draw(&self, draw: &NMLVCUSTOMDRAW) -> LRESULT {
+    unsafe fn custom_draw(&self, draw: &mut NMLVCUSTOMDRAW) -> LRESULT {
         unsafe {
-            if !self.mode.get().is_big() {
-                return CDRF_DODEFAULT as LRESULT;
-            }
+            let is_big = self.mode.get().is_big();
             match draw.nmcd.dwDrawStage {
                 CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
-                CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as LRESULT,
+                CDDS_ITEMPREPAINT => {
+                    (look::behind_row(draw) | if is_big { CDRF_NOTIFYPOSTPAINT } else { 0 }) as LRESULT
+                }
                 CDDS_ITEMPOSTPAINT => {
                     self.draw_picture(draw.nmcd.hdc, draw.nmcd.dwItemSpec);
                     CDRF_DODEFAULT as LRESULT
@@ -874,7 +872,7 @@ impl Browser {
             if CreateDirectoryW(listing::for_windows(&join(&folder, &name)).as_ptr(), null()) == 0 {
                 let e = std::io::Error::last_os_error().to_string();
                 let message = z(&wide(e.split(" (os error").next().unwrap_or(&e)));
-                MessageBoxW(self.window, message.as_ptr(), z(&wide("New folder")).as_ptr(), MB_ICONERROR);
+                MessageBoxW(self.window, message.as_ptr(), z(&wide("New Folder")).as_ptr(), MB_ICONERROR);
                 return;
             }
             self.clear_search();
@@ -1002,7 +1000,7 @@ impl Browser {
                 AppendMenuW(menu, flags, (C_COLUMN + i as u16) as usize, z(&wide(c.title())).as_ptr());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, C_FIT_COLUMNS as usize, z(&wide("Size all columns to &fit")).as_ptr());
+            AppendMenuW(menu, MF_STRING, C_FIT_COLUMNS as usize, z(&wide("Size All Columns to &Fit")).as_ptr());
             let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, self.window, null()) as u16;
             DestroyMenu(menu);
             if id == C_FIT_COLUMNS {
@@ -1291,7 +1289,7 @@ impl Browser {
             if all_folders && paths.len() == 1 {
                 AppendMenuW(menu, MF_STRING, C_OPEN as usize, z(&wide("&Open")).as_ptr());
                 SetMenuDefaultItem(menu, C_OPEN as u32, 0);
-                AppendMenuW(menu, MF_STRING, C_OPEN_NEW_WINDOW as usize, z(&wide("Open in new &window")).as_ptr());
+                AppendMenuW(menu, MF_STRING, C_OPEN_NEW_WINDOW as usize, z(&wide("Open in New &Window")).as_ptr());
             }
             let shell = explorer::Files::new(&paths).and_then(|f| f.menu());
             let id = match &shell {
@@ -1303,9 +1301,9 @@ impl Browser {
                         remove_verbs(menu, m, &["open", "explore", "opennewwindow"]);
                     }
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                    AppendMenuW(menu, MF_STRING, C_COPY_PATH as usize, z(&wide("Copy as &path")).as_ptr());
+                    AppendMenuW(menu, MF_STRING, C_COPY_PATH as usize, z(&wide("Copy Full &Path")).as_ptr());
                     if paths.len() == 1 {
-                        AppendMenuW(menu, MF_STRING, C_USERS as usize, z(&wide("What's using this?")).as_ptr());
+                        AppendMenuW(menu, MF_STRING, C_USERS as usize, z(&wide("What's Using This?")).as_ptr());
                     }
                     m.track(menu, x, y, self.window)
                 }
@@ -1313,7 +1311,7 @@ impl Browser {
                     for (cid, title) in [
                         (C_OPEN, "&Open"),
                         (C_COPY, "&Copy"),
-                        (C_COPY_PATH, "Copy as &path"),
+                        (C_COPY_PATH, "Copy Full &Path"),
                         (C_DELETE, "&Delete"),
                         (C_PROPERTIES, "P&roperties"),
                     ] {
