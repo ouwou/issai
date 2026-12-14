@@ -8,12 +8,16 @@
 <td width="50%" valign="top"><b><a href="#file-browser">File Browser</a></b>: like Explorer, with the size of every folder<br><a href="#file-browser"><img src="assets/file-browser.png" alt="File Browser: like Explorer, with the size of every folder"></a></td>
 </tr>
 <tr>
+<td width="50%" valign="top"><b><a href="#what-changed">What Changed</a></b>: what filled your drives lately, and what was freed<br><a href="#what-changed"><img src="assets/what-changed.png" alt="What Changed: what filled your drives lately, and what was freed"></a></td>
 <td width="50%" valign="top"><b><a href="#disk-usage">Disk Usage</a></b>: what takes up space, without a scan<br><a href="#disk-usage"><img src="assets/disk-usage.png" alt="Disk Usage: what takes up space, without a scan"></a></td>
-<td width="50%" valign="top"><b><a href="#task-manager">Task Manager</a></b>: what is slowing the computer down<br><a href="#task-manager"><img src="assets/task-manager.png" alt="Task Manager: what is slowing the computer down"></a></td>
 </tr>
 <tr>
+<td width="50%" valign="top"><b><a href="#task-manager">Task Manager</a></b>: what is slowing the computer down, and what started it<br><a href="#task-manager"><img src="assets/task-manager.png" alt="Task Manager: what is slowing the computer down, and what started it"></a></td>
 <td width="50%" valign="top"><b><a href="#task-manager">Performance</a></b>: every core, disk, network and graphics card<br><a href="#task-manager"><img src="assets/performance.png" alt="Performance: every core, disk, network and graphics card"></a></td>
-<td width="50%" valign="top"><b><a href="#task-manager">Startup</a></b>: what starts by itself, and turning it off<br><a href="#task-manager"><img src="assets/startup.png" alt="Startup: what starts by itself, and turning it off"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b><a href="#quick-launcher">Quick Launcher</a></b>: apps, windows, files and settings from one box<br><a href="#quick-launcher"><img src="assets/quick-launcher.png" alt="Quick Launcher: apps, windows, files and settings from one box"></a></td>
+<td width="50%" valign="top"><b><a href="#in-windows-explorer">In Windows Explorer</a></b>: folder sizes and more in the Explorer you have<br><a href="#in-windows-explorer"><img src="assets/explorer.png" alt="In Windows Explorer: folder sizes and more in the Explorer you have"></a></td>
 </tr>
 </table>
 
@@ -92,6 +96,8 @@ dragged out of the list, and renamed with <kbd>F2</kbd>.
 
 ## Quick Launcher
 
+![The Quick Launcher with "vi" typed: an app, an open window and a page of Windows' settings](assets/quick-launcher.png)
+
 Turn it on in Tools > Options, and <kbd>Alt</kbd>+<kbd>Space</kbd> opens a box over whatever you are
 doing.
 
@@ -105,7 +111,7 @@ doing.
 
 ## File Browser
 
-![The File Browser in dark mode: a folder tree, an address bar, and folders with their sizes](assets/file-browser.png)
+![The File Browser: a folder tree, an address bar, and folders with their sizes](assets/file-browser.png)
 
 View > File Browser (<kbd>Ctrl</kbd>+<kbd>E</kbd>), or "Show in File Browser" on a result.
 
@@ -118,6 +124,8 @@ View > File Browser (<kbd>Ctrl</kbd>+<kbd>E</kbd>), or "Show in File Browser" on
   <kbd>Win</kbd>+<kbd>S</kbd>.
 
 ## In Windows Explorer
+
+![Windows Explorer with folders sorted by their size, and issai in the list on the left](assets/explorer.png)
 
 For those who would rather stay in Windows' own Explorer, Tools > Options can add four things to it.
 All are off until you turn them on, and gone again when you turn them off or uninstall issai.
@@ -160,6 +168,8 @@ column shows the size of their data instead.
 
 ## What Changed
 
+![What Changed: a chart of what was added and freed on each of the last 30 days, and the folders and files behind it](assets/what-changed.png)
+
 View > What Changed (<kbd>Ctrl</kbd>+<kbd>H</kbd>), or the notification area icon, shows what grew
 and what was freed, from the last 24 hours up to everything recorded. It answers "where did my space
 go?" when a drive is suddenly full.
@@ -181,7 +191,7 @@ other; moving a whole folder is not recorded.
 
 ## Task Manager
 
-![The Task Manager in dark mode: apps with their processor, memory, disk and graphics card use](assets/task-manager.png)
+![The Task Manager: apps with their processor, memory, disk and graphics card use, and what started each](assets/task-manager.png)
 
 View > Task Manager (<kbd>Ctrl</kbd>+<kbd>T</kbd>), or the notification area icon.
 
