@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0
+
+- issai can add to Windows' own Explorer, if you turn it on in Tools > Options: the size of every
+  folder in the Size column, Ctrl+F to search the folder shown, an "issai" entry in the right-click
+  menu, and one in the list on the left with Disk Usage and What Changed. Each can be turned on by
+  itself, and all are gone when you turn them off or uninstall issai.
+- The sizes and the entry on the left need a small part of issai inside Explorer. Should Explorer
+  crash while the sizes are on, issai turns them off and tells you.
+- The File Browser opens folders faster, most of all on slow drives, with a fraction of the processor
+  time and memory. Columns such as Length only open files that can have such a value, and only once
+  you stay in a folder. It rests while minimized.
+- Pasting into a folder in the File Browser works, and a right-click on empty space offers what
+  Windows has for the folder. Both failed without a word before.
+
 ## 0.6.1
 
 - The Task Manager's Memory column now shows what ending an app gives back, wherever Windows has put
