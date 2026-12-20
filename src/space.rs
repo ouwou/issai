@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -167,6 +168,29 @@ fn each_file(state: &State, mut f: impl FnMut(u32, u32)) {
     for (i, a) in (0..).zip(&state.overlay.added) {
         if a.record != NONE && state.overlay.by_record.get(&a.record) == Some(&i) {
             f(first + i, a.record);
+        }
+    }
+}
+
+/// What `each_file` gives, with each file's name, and those of the base index in name order: there,
+/// reading the names one after another costs a fraction of looking each one up.
+fn each_file_named(state: &State, mut f: impl FnMut(u32, &[u8])) {
+    let index = &state.base;
+    let mut names = index.names.block_bytes(0..index.names.block_count()).split(|&b| b == 0);
+    let mut name: &[u8] = b"";
+    for &at in index.order.iter() {
+        if at & FIRST_OF_NAME != 0 {
+            name = names.next().unwrap_or_default();
+        }
+        let entry = at & !FIRST_OF_NAME;
+        if (entry as usize) < index.primaries() && state.is_live(entry) {
+            f(entry, name);
+        }
+    }
+    let first = index.len() as u32;
+    for (i, a) in (0..).zip(&state.overlay.added) {
+        if a.record != NONE && state.overlay.by_record.get(&a.record) == Some(&i) {
+            f(first + i, state.overlay.name(i));
         }
     }
 }
@@ -733,9 +757,58 @@ pub fn extension(name: &[u8]) -> Vec<u8> {
     String::from_utf8_lossy(ext).to_lowercase().into_bytes()
 }
 
+/// The extension of a name as `extension` gives it, packed into a number so that the millions of
+/// files of a drive need no memory each. `None` for extensions that are not ASCII.
+fn extension_key(name: &[u8]) -> Option<u128> {
+    const _: () = assert!(MAX_EXTENSION * 8 <= 128, "an extension must fit into the key");
+    let dot = name.iter().rposition(|&b| b == b'.').filter(|&d| d > 0 && d + 1 < name.len());
+    let Some(ext) = dot.map(|d| &name[d + 1..]) else { return Some(0) };
+    if ext.len() > MAX_EXTENSION || ext.contains(&b' ') {
+        return Some(0);
+    }
+    // Names hold no NUL, so a shorter extension never gives the same number as a longer one.
+    ext.is_ascii().then(|| ext.iter().fold(0, |key, &b| key << 8 | b.to_ascii_lowercase() as u128))
+}
+
+fn extension_of_key(key: u128) -> Vec<u8> {
+    key.to_be_bytes().into_iter().skip_while(|&b| b == 0).collect()
+}
+
+/// For keys that are already well spread: much cheaper than the default, which resists attacks.
+#[derive(Default)]
+struct Mix(u64);
+
+impl Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn write_u128(&mut self, n: u128) {
+        self.write_u64(n as u64);
+        self.write_u64((n >> 64) as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 29
+    }
+}
+
 /// Space by file type under a folder, or on every drive for an empty path; biggest first.
 pub fn types(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize) -> Result<(Vec<Type>, Sum), String> {
+    let mut by_key: HashMap<u128, Sum, BuildHasherDefault<Mix>> = HashMap::default();
     let mut by_type: HashMap<Vec<u8>, Sum> = HashMap::new();
+    // Files of the same name follow each other, so that their extension is worked out once.
+    let mut last: (*const [u8], Option<u128>) = (&[], None);
+    let mut add = |name: &[u8], meta: Meta| {
+        if !std::ptr::eq(last.0, name) {
+            last = (name, extension_key(name));
+        }
+        match last.1 {
+            Some(key) => by_key.entry(key).or_default().add(&Sum::file(meta)),
+            None => by_type.entry(extension(name)).or_default().add(&Sum::file(meta)),
+        }
+    };
     let targets: Vec<(&Arc<Shared>, String)> = match path.trim().is_empty() {
         true => volumes.iter().map(|v| (v, String::new())).collect(),
         false => vec![locate(volumes, path)?],
@@ -744,7 +817,7 @@ pub fn types(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize
         let state = volume.state.read().unwrap();
         let record = find(&state, &inner).ok_or_else(|| format!("{path} does not exist"))?;
         if let Some(e) = state.entry_of(record).filter(|&e| !state.meta(e).is_dir) {
-            by_type.entry(extension(state.name(e))).or_default().add(&Sum::file(state.meta(e)));
+            add(state.name(e), state.meta(e));
             continue;
         }
         // The whole drive needs no folder totals, which saves building them.
@@ -756,8 +829,8 @@ pub fn types(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize
                 Some((totals.inside(slot), totals))
             }
         };
-        each_file(&state, |e, r| {
-            if r == ROOT_RECORD || is_dir(&state, e) {
+        each_file_named(&state, |e, name| {
+            if is_dir(&state, e) {
                 return;
             }
             if let Some((inside, totals)) = &inside
@@ -765,8 +838,11 @@ pub fn types(volumes: &[Arc<Shared>], path: &str, measure: Measure, limit: usize
             {
                 return;
             }
-            by_type.entry(extension(state.name(e))).or_default().add(&Sum::file(state.meta(e)));
+            add(name, state.meta(e));
         });
+    }
+    for (key, sum) in by_key {
+        by_type.entry(extension_of_key(key)).or_default().add(&sum);
     }
     let mut types: Vec<Type> = by_type.into_iter().map(|(extension, sum)| Type { extension, sum }).collect();
     types.sort_by(|a, b| measure.of(&b.sum).cmp(&measure.of(&a.sum)).then_with(|| a.extension.cmp(&b.extension)));
@@ -957,11 +1033,26 @@ mod tests {
         let meta = Meta { size: MB, allocated: MB, is_dir: false, modified: 1 };
         state.apply(40, Some(FileState { meta, links: vec![(21, b"new.flac".to_vec())] }));
         state.apply(33, None);
+        assert_eq!(files_in_name_order(&state), files_with_names(&state));
         drop(state);
         let all = list(&v, "C:", Measure::Size, 9).unwrap();
         assert_eq!(names(&all), ["Docs", "Music"]);
         assert_eq!(all.sum.size, 3 * MB + 1000 + 5000 + 100 + MB);
         assert_eq!(list(&v, "C:\\Music\\live", Measure::Size, 9).unwrap().sum.files, 2);
+    }
+
+    fn files_with_names(state: &State) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        each_file(state, |e, _| out.push((e, state.name(e).to_vec())));
+        out.sort();
+        out
+    }
+
+    fn files_in_name_order(state: &State) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        each_file_named(state, |e, name| out.push((e, name.to_vec())));
+        out.sort();
+        out
     }
 
     /// Everything there is to know about each folder that can be reached.
@@ -1001,6 +1092,7 @@ mod tests {
                 let mut state = v[0].state.write().unwrap();
                 apply(&v[0], &mut state, changes);
                 kept += v[0].space.lock().unwrap().totals.is_some() as u32;
+                assert_eq!(files_in_name_order(&state), files_with_names(&state), "seed {seed}, step {step}");
                 let fresh = Totals::build(&state);
                 let followed = totals(&v[0], &state);
                 assert_eq!(all_sums(&state, &followed), all_sums(&state, &fresh), "seed {seed}, step {step}");
@@ -1082,6 +1174,21 @@ mod tests {
         assert_eq!(extension(b"archive.tar.GZ"), b"gz");
         assert_eq!(extension(b"name."), b"");
         assert_eq!(extension(b"a.not an extension"), b"");
+        let names: [&[u8]; 9] = [
+            b"a.TXT",
+            b"archive.tar.GZ",
+            b".gitignore",
+            b"name.",
+            b"plain",
+            b"a.b c",
+            b"x.abcdefghijklmnop",
+            b"x.abcdefghijklmnopq",
+            b"y.7z",
+        ];
+        for name in names {
+            assert_eq!(extension_key(name).map(extension_of_key).as_deref(), Some(&extension(name)[..]));
+        }
+        assert_eq!(extension_key("photo.ДОК".as_bytes()), None, "not ASCII, so it goes the slow way");
     }
 
     #[test]

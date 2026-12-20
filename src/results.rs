@@ -49,7 +49,7 @@ pub struct Results {
     parts: Vec<Part>,
     descending: bool,
     /// For sorts other than by name: key in the upper half, position in the lower.
-    keyed: Option<Vec<u64>>,
+    keyed: Option<Vec<u32>>,
     /// `None` before the first search.
     query: Option<Query>,
 }
@@ -194,7 +194,7 @@ impl Results {
             let keys: Vec<Option<u32>> = places.iter().map(|p| p.map(|(s, i)| (starts[s] + i) as u32)).collect();
             let mut marked = Bits::default();
             keys.iter().flatten().for_each(|&k| marked.set(k));
-            let ordered = keyed.iter().map(|&k| k as u32).enumerate();
+            let ordered = keyed.iter().copied().enumerate();
             let found: HashMap<u32, usize> = ordered.filter(|o| marked.get(o.1)).map(|(n, k)| (k, n)).collect();
             keys.into_iter().map(|k| found.get(&k?).copied()).collect()
         });
@@ -217,7 +217,7 @@ impl Results {
         let count = count.min(self.len() - offset);
         if let Some(keyed) = &self.keyed {
             let starts = starts(sequences);
-            return keyed[offset..offset + count].iter().map(|&k| locate(&starts, k as u32 as usize)).collect();
+            return keyed[offset..offset + count].iter().map(|&k| locate(&starts, k as usize)).collect();
         }
         let first = if self.descending { self.len() - offset - count } else { offset };
         let mut at = split(sequences, first);
@@ -274,7 +274,7 @@ fn size_key(size: u64) -> u32 {
     (shift << 26) + (size >> shift) as u32
 }
 
-fn sort_by_key(sequences: &[Sequence], sort: Sort, descending: bool) -> Vec<u64> {
+fn sort_by_key(sequences: &[Sequence], sort: Sort, descending: bool) -> Vec<u32> {
     let starts = starts(sequences);
     let total: usize = sequences.iter().map(|s| s.len()).sum();
     assert!(total <= u32::MAX as usize);
@@ -346,7 +346,8 @@ fn sort_by_key(sequences: &[Sequence], sort: Sort, descending: bool) -> Vec<u64>
             }
         }
     }
-    out
+    // Only the positions are needed from here on, in half the room.
+    out.iter().map(|&k| k as u32).collect()
 }
 
 /// How many of the first `rank` results come from each sequence.

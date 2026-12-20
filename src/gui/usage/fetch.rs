@@ -49,6 +49,7 @@ pub enum Event {
     Typed {
         view: u64,
         types: Result<(Vec<Type>, Sum), String>,
+        elapsed: Duration,
     },
     Stamp(u64),
     /// The service could not be reached.
@@ -144,7 +145,9 @@ fn run(pipe: &str, client: &mut Option<Client>, job: Job) -> io::Result<Event> {
             Event::Mapped { view, nodes, elapsed: start.elapsed() }
         }
         Job::Types { view, path, measure, limit } => {
-            Event::Typed { view, types: answer(c.types(&path, measure, limit))? }
+            let start = Instant::now();
+            let types = answer(c.types(&path, measure, limit))?;
+            Event::Typed { view, types, elapsed: start.elapsed() }
         }
         Job::Stamp => Event::Stamp(c.stamp()?),
         Job::Disconnect => unreachable!("handled before"),

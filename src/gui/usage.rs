@@ -31,8 +31,8 @@ const TIMER: usize = 1;
 const TICK_MS: u32 = 1000;
 /// How long to wait for the service if it does not answer.
 const RETRY: Duration = Duration::from_secs(2);
-/// Keeps refreshing below this fraction of the time.
-const REFRESH_COST: u32 = 20;
+/// Keeps the service refreshing below this fraction of the time, if the window is in front or not.
+const REFRESH_COST: [u32; 2] = [20, 60];
 const MIN_REFRESH: Duration = Duration::from_secs(1);
 /// Items listed per folder at first; more on request.
 const LIMIT: u32 = 1000;
@@ -170,7 +170,15 @@ struct Usage {
     /// Names from the root down to something to select once it is listed.
     reveal: RefCell<Option<Vec<Vec<u8>>>>,
     stamp: Cell<u64>,
+    /// No check for changes before this, while the service cannot be reached.
     next_refresh: Cell<Instant>,
+    /// What the service spent on the latest refresh, and when it last answered or was asked. Until
+    /// a new refresh has its first answer, the cost of the one before stands for it.
+    spent: Cell<Duration>,
+    answered: Cell<Instant>,
+    asked_anew: Cell<bool>,
+    /// Look for changes at the next tick, whatever the cost.
+    soon: Cell<bool>,
     failed: Cell<bool>,
     problem: RefCell<String>,
     /// Fractions of the window: the tree's width, and the height above the map.
@@ -368,6 +376,10 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             reveal: RefCell::default(),
             stamp: Cell::new(0),
             next_refresh: Cell::new(Instant::now()),
+            spent: Cell::new(Duration::ZERO),
+            answered: Cell::new(Instant::now()),
+            asked_anew: Cell::new(false),
+            soon: Cell::new(false),
             failed: Cell::new(false),
             problem: RefCell::default(),
             split: Cell::new((0.66, 0.5)),
@@ -676,6 +688,7 @@ impl Usage {
     /// Shows a folder from scratch: the tree with it at the top, its types and its map.
     unsafe fn set_root(&self, root: Vec<u8>, reveal: Option<Vec<Vec<u8>>>) {
         unsafe {
+            self.asking_anew();
             let view = self.view.get() + 1;
             self.view.set(view);
             let key = self.new_key();
@@ -719,8 +732,35 @@ impl Usage {
         }
     }
 
+    fn asking_anew(&self) {
+        self.asked_anew.set(true);
+        self.answered.set(Instant::now());
+    }
+
+    fn note_cost(&self, elapsed: Duration) {
+        let before = if self.asked_anew.replace(false) { Duration::ZERO } else { self.spent.get() };
+        self.spent.set(before + elapsed);
+        self.answered.set(Instant::now());
+    }
+
+    /// Whether to look for changes: often enough to follow them, while keeping what the service
+    /// spends on refreshing to a small part of its time.
+    fn is_refresh_due(&self) -> bool {
+        let in_front = unsafe { GetForegroundWindow() == GetAncestor(self.window, GA_ROOT) };
+        let wait = (self.spent.get() * REFRESH_COST[!in_front as usize]).max(MIN_REFRESH);
+        let now = Instant::now();
+        now >= self.next_refresh.get() && (self.soon.get() || now >= self.answered.get() + wait)
+    }
+
+    /// For changes the user just made, which are worth showing without waiting.
+    fn refresh_soon(&self) {
+        self.soon.set(true);
+        self.next_refresh.set(Instant::now());
+    }
+
     /// Asks again for everything on screen, keeping what is open and selected.
     unsafe fn refresh(&self) {
+        self.asking_anew();
         let view = self.view.get();
         let measure = self.measure.get();
         let root = text(&self.root.borrow());
@@ -815,18 +855,18 @@ impl Usage {
                     if view != self.view.get() {
                         return;
                     }
-                    let wait = (elapsed * REFRESH_COST).max(MIN_REFRESH);
-                    self.next_refresh.set(Instant::now() + wait);
+                    self.note_cost(elapsed);
                     match nodes {
                         Ok((_, nodes)) => self.mapped(nodes),
                         Err(why) => *self.problem.borrow_mut() = why,
                     }
                     self.show_status();
                 }
-                Event::Typed { view, types } => {
+                Event::Typed { view, types, elapsed } => {
                     if view != self.view.get() {
                         return;
                     }
+                    self.note_cost(elapsed);
                     match types {
                         Ok((types, rest)) => {
                             *self.types.borrow_mut() = types;
@@ -1688,9 +1728,10 @@ impl Usage {
             if !super::is_showing(self.window) || !GetCapture().is_null() {
                 return;
             }
-            if Instant::now() < self.next_refresh.get() {
+            if !self.is_refresh_due() {
                 return;
             }
+            self.soon.set(false);
             if self.failed.get() {
                 self.failed.set(false);
                 self.next_refresh.set(Instant::now() + RETRY);
@@ -1792,7 +1833,7 @@ impl Usage {
                     self.show_status();
                 }
                 // Deleting and the like show up through the service shortly.
-                self.next_refresh.set(Instant::now());
+                self.refresh_soon();
             } else if id > 0 {
                 self.command(id as u16, path, kind);
             }
@@ -1810,7 +1851,7 @@ impl Usage {
                 *self.problem.borrow_mut() = why.to_string();
                 self.show_status();
             }
-            self.next_refresh.set(Instant::now());
+            self.refresh_soon();
         }
     }
 

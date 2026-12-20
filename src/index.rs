@@ -139,7 +139,7 @@ impl Index {
         (self.name[entry as usize] as usize) < self.names.len()
     }
 
-    fn primaries(&self) -> usize {
+    pub fn primaries(&self) -> usize {
         self.modified.len()
     }
 

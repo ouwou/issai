@@ -46,6 +46,8 @@ pub struct Live {
     generation: AtomicU64,
     usn: AtomicI64,
     saved_usn: AtomicI64,
+    /// Largest size of the journal, as last read.
+    journal_size: AtomicI64,
     /// Locked for the whole of any update, so that nothing changes between reading the state
     /// and replacing it.
     updating: Mutex<Updating>,
@@ -384,6 +386,7 @@ impl Engine {
             generation: AtomicU64::new(0),
             usn: AtomicI64::new(0),
             saved_usn: AtomicI64::new(0),
+            journal_size: AtomicI64::new(0),
             updating: Mutex::default(),
             origin: String::new(),
         };
@@ -485,6 +488,7 @@ impl Engine {
         loop {
             let vol = Volume::open(live.letter)?;
             let j = journal::query(&vol)?;
+            live.journal_size.store(j.max_size as i64, Relaxed);
             let usn = live.usn.load(Relaxed);
             if vol.info.serial != live.serial || j.id != live.journal || usn < j.first {
                 return Err(io::Error::from_raw_os_error(
@@ -610,7 +614,8 @@ impl Engine {
         }
         let Some(store) = &live.store else { return Ok(()) };
         let (usn, saved) = (live.usn.load(Relaxed), live.saved_usn.load(Relaxed));
-        let due = if force { usn != saved } else { usn - saved > journal_size(live) / SAVE_FRACTION };
+        let journal_size = live.journal_size.load(Relaxed).max(1 << 20);
+        let due = if force { usn != saved } else { usn - saved > journal_size / SAVE_FRACTION };
         if due {
             let position = Position { journal: live.journal, usn };
             let generation = live.generation.load(Relaxed);
@@ -646,11 +651,6 @@ impl Engine {
         trim_working_set();
         Ok(())
     }
-}
-
-fn journal_size(live: &Live) -> i64 {
-    // Read rarely enough that a fresh query is not worth caching.
-    Volume::open(live.letter).and_then(|v| journal::query(&v)).map_or(32 << 20, |j| j.max_size.max(1 << 20) as i64)
 }
 
 /// Hands memory back after a burst of work. Pages in active use come straight back.

@@ -183,49 +183,36 @@ fn scan(hay: &[u8], first: u32, term: &Term, frequency: &[u32; 256], found: &mut
 /// Matching entries of one volume, as two sequences in name order.
 #[derive(Default)]
 pub struct Hits {
-    chunks: Vec<Vec<u32>>,
-    /// Position of each chunk's first entry.
-    starts: Vec<usize>,
-    base: usize,
+    base: Vec<u32>,
     /// Entries added since the base index was built.
     pub added: Vec<u32>,
 }
 
 impl Hits {
-    fn push(&mut self, chunk: Vec<u32>) {
-        if !chunk.is_empty() {
-            self.starts.push(self.base);
-            self.base += chunk.len();
-            self.chunks.push(chunk);
-        }
-    }
-
     pub fn len(&self) -> usize {
-        self.base + self.added.len()
+        self.base.len() + self.added.len()
     }
 
     pub fn base_len(&self) -> usize {
-        self.base
+        self.base.len()
     }
 
     pub fn base_entry(&self, i: usize) -> u32 {
-        let chunk = self.starts.partition_point(|&s| s <= i) - 1;
-        self.chunks[chunk][i - self.starts[chunk]]
+        self.base[i]
     }
 
     /// The base entries, then the added ones.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.chunks.iter().flatten().chain(&self.added).copied()
+        self.base.iter().chain(&self.added).copied()
     }
 }
 
-/// Live base entries with names in `blocks` that match.
-fn search_base(scope: &Scope, blocks: Range<usize>) -> Vec<u32> {
+/// Adds the live base entries with names in `blocks` that match to `out`.
+fn search_base(scope: &Scope, blocks: Range<usize>, out: &mut Vec<u32>) {
     let state = scope.view.state;
     let index = &state.base;
     let first = (blocks.start * BLOCK) as u32;
     let any_dead = state.overlay.dead_count > 0;
-    let mut out = Vec::new();
     let mut emit = |start: usize, end: usize, name: &[u8], verdict: Verdict| {
         let entries = index.order[start..end].iter().map(|e| e & !FIRST_OF_NAME);
         let live = entries.filter(|&e| !any_dead || !state.overlay.dead.get(e));
@@ -238,7 +225,7 @@ fn search_base(scope: &Scope, blocks: Range<usize>) -> Vec<u32> {
         let end = (blocks.end * BLOCK).min(index.names.len());
         let end = if end < index.names.len() { index.order_start(end as u32) } else { index.order.len() };
         emit(index.order_start(first), end, b"", Verdict::Yes);
-        return out;
+        return;
     }
     // Matches arrive in name order, so nearby names continue from the previous one.
     let (mut at, mut at_name) = (0, u32::MAX);
@@ -260,7 +247,6 @@ fn search_base(scope: &Scope, blocks: Range<usize>) -> Vec<u32> {
         emit(at, end, name, verdict);
         (at, at_name) = (end, n + 1);
     });
-    out
 }
 
 /// Entries added since the base index was built, in name order.
@@ -300,28 +286,36 @@ pub fn search(volumes: &[View], query: &Query) -> Vec<Hits> {
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS);
     let next = AtomicUsize::new(0);
+    // Each thread collects into one list, of which the parts of each task are noted. Many small
+    // lists would take half as much again for room to grow, and stay with the process once freed.
     let work = || {
-        let mut out = Vec::new();
+        let (mut found, mut parts) = (Vec::new(), Vec::new());
         loop {
             let i = next.fetch_add(1, Relaxed);
-            let Some((v, blocks)) = tasks.get(i) else { return out };
-            out.push((i, search_base(&volumes[*v], blocks.clone())));
+            let Some((v, blocks)) = tasks.get(i) else { return (found, parts) };
+            let start = found.len();
+            search_base(&volumes[*v], blocks.clone(), &mut found);
+            parts.push((i, start..found.len()));
         }
     };
-    let mut parts: Vec<(usize, Vec<u32>)> = std::thread::scope(|s| {
+    let lists: Vec<(Vec<u32>, Vec<(usize, Range<usize>)>)> = std::thread::scope(|s| {
         let helpers: Vec<_> = (1..threads.min(tasks.len())).map(|_| s.spawn(work)).collect();
-        let mut all = work();
-        for h in helpers {
-            all.extend(h.join().expect("search thread panicked"));
-        }
+        let mut all = vec![work()];
+        all.extend(helpers.into_iter().map(|h| h.join().expect("search thread panicked")));
         all
     });
+    let mut parts: Vec<(usize, &[u32])> =
+        lists.iter().flat_map(|(found, parts)| parts.iter().map(|(task, at)| (*task, &found[at.clone()]))).collect();
     parts.sort_unstable_by_key(|p| p.0);
 
-    let mut out: Vec<Hits> = volumes.iter().map(|_| Hits::default()).collect();
+    let mut sizes = vec![0; volumes.len()];
+    parts.iter().for_each(|(task, entries)| sizes[tasks[*task].0] += entries.len());
+    let mut out: Vec<Hits> =
+        sizes.into_iter().map(|n| Hits { base: Vec::with_capacity(n), added: Vec::new() }).collect();
     for (task, entries) in parts {
-        out[tasks[task].0].push(entries);
+        out[tasks[task].0].base.extend_from_slice(entries);
     }
+    drop(lists);
     for (hits, scope) in out.iter_mut().zip(&volumes) {
         hits.added = search_added(scope);
     }
