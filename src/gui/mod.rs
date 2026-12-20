@@ -17,6 +17,7 @@ mod look;
 mod modal;
 mod options;
 pub mod replace;
+mod syntax;
 mod tasks;
 pub(crate) mod text;
 pub mod theme;
@@ -53,7 +54,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::pipe::{MAX_FOLLOWED, PIPE};
-use crate::query::{HELP, Query};
+use crate::query::Query;
 use crate::results::{Row, Sort};
 use crate::space::human;
 use bookmarks::{Bookmark, FILTERS};
@@ -1866,10 +1867,7 @@ impl App {
             ID_UPDATE => self.check_for_updates(true),
             ID_SHOW => unsafe { self.show() },
             ID_OPTIONS => unsafe { self.options() },
-            ID_SYNTAX => unsafe {
-                let help = wide(&HELP.replace('\t', "\t    "));
-                MessageBoxW(self.window.get(), help.as_ptr(), wide("Search Syntax").as_ptr(), MB_OK);
-            },
+            ID_SYNTAX => unsafe { syntax::show(self.window.get(), self.offscreen) },
             ID_SORT_NAME => self.sort_by(Sort::Name),
             ID_SORT_PATH => self.sort_by(Sort::Path),
             ID_SORT_SIZE => self.sort_by(Sort::Size),

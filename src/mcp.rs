@@ -18,7 +18,7 @@ use crate::gui::config::Config;
 use crate::gui::text::{full_path, local_time};
 use crate::json::{Value, object};
 use crate::pipe::{Client, Found, PIPE};
-use crate::query::HELP;
+use crate::query::{SYNTAX, plain};
 use crate::results::{Row, Sort};
 use crate::service;
 use crate::volume;
@@ -219,8 +219,12 @@ fn initialized(params: &Value) -> Value {
 }
 
 fn search_tool() -> Value {
-    // Continued lines are joined, so that every line is one item.
-    let syntax = HELP.replace("\n\t", " ").replace('\t', " = ");
+    let syntax: Vec<String> = SYNTAX
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .map(|(code, meaning)| format!("{code} = {}", plain(meaning)))
+        .collect();
+    let syntax = syntax.join("\n");
     let description = format!(
         "Find files and folders anywhere on this computer by name, instantly, from an index of all NTFS drives \
          that is kept up to date as files change. Use this instead of dir /s, Get-ChildItem -Recurse, find or \

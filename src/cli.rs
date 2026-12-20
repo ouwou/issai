@@ -17,7 +17,7 @@ use crate::index::ROOT_RECORD;
 use crate::json::{Value, object};
 use crate::pipe::{Client, Fixed, PIPE, Server};
 use crate::policy::{Mode, Settings};
-use crate::query::{HELP, Query};
+use crate::query::Query;
 use crate::results::{Results, Row, Sort};
 use crate::search::{View, search};
 use crate::service::Program;
@@ -131,7 +131,7 @@ pub fn run() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "syntax" => {
-            println!("{HELP}");
+            println!("{}", crate::query::help());
             return ExitCode::SUCCESS;
         }
         "serve" => return done(serve(&args[1..])),

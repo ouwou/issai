@@ -1031,26 +1031,80 @@ fn date_span(s: &str, clock: &Clock) -> Option<(u64, u64)> {
     }
 }
 
-pub const HELP: &str = "\
-abc def\tboth\n\
-abc|def\teither (also OR)\n\
-!abc\tnot (also NOT)\n\
-\"a b\"\texact phrase\n\
-<a|b> c\tgrouping\n\
-* ?\tany text, any one character (matches the whole name)\n\
-{a,b}\tchoices, e.g. *.{jpg,png}\n\
-\\\ta term with \\ searches the full path, e.g. C:\\Users\\ or src\\**\\*.rs\n\
-path:abc\tanywhere in the full path\n\
-parent:C:\\dir in:C:\\dir\tdirectly in a folder, anywhere under it\n\
-regex:^a.*z$\tregular expression on the name; path:regex: for the full path\n\
-ext:jpg;png\textensions\n\
-file: folder:\tonly files, only folders\n\
-audio: video: pic: doc: exe: zip:\tkinds of files\n\
-size:>1mb\talso 10kb..2mb, tiny, large, huge, gigantic, empty\n\
-dm:today\tdate modified: yesterday, thisweek, lastmonth, last7days,\n\
-\t2024, 2024-05, >=2024-05-31, 2023..2024\n\
-case:Abc\tmatch case\n\
-exact:a.txt startwith:a endwith:z noext:\twhole or part of the name";
+/// What can be typed in a search, in groups: what to type, and what it finds, with more to type
+/// between backticks.
+pub const SYNTAX: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Words",
+        &[
+            ("abc def", "both, anywhere in the name"),
+            ("abc|def", "either; also `OR`"),
+            ("!abc", "not; also `NOT`"),
+            ("\"a b\"", "exact phrase, spaces and all"),
+            ("<a|b> c", "grouping"),
+        ],
+    ),
+    (
+        "Patterns",
+        &[
+            ("* ?", "any text, any one character; the whole name must match"),
+            ("{a,b}", "choices, e.g. `*.{jpg,png}`"),
+            ("regex:^a.*z$", "regular expression on the name"),
+        ],
+    ),
+    (
+        "Folders",
+        &[
+            ("C:\\Users\\", "a term with `\\` matches the full path, e.g. `src\\**\\*.rs`"),
+            ("path:abc", "anywhere in the full path; `path:regex:` for a regular expression"),
+            ("parent:C:\\dir", "directly in a folder"),
+            ("in:C:\\dir", "anywhere under a folder"),
+        ],
+    ),
+    (
+        "Kind, size and date",
+        &[
+            ("ext:jpg;png", "extensions"),
+            ("noext:", "names without an extension"),
+            ("file: folder:", "only files, only folders"),
+            ("pic: doc: exe:", "kinds of files; also `audio:`, `video:`, `zip:`"),
+            ("size:>1mb", "also `10kb..2mb`, `empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`"),
+            (
+                "dm:today",
+                "date modified; also `yesterday`, `thisweek`, `lastmonth`, `last7days`, `2024`, `2024-05`, \
+                 `>=2024-05-31`, `2023..2024`",
+            ),
+        ],
+    ),
+    (
+        "Name",
+        &[
+            ("case:Abc", "match case"),
+            ("exact:a.txt", "the whole name"),
+            ("startwith:a", "names that start with this"),
+            ("endwith:z", "names that end with this"),
+        ],
+    ),
+];
+
+/// Text from `SYNTAX` without the marks around what to type.
+pub fn plain(text: &str) -> String {
+    text.replace('`', "")
+}
+
+/// The syntax as text for a terminal, in two columns.
+pub fn help() -> String {
+    let width = SYNTAX.iter().flat_map(|(_, rows)| rows.iter()).map(|(code, _)| code.len()).max().unwrap_or(0);
+    let groups: Vec<String> = SYNTAX
+        .iter()
+        .map(|(title, rows)| {
+            let rows: String =
+                rows.iter().map(|(code, meaning)| format!("\n  {code:width$}  {}", plain(meaning))).collect();
+            format!("{title}{rows}")
+        })
+        .collect();
+    groups.join("\n\n")
+}
 
 #[cfg(test)]
 mod tests {
