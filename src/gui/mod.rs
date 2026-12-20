@@ -887,19 +887,19 @@ impl App {
             let bottom = client.bottom - (status.bottom - status.top);
 
             let bar = look::bar(self.window.get(), self.font.get());
-            let x = look::place_first(self.places.get(), &bar);
+            let mut x = look::place_first(self.places.get(), &bar);
+            let filters = look::widest_button(self.filters.get(), FILTERS.map(|f| f.0));
+            MoveWindow(self.filters.get(), x, bar.top, filters, bar.height, 1);
+            x += filters + bar.gap;
             let mut right = client.right - bar.gap;
-            let mut from_right = |button: HWND, width: i32| {
-                right -= width;
-                MoveWindow(button, right, bar.top, width, bar.height, 1);
-                right -= bar.gap;
-            };
             let has_menu_bar = self.config.borrow().menu_bar;
             ShowWindow(self.more.get(), if has_menu_bar { SW_HIDE } else { SW_SHOWNA });
             if !has_menu_bar {
-                from_right(self.more.get(), look::button_width(self.more.get()));
+                let more = look::button_width(self.more.get());
+                right -= more;
+                MoveWindow(self.more.get(), right, bar.top, more, bar.height, 1);
+                right -= bar.gap;
             }
-            from_right(self.filters.get(), look::widest_button(self.filters.get(), FILTERS.map(|f| f.0)));
             MoveWindow(self.edit.get(), x, bar.top, (right - x).max(0), bar.height, 1);
             let height = (bottom - bar.below).max(0);
             MoveWindow(self.list.get(), 0, bar.below, client.right, height, 1);
