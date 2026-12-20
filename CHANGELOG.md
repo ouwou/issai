@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1
+
+- In Search, the kinds of files to look for (Everything) are on the left now, next to the cat, and
+  the search field takes the rest of the bar, as in Disk Usage.
+
 ## 0.8.0
 
 - Every window has the same look now: one row of things to click at the top, the same lists, bars,
