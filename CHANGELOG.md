@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2
+
+- F1 in Search shows the search syntax in a window of its own, set out in two columns, which can
+  stay open beside the search while you type.
+- Disk Usage takes far less from the computer while it is open: it looks for changes less often,
+  more so behind other windows, and issai's service counts the kinds of files more than twice as
+  fast.
+- An open search takes half as much memory in issai's service, and sorting by size, path or date is
+  faster.
+
 ## 0.8.1
 
 - In Search, the kinds of files to look for (Everything) are on the left now, next to the cat, and
