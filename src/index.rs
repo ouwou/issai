@@ -4,6 +4,7 @@
 //! a ranked bitmap maps them to positions. Additional hard links are appended after the primaries
 //! and borrow the primary's metadata.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::bits::{Bits, Ranked};
@@ -403,8 +404,14 @@ impl Builder {
             let size = self.size_of(entry);
             self.set_allocated(entry, size, allocated, true);
         }
+        // Names of files that are not there after all: such a file was only half read, or came or
+        // went meanwhile.
+        let mut unused = HashSet::new();
         for link in std::mem::take(&mut self.ext_links) {
-            let Some(entry) = present.rank(link.record) else { continue };
+            let Some(entry) = present.rank(link.record) else {
+                unused.insert(link.name);
+                continue;
+            };
             if self.name[entry as usize] == NO_NAME {
                 self.parent[entry as usize] = link.parent;
                 self.name[entry as usize] = link.name;
@@ -417,7 +424,12 @@ impl Builder {
             self.parent.push(x.parent);
             self.name.push(x.name);
         }
-        let (names, ordinals) = self.names.finish();
+        if !unused.is_empty() {
+            self.name.iter().for_each(|n| {
+                unused.remove(n);
+            });
+        }
+        let (names, ordinals) = self.names.finish(&unused);
         for n in self.name.iter_mut().filter(|n| **n != NO_NAME) {
             *n = ordinals[*n as usize];
         }

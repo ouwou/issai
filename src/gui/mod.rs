@@ -90,6 +90,8 @@ const EXPLORER_HOTKEY: i32 = 3;
 const TIMER: usize = 1;
 /// How often to look for changes while the window is visible.
 const TICK_MS: u32 = 500;
+/// How often to look for changes behind other windows.
+const BEHIND: Duration = Duration::from_secs(2);
 const SHOT_TIMER: usize = 2;
 const SHOT_DELAY_MS: u32 = 1500;
 /// Keeps repeating the search below this fraction of the time, if the window is in front or not.
@@ -200,6 +202,7 @@ struct App {
     renaming: RefCell<Option<(Vec<u8>, Vec<u8>, Vec<u16>)>>,
     icons: RefCell<HashMap<String, i32>>,
     next_check: Cell<Instant>,
+    minimized: Cell<bool>,
     failed: Cell<bool>,
     config: RefCell<Config>,
     /// Index into `FILTERS`.
@@ -255,6 +258,7 @@ fn is_anything_open() -> bool {
     usage::is_visible()
         || changes::is_visible()
         || browse::is_open()
+        || browse::is_busy()
         || tasks::is_visible()
         || integrate::side::is_shown()
 }
@@ -361,6 +365,7 @@ pub fn run() {
             (COPY_USAGE, &usage),
             (COPY_CHANGES, &changed),
             (COPY_USING, &using),
+            (COPY_TASKS, &tasks),
             (COPY_SEARCH, &search_in),
         ];
         let wanted = wanted.into_iter().find_map(|(what, path)| Some((what, path.as_deref()?)));
@@ -460,6 +465,7 @@ pub fn run() {
             renaming: RefCell::default(),
             icons: RefCell::default(),
             next_check: Cell::new(Instant::now()),
+            minimized: Cell::new(false),
             failed: Cell::new(false),
             config: RefCell::new(config),
             filter: Cell::new(0),
@@ -492,12 +498,6 @@ pub fn run() {
                     }
                     return;
                 }
-                if !dev {
-                    a.restore_place();
-                    tray::add(window);
-                    a.register_hotkey();
-                }
-                return;
             }
             if let Some(path) = &usage {
                 let path = Some(path.as_str()).filter(|p| !p.is_empty());
@@ -564,7 +564,8 @@ pub fn run() {
                 }
             }
             // What was asked for is there already, unless that is this window.
-            if !background && (dev || [&usage, &changed, &using].iter().all(|w| w.is_none())) {
+            let instead = [&usage, &changed, &using, &tasks].iter().any(|w| w.is_some());
+            if !background && browse.is_none() && (dev || !instead) {
                 a.show();
             }
         });
@@ -984,6 +985,7 @@ impl App {
     unsafe fn hide(&self) {
         unsafe {
             self.remember();
+            syntax::close();
             ShowWindow(self.window.get(), SW_HIDE);
             KillTimer(self.window.get(), TIMER);
             // Results still on their way are no longer wanted.
@@ -1005,13 +1007,21 @@ impl App {
         }
     }
 
+    unsafe fn exit(&self) {
+        unsafe {
+            // It is no longer visible once it is being destroyed.
+            self.remember();
+            DestroyWindow(self.window.get());
+        }
+    }
+
     unsafe fn close(&self) {
         unsafe {
             if self.dev || !self.config.borrow().background {
                 if is_anything_open() || (self.dev && launch::is_ready()) {
                     self.hide();
                 } else {
-                    DestroyWindow(self.window.get());
+                    self.exit();
                 }
                 return;
             }
@@ -1289,11 +1299,15 @@ impl App {
     // ---- searching
 
     fn search(&self, refresh: bool) {
+        // Not if what the user asked for last is still on its way: that begins at the top.
+        let refresh = refresh && (self.is_refresh.get() || self.asked.get() == self.shown.get());
         let text = unsafe { window_text(self.edit.get()) };
         let filter = FILTERS[self.filter.get()].1;
-        let what = if text.is_empty() { String::new() } else { format!("{text} - ") };
-        let title = format!("{what}Search - {TITLE}");
-        unsafe { SetWindowTextW(self.window.get(), wide(&title).as_ptr()) };
+        if !refresh {
+            let what = if text.is_empty() { String::new() } else { format!("{text} - ") };
+            let title = format!("{what}Search - {TITLE}");
+            unsafe { SetWindowTextW(self.window.get(), wide(&title).as_ptr()) };
+        }
         self.request.borrow_mut().text = format!("{filter} {text}").trim_start().to_string();
         let id = self.asked.get() + 1;
         self.asked.set(id);
@@ -1322,15 +1336,18 @@ impl App {
         match event {
             Event::Found { id, count, problem, indexing, elapsed, pages, moved } if id == self.asked.get() => {
                 self.shown.set(id);
-                self.count.set(count);
+                let count_before = self.count.replace(count);
                 *self.query.borrow_mut() = Query::new(&self.request.borrow().text);
                 self.failed.set(false);
                 self.pending.borrow_mut().clear();
                 let before = self.pages.replace(pages);
                 let in_front = unsafe { GetForegroundWindow() } == self.window.get();
                 self.next_check.set(Instant::now() + elapsed * REFRESH_COST[!in_front as usize]);
+                let is_same = self.is_refresh.get() && count == count_before && self.is_on_screen(&before, &moved);
                 unsafe {
-                    if self.is_refresh.get() {
+                    if is_same {
+                        // Such as when something changed that is far down the list.
+                    } else if self.is_refresh.get() {
                         self.show_again(|i| moved.get(&i).copied().or_else(|| self.same_row(&before, i)));
                     } else {
                         self.deselect();
@@ -1339,7 +1356,9 @@ impl App {
                             SendMessageW(self.list.get(), LVM_ENSUREVISIBLE, 0, 0);
                         }
                     }
-                    InvalidateRect(self.list.get(), null(), 0);
+                    if !is_same {
+                        InvalidateRect(self.list.get(), null(), 0);
+                    }
                 }
                 let noun = if count == 1 { "object" } else { "objects" };
                 let filter = match self.filter.get() {
@@ -1423,6 +1442,18 @@ impl App {
         }
     }
 
+    /// Whether new results look just like the ones `before`, with what is selected where it was.
+    fn is_on_screen(&self, before: &HashMap<usize, Vec<Row>>, moved: &HashMap<usize, usize>) -> bool {
+        let height = unsafe { SendMessageW(self.list.get(), LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize };
+        let top = self.top_index();
+        // The last one may be cut off.
+        let last = (top + height).min(self.count.get().saturating_sub(1));
+        let pages = self.pages.borrow();
+        let same = |p: usize| pages.get(&p).is_some_and(|rows| before.get(&p) == Some(rows));
+        let followed = self.selection(FOLLOWED).unwrap_or_default().into_iter().chain(self.focused());
+        (top / PAGE..=last / PAGE).all(same) && followed.into_iter().all(|i| moved.get(&i) == Some(&i))
+    }
+
     /// Where the file that was in some row is now, if it has been loaded.
     fn same_row(&self, before: &HashMap<usize, Vec<Row>>, index: usize) -> Option<usize> {
         let was = before.get(&(index / PAGE))?.get(index % PAGE)?;
@@ -1435,14 +1466,18 @@ impl App {
         if Instant::now() < self.next_check.get() {
             return;
         }
-        if self.failed.get() {
+        let hidden = unsafe { IsIconic(self.window.get()) != 0 || IsWindowVisible(self.window.get()) == 0 };
+        if self.failed.get() && !hidden {
             self.next_check.set(Instant::now() + RETRY);
             return self.search(true);
         }
-        let hidden = unsafe { IsIconic(self.window.get()) != 0 || IsWindowVisible(self.window.get()) == 0 };
         // Nothing should move while a menu is open, or something is being dragged or renamed.
         let in_use = unsafe { !GetCapture().is_null() || !self.name_edit().is_null() };
         if !hidden && !in_use && self.selected_count() <= FOLLOWED {
+            // The service looks at every drive for this, more often than it does by itself.
+            if unsafe { GetForegroundWindow() } != self.window.get() {
+                self.next_check.set(Instant::now() + BEHIND);
+            }
             self.worker.check_changes();
         }
     }
@@ -1520,6 +1555,9 @@ impl App {
 
     /// The text of a cell in which something matched.
     fn line(&self, index: usize, column: i32) -> Option<Line> {
+        if column != NAME && column != PATH {
+            return None;
+        }
         self.row(index, |r| {
             let found = self.query.borrow().highlights(&r.folder, &r.name);
             match column {
@@ -1837,9 +1875,7 @@ impl App {
 
     fn command(&self, id: u16) {
         match id {
-            ID_EXIT => unsafe {
-                DestroyWindow(self.window.get());
-            },
+            ID_EXIT => unsafe { self.exit() },
             ID_FOCUS => unsafe {
                 SetFocus(self.edit.get());
                 SendMessageW(self.edit.get(), EM_SETSEL, 0, -1);
@@ -2340,7 +2376,14 @@ unsafe fn copy(owner: HWND, mut text: Vec<u16>) {
         std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
         GlobalUnlock(memory);
         let mut given = false;
-        if OpenClipboard(owner) != 0 {
+        // Another program may have it open for a moment, such as one that keeps what is copied.
+        let opened = (0..10).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            OpenClipboard(owner) != 0
+        });
+        if opened {
             EmptyClipboard();
             // On success the clipboard owns the memory.
             given = !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null();
@@ -2506,7 +2549,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 }
             }
             WM_SIZE => {
-                with_app(|a| a.layout());
+                with_app(|a| {
+                    let minimized = wparam == SIZE_MINIMIZED as usize;
+                    if a.minimized.replace(minimized) != minimized {
+                        // Nothing to keep up to date.
+                        match minimized {
+                            true => KillTimer(window, TIMER),
+                            false => SetTimer(window, TIMER, TICK_MS, None) as i32,
+                        };
+                    }
+                    a.layout();
+                });
                 return 0;
             }
             WM_DPICHANGED => {
@@ -2694,7 +2747,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 return 0;
             }
             WM_EXIT => {
-                DestroyWindow(window);
+                with_app(|a| a.exit());
                 return 0;
             }
             WM_ENDSESSION if wparam != 0 => {
@@ -2704,7 +2757,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_DESTROY => {
                 with_app(|a| {
                     if !a.dev {
-                        a.remember();
                         tray::remove(window);
                     }
                 });

@@ -574,9 +574,12 @@ impl Tasks {
             ShowWindow(self.page, show(page == PERFORMANCE));
             ShowWindow(self.startup, show(page == STARTUP));
             if page == STARTUP {
-                startup::show();
+                startup::show(false);
+                self.show_status();
+            } else {
+                // Not kept up to date behind that page.
+                self.refresh(true);
             }
-            self.show_status();
             // The keyboard would be left with something hidden.
             if GetFocus() != self.tabs && GetForegroundWindow() == self.window {
                 SetFocus(self.first_control());
@@ -606,6 +609,9 @@ impl Tasks {
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             if IsWindowVisible(self.window) == 0 {
                 self.worker.run(true);
+                if self.current_page() == STARTUP {
+                    startup::show(false);
+                }
             }
             if self.offscreen {
                 ShowWindow(self.window, SW_SHOWNOACTIVATE);
@@ -615,10 +621,16 @@ impl Tasks {
                 SetFocus(self.first_control());
             }
             if let Some(text) = search {
+                // Asked for once more, the answer may be another.
+                let again = self.query.borrow().using.clone().filter(|_| super::window_text(self.search) == text);
                 // Brings about the search as if it was typed.
                 SetWindowTextW(self.search, wide(text).as_ptr());
                 let end = text.encode_utf16().count();
                 SendMessageW(self.search, EM_SETSEL, end, end as LPARAM);
+                if again.is_some() {
+                    self.find_users(again);
+                    self.refresh(true);
+                }
             }
         }
     }
@@ -737,16 +749,20 @@ impl Tasks {
                 self.worker.want_ports(ports);
             }
             if using != before.using {
-                self.used.borrow_mut().clear();
-                self.looked.set(0);
-                *self.look_problem.borrow_mut() = None;
-                self.looking.set(using.is_some());
                 self.toggled.borrow_mut().clear();
                 self.name_command_column(using.is_some());
-                self.search_number.set(self.worker.find_users(using));
+                self.find_users(using);
             }
             self.refresh(true);
         }
+    }
+
+    fn find_users(&self, using: Option<String>) {
+        self.used.borrow_mut().clear();
+        self.looked.set(0);
+        *self.look_problem.borrow_mut() = None;
+        self.looking.set(using.is_some());
+        self.search_number.set(self.worker.find_users(using));
     }
 
     unsafe fn name_command_column(&self, using: bool) {
@@ -784,8 +800,8 @@ impl Tasks {
                         // else together.
                         self.set_title(Column::Disk, if now == Some(true) { "Disk" } else { "I/O" });
                     }
+                    self.refresh(false);
                     if IsIconic(self.window) == 0 {
-                        self.refresh(false);
                         InvalidateRect(SendMessageW(self.list, LVM_GETHEADER, 0, 0) as HWND, null(), 0);
                     }
                 }
@@ -852,9 +868,16 @@ impl Tasks {
         }
     }
 
-    /// Lists what is running now. `anew` puts everything in order even if that is held.
+    /// Lists what is running now, if that can be seen. `anew` puts everything in order even if
+    /// that is held.
     unsafe fn refresh(&self, anew: bool) {
         unsafe {
+            if !anew && IsIconic(self.window) != 0 {
+                return;
+            }
+            if !anew && self.current_page() == STARTUP {
+                return self.show_status();
+            }
             {
                 let sample = self.sample.borrow();
                 let Some(sample) = &*sample else { return self.show_status() };

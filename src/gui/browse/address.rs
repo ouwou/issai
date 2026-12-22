@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::listing::{self, Settings, chain, last_name, same_path, wide, z};
-use super::{Browser, C_PLACE, How, Location, places, with};
+use super::{Browser, C_PLACE, How, Location, in_time, places, with};
 
 pub const CLASS: &str = "issai-address";
 /// Most entries in the menu of an arrow.
@@ -329,7 +329,9 @@ fn choices(b: &Browser, of: Option<&Location>) -> Vec<(Vec<u16>, Location)> {
         }
         Some(Location::Folder(p)) => {
             let settings: Settings = b.settings.get();
-            let mut folders: Vec<listing::Entry> = listing::read(p, settings, &mut |_| {})
+            let path = p.clone();
+            let mut folders: Vec<listing::Entry> = in_time(p, move || listing::read(&path, settings, &mut |_| {}))
+                .and_then(Result::ok)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|e| e.is_dir())

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::SetWindowSubclass;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -107,17 +108,25 @@ pub unsafe fn show(
         // The size asked for is that of the contents.
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut frame = RECT { left: 0, top: 0, right: size.0 * dpi / 96, bottom: size.1 * dpi / 96 };
-        AdjustWindowRectEx(&mut frame, style, 0, WS_EX_DLGMODALFRAME);
+        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_DLGMODALFRAME, dpi as u32);
         let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+        // Minimized, it is far off the screen, and so would this be.
+        if IsIconic(owner) != 0 {
+            ShowWindow(owner, SW_RESTORE);
+        }
         let mut o: RECT = std::mem::zeroed();
         GetWindowRect(owner, &mut o);
+        let on = super::syntax::work_area(owner);
+        // Not above or left of the screen in any case, where its title bar would be out of reach.
+        let x = ((o.left + o.right - w) / 2).min(on.right - w).max(on.left);
+        let y = ((o.top + o.bottom - h) / 2).min(on.bottom - h).max(on.top);
         let window = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class_name.as_ptr(),
             wide(title).as_ptr(),
             style,
-            (o.left + o.right - w) / 2,
-            (o.top + o.bottom - h) / 2,
+            x,
+            y,
             w,
             h,
             owner,

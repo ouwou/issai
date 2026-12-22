@@ -12,6 +12,7 @@ use crate::query::Query;
 use crate::search::{Hits, View, search};
 use crate::state::{EVERYTHING, Shared, State};
 
+#[derive(PartialEq)]
 pub struct Row {
     pub meta: Meta,
     /// Including the drive. WTF-8, like `name`.
@@ -68,7 +69,7 @@ impl Sequence<'_> {
     }
 
     fn entry(&self, i: usize) -> u32 {
-        if self.added { self.hits.added[i] } else { self.hits.base_entry(i) }
+        if self.added { self.hits.added[i] } else { self.hits.base_entry(&self.state.base, i) }
     }
 
     fn name(&self, i: usize) -> &[u8] {
@@ -78,10 +79,16 @@ impl Sequence<'_> {
 
 impl Results {
     pub fn search(volumes: Vec<Arc<Shared>>, text: &str, sort: Sort, descending: bool) -> Self {
+        // First, so that no drive has to wait for it.
+        let query = Query::new(text);
         let guards: Vec<RwLockReadGuard<State>> = volumes.iter().map(|v| v.state.read().unwrap()).collect();
         let views: Vec<View> = volumes.iter().zip(&guards).map(|(v, g)| View { prefix: &v.prefix, state: g }).collect();
-        let query = Query::new(text);
         let found = search(&views, &query);
+        // Sorting looks at each of them again and again.
+        let mut listed: Vec<Hits> = Vec::new();
+        if sort != Sort::Name && query.expr.is_none() {
+            listed = found.iter().zip(&guards).map(|(hits, s)| hits.listed(&s.base)).collect();
+        }
         let parts: Vec<Part> = volumes
             .iter()
             .zip(found)
@@ -90,7 +97,8 @@ impl Results {
             .collect();
         let keyed = match sort {
             Sort::Name => None,
-            _ => Some(sort_by_key(&sequences(&parts, &guards), sort, descending)),
+            _ if listed.is_empty() => Some(sort_by_key(&sequences(hits_of(&parts), &guards), sort, descending)),
+            _ => Some(sort_by_key(&sequences(listed.iter(), &guards), sort, descending)),
         };
         Self { parts, descending, keyed, query: Some(query) }
     }
@@ -172,7 +180,7 @@ impl Results {
                 let mut marked = Bits::default();
                 wanted.keys().for_each(|&e| marked.set(e));
                 let mut missing = wanted.len();
-                for (i, e) in part.hits.iter().enumerate() {
+                for (i, e) in part.hits.iter(&sequences[2 * p].state.base).enumerate() {
                     if missing == 0 {
                         break;
                     }
@@ -208,7 +216,7 @@ impl Results {
         if guards.iter().zip(&self.parts).any(|(s, p)| s.epoch != p.epoch) {
             return None;
         }
-        Some(f(&volumes, &sequences(&self.parts, &guards)))
+        Some(f(&volumes, &sequences(hits_of(&self.parts), &guards)))
     }
 
     /// Sequence, and position in it, of some consecutive results.
@@ -237,11 +245,15 @@ impl Results {
     }
 }
 
-fn sequences<'a>(parts: &'a [Part], states: &'a [RwLockReadGuard<State>]) -> Vec<Sequence<'a>> {
+fn hits_of(parts: &[Part]) -> impl Iterator<Item = &Hits> {
+    parts.iter().map(|p| &p.hits)
+}
+
+fn sequences<'a>(hits: impl Iterator<Item = &'a Hits>, states: &'a [RwLockReadGuard<State>]) -> Vec<Sequence<'a>> {
     let mut out = Vec::new();
-    for (i, p) in parts.iter().enumerate() {
+    for (i, hits) in hits.enumerate() {
         for added in [false, true] {
-            out.push(Sequence { part: i, hits: &p.hits, state: &states[i], added });
+            out.push(Sequence { part: i, hits, state: &states[i], added });
         }
     }
     out
@@ -325,13 +337,19 @@ fn sort_by_key(sequences: &[Sequence], sort: Sort, descending: bool) -> Vec<u32>
     if sort == Sort::Path {
         // New files follow the others of their folder; put them in their place.
         let is_added = |&k: &u64| sequences[locate(&starts, k as u32 as usize).0].added;
+        let name = |k: u64| {
+            let (s, i) = locate(&starts, k as u32 as usize);
+            sequences[s].name(i)
+        };
         for run in out.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
-            if run.len() > 1 && run.iter().any(is_added) {
-                let name = |k: u64| {
-                    let (s, i) = locate(&starts, k as u32 as usize);
-                    sequences[s].name(i)
-                };
-                run.sort_by(|&a, &b| fold::compare(name(a), name(b)));
+            // Both the new ones and the others are in order already.
+            let mut others = run.partition_point(|k| !is_added(k));
+            let new = run[others..].to_vec();
+            for (before, &k) in new.iter().enumerate().rev() {
+                let at = partition(others, |i| fold::compare(name(run[i]), name(k)).is_le());
+                run.copy_within(at..others, at + before + 1);
+                run[at + before] = k;
+                others = at;
             }
         }
     }

@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -131,6 +131,11 @@ fn look() -> (bool, bool) {
 
 /// The version of Windows, as the number of its build, such as 19045.
 fn build() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(read_build)
+}
+
+fn read_build() -> u32 {
     let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let mut text = [0u16; 16];
     let mut size = size_of_val(&text) as u32;
@@ -201,14 +206,23 @@ pub fn init(chosen: Choice) {
     begin_thread();
 }
 
+/// Dark or not, with high contrast or not, and the colours that Windows has for windows: one theme
+/// with high contrast is not like another.
+type Look = (bool, bool, [COLORREF; 2]);
+
+fn with_colors((dark, contrast): (bool, bool)) -> Look {
+    let color = |which| if contrast { unsafe { GetSysColor(which) } } else { 0 };
+    (dark, contrast, [color(COLOR_WINDOW), color(COLOR_WINDOWTEXT)])
+}
+
 thread_local! {
     /// How the windows of this thread look.
-    static SHOWN: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    static SHOWN: Cell<Look> = const { Cell::new((false, false, [0; 2])) };
 }
 
 /// For every other thread with windows, before it has any.
 pub fn begin_thread() {
-    SHOWN.set((is_dark(), is_contrast()));
+    SHOWN.set(with_colors((is_dark(), is_contrast())));
 }
 
 /// After Options; whether it looks different now.
@@ -220,7 +234,7 @@ pub fn choose(chosen: Choice) -> bool {
 /// After a change of Windows' settings: whether it looks different now. Then all windows of this
 /// thread have been made to match.
 pub fn refresh() -> bool {
-    let look = look();
+    let look = with_colors(look());
     if SHOWN.replace(look) == look {
         return false;
     }
@@ -607,10 +621,7 @@ unsafe extern "system" fn check_proc(
         }
         match message {
             WM_PAINT => {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let dc = BeginPaint(window, &mut ps);
-                paint_check(window, dc);
-                EndPaint(window, &ps);
+                draw::paint(window, |dc, _| paint_check(window, dc));
                 0
             }
             WM_PRINTCLIENT => {
@@ -618,8 +629,18 @@ unsafe extern "system" fn check_proc(
                 0
             }
             // These draw at once, without WM_PAINT: drawn again, all of it.
+            WM_MOUSEMOVE => {
+                let state = || SendMessageW(window, BM_GETSTATE, 0, 0);
+                let before = state();
+                let result = DefSubclassProc(window, message, wparam, lparam);
+                if state() != before {
+                    InvalidateRect(window, null(), 0);
+                    UpdateWindow(window);
+                }
+                result
+            }
             WM_ENABLE | BM_SETCHECK | BM_SETSTATE | WM_SETTEXT | WM_UPDATEUISTATE | WM_SETFOCUS | WM_KILLFOCUS
-            | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP => {
+            | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP => {
                 let result = DefSubclassProc(window, message, wparam, lparam);
                 InvalidateRect(window, null(), 0);
                 UpdateWindow(window);

@@ -116,6 +116,17 @@ struct Item {
     score: f32,
 }
 
+impl Item {
+    /// Whether it does the same. Windows of one program are remembered as one.
+    fn is_same(&self, other: &Self) -> bool {
+        match (&self.action, &other.action) {
+            (Action::Window(a), Action::Window(b)) => a == b,
+            (Action::File(a) | Action::Found(a, _), Action::File(b) | Action::Found(b, _)) => a == b,
+            _ => self.id.is_some() && self.id == other.id,
+        }
+    }
+}
+
 /// What is searched instead of everything there is.
 struct Scope {
     /// The window of Explorer that shows the folder.
@@ -547,14 +558,14 @@ impl Launcher {
     unsafe fn update(&self, keep: bool) {
         let start = Instant::now();
         let text = self.text();
-        let kept = if keep { self.items.borrow().get(self.chosen.get()).and_then(|i| i.id) } else { None };
+        let kept = if keep { self.items.borrow().get(self.chosen.get()).cloned() } else { None };
         let items = match (&*self.scope.borrow(), text.trim().is_empty()) {
             (Some(_), true) => Vec::new(),
             (Some(scope), false) => self.found_in(scope, &text),
             (None, true) => self.suggestions(),
             (None, false) => self.matches(&text),
         };
-        let at = kept.and_then(|id| items.iter().position(|i| i.id == Some(id)));
+        let at = kept.and_then(|k| items.iter().position(|i| i.is_same(&k)));
         let at = at.unwrap_or(if keep { self.chosen.get().min(items.len().saturating_sub(1)) } else { 0 });
         self.chosen.set(at);
         if !keep {
@@ -860,6 +871,14 @@ fn web_address(text: &str) -> Option<String> {
     (fine && ENDS.contains(&end.to_lowercase().as_str())).then(|| format!("https://{text}"))
 }
 
+/// Enter, or Alt and a digit.
+fn opens_a_row(message: u32, key: WPARAM) -> bool {
+    match message {
+        WM_KEYDOWN => key == VK_RETURN as usize,
+        _ => (b'1' as usize..=b'8' as usize).contains(&key),
+    }
+}
+
 unsafe extern "system" fn edit_proc(
     window: HWND,
     message: u32,
@@ -870,13 +889,15 @@ unsafe extern "system" fn edit_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            // Held down, it would also confirm what it first only asked about.
+            WM_KEYDOWN | WM_SYSKEYDOWN if lparam & 1 << 30 != 0 && opens_a_row(message, wparam) => return 0,
             WM_KEYDOWN => {
                 if with(|l| l.key(wparam as u16)) == Some(true) {
                     return 0;
                 }
             }
             // Alt and a digit opens that row.
-            WM_SYSKEYDOWN if (b'1' as usize..=b'8' as usize).contains(&wparam) => {
+            WM_SYSKEYDOWN if opens_a_row(message, wparam) => {
                 with(|l| l.run(l.top.get() + wparam - b'1' as usize, false, false));
                 return 0;
             }

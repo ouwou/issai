@@ -29,6 +29,13 @@ pub fn z(w: &[u16]) -> Vec<u16> {
 
 // ---- paths, kept without a trailing backslash except for roots such as `C:\`
 
+/// Whether it is on another computer, which may take long to answer.
+pub fn is_remote(p: &[u16]) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let is_drive = p.get(1) == Some(&(b':' as u16));
+    is_unc(p) || is_drive && unsafe { GetDriveTypeW([p[0], p[1], BACKSLASH, 0].as_ptr()) } == DRIVE_REMOTE
+}
+
 fn is_unc(p: &[u16]) -> bool {
     p.starts_with(&[BACKSLASH, BACKSLASH])
 }
@@ -133,7 +140,12 @@ pub fn chain(path: &[u16]) -> Vec<Vec<u16>> {
 /// For Windows calls, long paths get the prefix that lifts the length limit.
 pub fn for_windows(path: &[u16]) -> Vec<u16> {
     const LIMIT: usize = 240;
-    if path.len() < LIMIT {
+    // Windows would also leave out dots and spaces that end a name.
+    let dot = b'.' as u16;
+    let is_odd = path
+        .split(|&c| c == BACKSLASH)
+        .any(|n| n != [dot] && n != [dot, dot] && n.last().is_some_and(|&c| c == dot || c == b' ' as u16));
+    if path.len() < LIMIT && !(is_odd && root_len(path).is_some()) {
         return z(path);
     }
     let mut out = if is_unc(path) { wide("\\\\?\\UNC") } else { wide("\\\\?\\") };
@@ -763,6 +775,15 @@ pub fn sort(entries: &mut [Entry], column: Column, descending: bool) {
                 .cmp(&a.is_dir())
                 .then_with(|| flip(keys[&a.kind].cmp(&keys[&b.kind]).then_with(|| by_name(a, b))))
         });
+    } else if column == Column::Folder {
+        let mut keys: std::collections::HashMap<Option<Arc<[u16]>>, Box<[u8]>> = Default::default();
+        for e in entries.iter() {
+            keys.entry(e.folder.clone()).or_insert_with(|| e.folder.as_deref().map(sort_key).unwrap_or_default());
+        }
+        entries.sort_by(|a, b| {
+            let o = keys[&a.folder].cmp(&keys[&b.folder]).then_with(|| by_name(a, b));
+            if descending { o.reverse() } else { o }
+        });
     } else {
         entries.sort_by(|a, b| compare(a, b, column, descending));
     }
@@ -774,6 +795,36 @@ mod tests {
 
     fn s(w: &[u16]) -> String {
         text(w)
+    }
+
+    #[test]
+    fn names_windows_would_change_are_left_alone() {
+        for (path, passed) in [
+            (r"C:\a\b.txt", r"C:\a\b.txt"),
+            (r"C:\a.\b.txt", r"\\?\C:\a.\b.txt"),
+            (r"C:\a\..\b", r"C:\a\..\b"),
+            (r"C:\a\b ", r"\\?\C:\a\b "),
+            (r"\\pc\share\b.", r"\\?\UNC\pc\share\b."),
+        ] {
+            assert_eq!(s(&for_windows(&wide(path))), format!("{passed}\0"));
+        }
+    }
+
+    #[test]
+    fn sorts_by_folder() {
+        let entry = |folder: &str, name: &str| Entry {
+            name: wide(name).into(),
+            key: sort_key(&wide(name)),
+            folder: Some(wide(folder).into()),
+            ..Default::default()
+        };
+        let mut all = vec![entry(r"C:\b", "2"), entry(r"C:\a10", "x"), entry(r"C:\b", "1"), entry(r"C:\a9", "y")];
+        let mut order = |descending| {
+            sort(&mut all, Column::Folder, descending);
+            all.iter().map(|e| text(&e.name)).collect::<String>()
+        };
+        assert_eq!(order(false), "yx12");
+        assert_eq!(order(true), "21xy");
     }
 
     #[test]

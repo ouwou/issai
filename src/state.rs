@@ -84,7 +84,7 @@ pub struct Overlay {
 impl Overlay {
     /// Rough measure of how much this slows things down.
     pub fn weight(&self) -> usize {
-        self.patches.len() + self.dead_count + self.added.len()
+        self.patches.len() + self.dead_count + self.added.len() - self.superseded
     }
 
     pub fn name(&self, i: u32) -> &[u8] {

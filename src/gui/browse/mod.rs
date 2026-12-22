@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -61,6 +61,7 @@ const APPCOMMAND_BROWSER_REFRESH: u32 = 3;
 
 /// Of what comes with mouse messages.
 const WITH_CTRL_OR_SHIFT: WPARAM = 0x8 | 0x4;
+const LEFT_BUTTON: WPARAM = 0x1;
 
 const TIMER_RELOAD: usize = 1;
 const TIMER_SEARCH: usize = 2;
@@ -79,6 +80,10 @@ const WORKING_MS: u32 = 300;
 const ITEMS_PER_MS: usize = 20;
 /// Pictures kept, in bytes.
 const PICTURE_BUDGET: usize = 64 << 20;
+/// Pictures kept, however small: Windows gives a program 10,000 of such things in all.
+const MAX_PICTURES: usize = 2000;
+/// How long to wait for a computer on the network before leaving it to a thread to find out.
+const REMOTE_WAIT: Duration = Duration::from_secs(1);
 /// How many pictures are made ahead of those on screen.
 const PICTURES_AHEAD: usize = 150;
 /// Most files whose own icons are remembered.
@@ -259,11 +264,12 @@ enum Event {
     QuickAccess(Vec<places::Pinned>),
 }
 
-/// What to bring back after the folder is read again.
+/// What to bring back after the folder is read again, by path: several things found may have the
+/// same name.
 #[derive(Default)]
 struct Restore {
-    selected: Vec<Box<[u16]>>,
-    focused: Option<Box<[u16]>>,
+    selected: Vec<Vec<u16>>,
+    focused: Option<Vec<u16>>,
     top: Option<usize>,
 }
 
@@ -304,7 +310,7 @@ impl Cache {
         } else {
             self.order.push_back(key);
         }
-        while self.bytes > PICTURE_BUDGET {
+        while self.bytes > PICTURE_BUDGET || self.order.len() > MAX_PICTURES {
             let Some(oldest) = self.order.pop_front() else { break };
             if let Some(Some(p)) = self.map.remove(&oldest) {
                 self.bytes -= p.bytes();
@@ -434,6 +440,10 @@ impl Store {
             }
         }
         if let Some(path) = Self::path() {
+            // Closing a window saves twice, and mostly nothing new.
+            if std::fs::read_to_string(&path).is_ok_and(|before| before == out) {
+                return;
+            }
             let _ = std::fs::create_dir_all(path.parent().expect("in a folder"));
             let _ = std::fs::write(path, out);
         }
@@ -549,6 +559,14 @@ pub struct Browser {
     /// The folder last read before it was opened.
     read_ahead: RefCell<Vec<u16>>,
     restore: RefCell<Option<Restore>>,
+    /// What is being deleted, and what is selected once that is gone.
+    after_delete: RefCell<Option<(Vec<Vec<u16>>, Restore)>>,
+    /// The place in the history that was shown before.
+    left: Cell<usize>,
+    /// When reading the folder began, and whether it changed since.
+    load_start: Cell<Instant>,
+    load_again: Cell<bool>,
+    load_took: Cell<Duration>,
     /// A folder just made, to be named once it shows up.
     name_new: RefCell<Option<Box<[u16]>>>,
     /// Names before something new was made through a menu, to find what is new.
@@ -596,6 +614,11 @@ fn poster(window: HWND) -> impl Fn(Event) + Send + Sync + Clone + 'static {
     }
 }
 
+/// Whether files are still being copied or deleted.
+pub fn is_busy() -> bool {
+    ops::is_busy()
+}
+
 pub fn is_open() -> bool {
     WINDOWS.with(|w| !w.borrow().is_empty())
 }
@@ -606,7 +629,8 @@ pub fn open(pipe: &str, dev: bool, main: HWND, path: Option<&str>, offscreen: bo
     let (location, select) = match path.and_then(normalize) {
         None => (Location::Computer, None),
         Some(p) => unsafe {
-            let attributes = GetFileAttributesW(listing::for_windows(&p).as_ptr());
+            let path = listing::for_windows(&p);
+            let attributes = in_time(&p, move || GetFileAttributesW(path.as_ptr())).unwrap_or(FILE_ATTRIBUTE_DIRECTORY);
             if attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
                 let name: Box<[u16]> = last_name(&p).into();
                 (parent(&p).map_or(Location::Computer, Location::Folder), Some(name))
@@ -829,7 +853,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
             own: RefCell::default(),
             own_pending: RefCell::default(),
             service: Service::start(pipe.to_string(), move |answer| service_post(Event::Service(answer))),
-            ops: ops::Ops::start(window),
+            ops: ops::Ops::start(window, MAIN.with(|m| m.get())),
             watcher: RefCell::new(None),
             quick_watcher: RefCell::new(None),
             reload_due: Cell::new(false),
@@ -837,6 +861,11 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> Option<HWND> {
             missed: Cell::new(false),
             read_ahead: RefCell::default(),
             restore: RefCell::new(None),
+            after_delete: RefCell::new(None),
+            left: Cell::new(0),
+            load_start: Cell::new(Instant::now()),
+            load_again: Cell::new(false),
+            load_took: Cell::new(Duration::ZERO),
             name_new: RefCell::new(None),
             before: RefCell::new(None),
             renaming: RefCell::new(None),
@@ -871,6 +900,8 @@ enum How {
     Push,
     Back,
     Forward,
+    /// The place in the history that it is at.
+    Again,
 }
 
 impl Browser {
@@ -1074,9 +1105,10 @@ impl Browser {
             {
                 let mut history = self.history.borrow_mut();
                 let at = self.at.get();
-                if let Some(slot) = history.get_mut(at) {
+                if let Some(slot) = history.get_mut(at).filter(|_| how != How::Again) {
                     slot.1 = focused;
                 }
+                self.left.set(at);
                 match how {
                     How::Push => {
                         history.truncate(at + 1);
@@ -1087,11 +1119,14 @@ impl Browser {
                     }
                     How::Back => self.at.set(at.saturating_sub(1)),
                     How::Forward => self.at.set((at + 1).min(history.len().saturating_sub(1))),
+                    How::Again => {}
                 }
             }
             // Coming back selects what was selected; going up, the folder that was left.
             let select = select.or_else(|| match how {
-                How::Back | How::Forward => self.history.borrow().get(self.at.get()).and_then(|h| h.1.clone()),
+                How::Back | How::Forward | How::Again => {
+                    self.history.borrow().get(self.at.get()).and_then(|h| h.1.clone())
+                }
                 _ => match (&coming_from, &location) {
                     (Location::Folder(from), Location::Folder(to)) if parent(from).as_deref() == Some(to) => {
                         Some(last_name(from).into())
@@ -1112,8 +1147,13 @@ impl Browser {
                 self.own.borrow_mut().clear();
             }
             self.read_ahead.borrow_mut().clear();
+            let select = select.map(|name| join(location.folder().unwrap_or_default(), &name));
             *self.restore.borrow_mut() =
                 Some(Restore { selected: select.iter().cloned().collect(), focused: select, top: None });
+            self.after_delete.borrow_mut().take();
+            self.before.borrow_mut().take();
+            self.name_new.borrow_mut().take();
+            self.load_again.set(false);
             self.clear_search();
             let remembered = location.folder().and_then(|p| with_store(|s| s.recall(p)));
             match remembered {
@@ -1179,6 +1219,7 @@ impl Browser {
         let load = self.load.get() + 1;
         self.load.set(load);
         self.loading.set(true);
+        self.load_start.set(Instant::now());
         let location = self.location.borrow().clone();
         let settings = self.settings.get();
         let (column, descending) = self.sort.get();
@@ -1218,13 +1259,55 @@ impl Browser {
     fn reload(&self) {
         unsafe { KillTimer(self.window, TIMER_RELOAD) };
         self.reload_due.set(false);
+        if self.searching.get() {
+            // What was found may have changed as well.
+            self.search_below();
+        }
         self.start_listing(true);
+    }
+
+    /// Waits longer the more there is to read, and the longer that took.
+    fn reload_later(&self) {
+        if !self.reload_due.replace(true) {
+            let items = (self.entries.borrow().len() / ITEMS_PER_MS) as u32;
+            let ms = RELOAD_MS.max(items).max(self.load_took.get().as_millis() as u32 * 2);
+            unsafe { SetTimer(self.window, TIMER_RELOAD, ms, None) };
+        }
+    }
+
+    /// What is selected now, before what the rows stand for changes.
+    fn selection(&self) -> Restore {
+        Restore { selected: self.selected_paths(), focused: self.focused().and_then(|r| self.row_path(r)), top: None }
+    }
+
+    fn hold_selection(&self) {
+        if self.restore.borrow().is_none() {
+            let now = self.selection();
+            *self.restore.borrow_mut() = Some(now);
+        }
+    }
+
+    /// Selects what comes after what was deleted, once that is `gone`, unless something else was
+    /// selected meanwhile.
+    fn move_on_after_delete(&self, new: &[Entry], listed: &[u16]) {
+        let Some((deleted, restore)) = self.after_delete.borrow_mut().take() else { return };
+        let deleted: HashSet<Vec<u16>> = deleted.into_iter().collect();
+        if new.iter().any(|e| deleted.contains(&e.path(listed))) {
+            // Not yet, or not after all.
+            *self.after_delete.borrow_mut() = Some((deleted.into_iter().collect(), restore));
+        } else if self.selected_paths().iter().all(|p| deleted.contains(p)) && self.restore.borrow().is_none() {
+            *self.restore.borrow_mut() = Some(restore);
+        }
     }
 
     unsafe fn listed(&self, location: Location, result: Result<Vec<Entry>, String>, keep: bool) {
         unsafe {
             self.loading.set(false);
+            self.load_took.set(self.load_start.get().elapsed());
             KillTimer(self.window, TIMER_WORKING);
+            if self.load_again.replace(false) {
+                self.reload_later();
+            }
             let mut entries = match result {
                 Ok(e) => e,
                 Err(problem) => {
@@ -1244,25 +1327,25 @@ impl Browser {
                     let message = z(&wide(&format!("{name}\n\n{problem}")));
                     let title = z(&wide("Location is not available"));
                     MessageBoxW(self.window, message.as_ptr(), title.as_ptr(), MB_ICONERROR);
-                    // Back to where it was.
-                    let at = self.at.get();
+                    // Back to where it was. Someone may have gone elsewhere while that was shown.
+                    if *self.location.borrow() != location {
+                        return;
+                    }
+                    let (at, left) = (self.at.get(), self.left.get());
                     self.history.borrow_mut().remove(at);
-                    let back = at.saturating_sub(1);
-                    self.at.set(back);
-                    let previous = self.history.borrow().get(back).map(|h| h.0.clone());
+                    self.at.set(if left < at { left } else { left.saturating_sub(1) });
+                    let previous = self.history.borrow().get(self.at.get()).map(|h| h.0.clone());
                     if let Some(previous) = previous {
-                        self.at.set(back);
-                        *self.location.borrow_mut() = previous.clone();
-                        self.crumbs.set(self, &previous);
-                        SetWindowTextW(self.window, z(&wide(&previous.name())).as_ptr());
-                        self.update_nav();
-                        self.folders.select(self, &previous);
+                        self.go(previous, How::Again, None);
                     }
                     return;
                 }
             };
             *self.problem.borrow_mut() = None;
             let changed_place = *self.listed.borrow() != location;
+            // What was found stays until the index answers again.
+            let found = self.searching.get() && !changed_place;
+            let mut had_sizes = false;
             if keep && !changed_place {
                 // Sizes stay until they are known again.
                 let old: HashMap<Box<[u16]>, crate::space::Sum> =
@@ -1272,10 +1355,13 @@ impl Browser {
                         e.sum = old.get(&e.name).copied();
                     }
                 }
-                if self.restore.borrow().is_none() {
-                    let top = self.top_index();
-                    *self.restore.borrow_mut() =
-                        Some(Restore { selected: self.selected_names(), focused: self.focused_name(), top });
+                had_sizes = !old.is_empty();
+                if !found {
+                    self.move_on_after_delete(&entries, location.folder().unwrap_or_default());
+                    if self.restore.borrow().is_none() {
+                        let now = Restore { top: self.top_index(), ..self.selection() };
+                        *self.restore.borrow_mut() = Some(now);
+                    }
                 }
             }
             // A folder made through a menu gets a name at once, as in Explorer.
@@ -1300,7 +1386,9 @@ impl Browser {
                     self.set_mode(Mode::Details, false);
                 }
             }
-            if self.sort.get().0.is_detail() {
+            // The thread that read them knows neither.
+            let column = self.sort.get().0;
+            if column.is_detail() || column == Column::Size && had_sizes {
                 self.sort_entries(&mut entries, location.folder().unwrap_or_default());
             }
             *self.entries.borrow_mut() = entries;
@@ -1310,8 +1398,10 @@ impl Browser {
                 self.searching.set(false);
                 self.set_columns();
             }
-            self.show_rows(keep && !changed_place);
-            if !keep || changed_place {
+            if !found {
+                self.show_rows(keep && !changed_place);
+            }
+            if !keep || changed_place || self.watcher.borrow().is_none() {
                 self.watch(&location);
             }
             self.ahead.set(0);
@@ -1419,9 +1509,8 @@ impl Browser {
                     if generation != self.generation.get() {
                     } else if self.minimized.get() {
                         self.missed.set(true);
-                    } else if !self.reload_due.replace(true) {
-                        let ms = RELOAD_MS.max((self.entries.borrow().len() / ITEMS_PER_MS) as u32);
-                        SetTimer(self.window, TIMER_RELOAD, ms, None);
+                    } else {
+                        self.reload_later();
                     }
                 }
                 Event::Picture(done) => self.picture_done(done),
@@ -1524,12 +1613,18 @@ impl Browser {
                         }
                         None => String::new(),
                     };
+                    // If it was already, this is the same search once more.
+                    let was = self.searching.get();
+                    if was {
+                        self.move_on_after_delete(&found, &[]);
+                    }
+                    self.hold_selection();
                     *self.found.borrow_mut() = found;
-                    let was = self.searching.replace(true);
+                    self.searching.set(true);
                     if !was {
                         self.set_columns();
                     }
-                    self.show_rows(false);
+                    self.show_rows(was);
                 }
                 Answer::NoSearch => {}
             }
@@ -1577,8 +1672,20 @@ impl Browser {
             self.filter.borrow_mut().clear();
             self.search_id.set(self.search_id.get() + 1);
             KillTimer(self.window, TIMER_SEARCH);
-            if self.searching.replace(false) {
-                self.found.borrow_mut().clear();
+            self.leave_found();
+        }
+    }
+
+    /// Goes back to the folder's own files.
+    unsafe fn leave_found(&self) {
+        if self.searching.get() {
+            self.hold_selection();
+            self.searching.set(false);
+            self.found.borrow_mut().clear();
+            // They stood for what was found.
+            self.rows.borrow_mut().clear();
+            unsafe {
+                SendMessageW(self.list, LVM_SETITEMCOUNT, 0, 0);
                 self.set_columns();
             }
         }
@@ -1592,10 +1699,7 @@ impl Browser {
             let typed = super::window_text(self.search);
             *self.filter.borrow_mut() = typed.trim().to_lowercase();
             self.search_id.set(self.search_id.get() + 1);
-            if self.searching.replace(false) {
-                self.found.borrow_mut().clear();
-                self.set_columns();
-            }
+            self.leave_found();
             // What is in this folder at once; what is below it as soon as the index answers.
             self.show_rows(false);
             KillTimer(self.window, TIMER_SEARCH);
@@ -1756,11 +1860,27 @@ unsafe fn existing(typed: &str, here: Option<&[u16]>) -> Option<(Vec<u16>, bool)
         }
     };
     let p = normalize(&unsafe { full_path(&whole) }?)?;
-    let attributes = unsafe { GetFileAttributesW(listing::for_windows(&p).as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        return None;
+    let path = p.clone();
+    let look = move || {
+        let attributes = unsafe { GetFileAttributesW(listing::for_windows(&path).as_ptr()) };
+        if attributes == INVALID_FILE_ATTRIBUTES {
+            return None;
+        }
+        Some((unsafe { true_case(&path) }, attributes & FILE_ATTRIBUTE_DIRECTORY != 0))
+    };
+    // Reading the folder will tell what is the matter.
+    in_time(&p, look).unwrap_or(Some((p, true)))
+}
+
+/// Asks about a path. `None` if it is on another computer that does not answer soon, so that no
+/// window stands still for that.
+fn in_time<T: Send + 'static>(path: &[u16], ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if !listing::is_remote(path) {
+        return Some(ask());
     }
-    Some((unsafe { true_case(&p) }, attributes & FILE_ATTRIBUTE_DIRECTORY != 0))
+    let (to, from) = std::sync::mpsc::channel();
+    std::thread::spawn(move || to.send(ask()));
+    from.recv_timeout(REMOTE_WAIT).ok()
 }
 
 /// With `.` and `..` worked out.
@@ -1926,7 +2046,9 @@ impl Browser {
     unsafe fn key(&self, focus: HWND, key: u16) -> bool {
         unsafe {
             let down = |k: VIRTUAL_KEY| GetKeyState(k as i32) < 0;
-            let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+            let (shift, alt) = (down(VK_SHIFT), down(VK_MENU));
+            // Ctrl and Alt together are AltGr, which types letters.
+            let ctrl = down(VK_CONTROL) && !alt;
             let label = SendMessageW(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
             if !label.is_null() && focus == label {
                 return false;
@@ -1940,7 +2062,9 @@ impl Browser {
                 VK_BACK if !in_text => self.go_back(),
                 VK_F5 => self.reload(),
                 k if ctrl && !shift && k == b'R' as u16 => self.reload(),
-                k if (alt && k == b'D' as u16) || (ctrl && k == b'L' as u16) || k == VK_F4 => self.edit_address(),
+                k if (alt && k == b'D' as u16) || (ctrl && k == b'L' as u16) || (k == VK_F4 && !alt) => {
+                    self.edit_address()
+                }
                 k if (ctrl && (k == b'E' as u16 || k == b'F' as u16)) || k == VK_F3 => {
                     SetFocus(self.search);
                     SendMessageW(self.search, EM_SETSEL, 0, -1);
@@ -2201,6 +2325,12 @@ impl Browser {
     }
 
     /// Remembers how this folder is shown.
+    /// Windows keeps them too, and gives them back quickly.
+    fn forget_pictures(&self) {
+        *self.cache.borrow_mut() = Cache::default();
+        self.ahead.set(0);
+    }
+
     fn remember_view(&self) {
         if let Some(folder) = self.location.borrow().folder() {
             let (column, descending) = self.sort.get();
@@ -2310,6 +2440,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     SIZE_MINIMIZED => {
                         b.minimized.set(true);
                         b.service.ask(Ask::Rest);
+                        b.forget_pictures();
                     }
                     _ => {
                         b.layout();
@@ -2325,16 +2456,27 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_DPICHANGED => {
                 with(window, |b| {
-                    b.dpi.set((wparam & 0xFFFF) as u32);
+                    let before = b.dpi.replace((wparam & 0xFFFF) as u32) as i32;
                     let r = &*(lparam as *const RECT);
                     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                     SetWindowPos(window, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
                     b.apply_dpi();
+                    for i in 0..b.columns.borrow().len() {
+                        let width = SendMessageW(b.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+                        let width = width * b.dpi.get() as i32 / before.max(1);
+                        SendMessageW(b.list, LVM_SETCOLUMNWIDTH, i, width as LPARAM);
+                    }
                 });
                 return 0;
             }
             WM_TIMER => {
                 with(window, |b| match wparam {
+                    // Rather than begin once more, and never get done where that takes long.
+                    TIMER_RELOAD if b.loading.get() => {
+                        KillTimer(window, TIMER_RELOAD);
+                        b.reload_due.set(false);
+                        b.load_again.set(true);
+                    }
                     TIMER_RELOAD => b.reload(),
                     TIMER_SEARCH => b.search_below(),
                     TIMER_DETAILS => b.show_details(),
@@ -2345,7 +2487,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                             b.entries.borrow_mut().clear();
                             *b.listed.borrow_mut() = b.location.borrow().clone();
                             b.set_columns();
+                            // What to select is for when it is there.
+                            let restore = b.restore.borrow_mut().take();
                             b.show_rows(false);
+                            *b.restore.borrow_mut() = restore;
                         }
                     }
                     _ => {}
@@ -2418,6 +2563,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_MOUSEMOVE => {
                 let x = lparam as i16 as i32;
                 with(window, |b| {
+                    // Something else may have taken the mouse meanwhile.
+                    if wparam & LEFT_BUTTON == 0 {
+                        b.split_drag.set(false);
+                    }
                     if b.split_drag.get() {
                         let dpi = b.dpi.get() as i32;
                         let w = (x * 96 / dpi).clamp(80, 900);
@@ -2505,6 +2654,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 // Clipboard contents may have changed elsewhere.
                 with(window, |b| b.selection_changed());
                 let minimized = (wparam >> 16) & 0xFFFF != 0;
+                let behind = (wparam & 0xFFFF) as u32 == WA_INACTIVE;
+                with(window, |b| b.service.ask(Ask::Behind(behind)));
                 if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
                     let focus = GetFocus();
                     if !focus.is_null() && IsChild(window, focus) != 0 {

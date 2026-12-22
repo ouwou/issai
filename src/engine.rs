@@ -29,7 +29,7 @@ const MAX_FAILURES: u32 = 5;
 /// Folder timestamps are re-read this long after a change in the folder.
 const SETTLE: Duration = Duration::from_secs(5);
 /// Save the delta after this fraction of the journal has gone by, well before it can wrap.
-const SAVE_FRACTION: i64 = 4;
+const SAVE_FRACTION: i64 = 2;
 const COMPACT_MIN: usize = 200_000;
 const COMPACT_FRACTION: usize = 10;
 
@@ -343,12 +343,14 @@ impl Engine {
                     self.notes.lock().unwrap().remove(&d.letter);
                     volumes.push(Arc::new(live));
                     volumes.sort_by_key(|v| v.letter);
+                    drop(volumes);
+                    // Not after every failure, as those are tried again and again.
+                    trim_working_set();
                 }
             }
             Ok(None) => self.set_aside(&d, "your setting".into(), RETRY),
             Err(e) => self.set_aside(&d, e.to_string(), RETRY),
         }
-        trim_working_set();
         self.busy.lock().unwrap().remove(&d.letter);
     }
 

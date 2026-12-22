@@ -227,6 +227,7 @@ struct Slow {
     attached: Arc<Mutex<(Vec<Disk>, Vec<Network>)>>,
     services: Arc<Mutex<Services>>,
     found: Arc<Mutex<Arc<Found>>>,
+    programs: Programs,
 }
 
 /// What there is to know about processes besides what they use.
@@ -304,6 +305,12 @@ fn watch_disk(pipe: &str, running: &AtomicBool, rates: &Mutex<Option<Rates>>) {
     }
 }
 
+/// Without asking the window, which would wait for this program's own.
+unsafe fn has_title(window: HWND) -> bool {
+    let mut start = [0u16; 2];
+    unsafe { InternalGetWindowText(window, start.as_mut_ptr(), start.len() as i32) > 0 }
+}
+
 /// The window people know each process by, and whether it stopped responding.
 fn windows() -> HashMap<u32, (isize, bool)> {
     unsafe extern "system" fn each(window: HWND, to: LPARAM) -> windows_sys::core::BOOL {
@@ -312,7 +319,7 @@ fn windows() -> HashMap<u32, (isize, bool)> {
             let own = IsWindowVisible(window) != 0
                 && GetWindow(window, GW_OWNER).is_null()
                 && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
-                && GetWindowTextLengthW(window) > 0;
+                && has_title(window);
             if !own {
                 return 1;
             }
@@ -419,12 +426,7 @@ impl Details {
                 }
             }
         }
-        for id in self.waiting.clone() {
-            if let Some(program) = self.programs.get(&self.known[&id].path) {
-                self.known.insert(id, Arc::new(self.known[&id].with(&program)));
-                self.waiting.remove(&id);
-            }
-        }
+        self.add_programs();
         let mut new = Vec::new();
         for p in all.iter().filter(|p| p.id.pid != IDLE) {
             if self.known.contains_key(&p.id) {
@@ -443,6 +445,16 @@ impl Details {
         let is_agent = |id: &Id| agent(self.known[id].path.rsplit('\\').next().unwrap_or_default(), None).is_some();
         new.sort_by_key(|(cpu, id)| std::cmp::Reverse((is_agent(id), *cpu, *id)));
         new.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Those read since.
+    fn add_programs(&mut self) {
+        for id in self.waiting.clone() {
+            if let Some(program) = self.programs.get(&self.known[&id].path) {
+                self.known.insert(id, Arc::new(self.known[&id].with(&program)));
+                self.waiting.remove(&id);
+            }
+        }
     }
 
     /// Reads what a process was started with. That is in its own memory, which Windows may have
@@ -520,6 +532,7 @@ fn look(inbox: Receiver<Vec<Process>>, slow: &Slow, programs: Programs, deliver:
             details.read_command(id, &by_pid);
             if told.elapsed() > OFTEN || i + 1 == new.len() {
                 told = Instant::now();
+                details.add_programs();
                 found = Found { details: details.known.clone(), windows: windows.clone() };
                 deliver(Event::Found(tell(found)));
             }
@@ -540,7 +553,7 @@ fn watch(pipe: String, inbox: Receiver<Order>, deliver: Deliver) {
             Order::Ports(on) => ports = on,
             Order::Run(true) => {
                 // The disks and networks of the last time, most likely still there.
-                let slow = Slow { attached: Arc::clone(&attached), ..Slow::default() };
+                let slow = Slow { attached: Arc::clone(&attached), programs: programs.clone(), ..Slow::default() };
                 let running = Arc::new(AtomicBool::new(true));
                 let (ask, asked) = channel();
                 let others = || {
@@ -626,6 +639,12 @@ fn sample(
                     hung: false,
                 };
                 found.add_to(&mut task);
+                // What was read since then would be gone again for a moment.
+                if let Some(detail) = task.detail.as_mut().filter(|d| d.icon < 0 && d.title.is_empty())
+                    && let Some(program) = slow.programs.get(&detail.path)
+                {
+                    *detail = Arc::new(detail.with(&program));
+                }
                 task
             };
             let tasks = all.iter().filter(|p| p.id.pid != IDLE).map(task).collect();

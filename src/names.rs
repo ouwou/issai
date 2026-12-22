@@ -1,6 +1,8 @@
 //! Deduplicated, sorted name storage. Names are NUL-terminated (NTFS forbids NUL in names), so a
 //! substring search can run over the whole arena without ever matching across two names.
 
+use std::collections::HashSet;
+
 use crate::column::Column;
 use crate::fold;
 
@@ -74,11 +76,13 @@ impl NameBuilder {
         }
     }
 
-    /// Sorts the names. Also returns the map from arrival id to final ordinal.
-    pub fn finish(mut self) -> (Names, Vec<u32>) {
+    /// Sorts the names, without those that are `unused`. Also returns the map from arrival id to
+    /// final ordinal.
+    pub fn finish(mut self, unused: &HashSet<u32>) -> (Names, Vec<u32>) {
         self.table = Vec::new();
-        let count = self.offsets.len();
-        let mut order: Vec<(u64, u32)> = (0..count as u32).map(|id| (fold::sort_prefix(self.get(id)), id)).collect();
+        let ids = (0..self.offsets.len() as u32).filter(|id| !unused.contains(id));
+        let mut order: Vec<(u64, u32)> = ids.map(|id| (fold::sort_prefix(self.get(id)), id)).collect();
+        let count = order.len();
         let by_name =
             |a: &(u64, u32), b: &(u64, u32)| a.0.cmp(&b.0).then_with(|| fold::compare(self.get(a.1), self.get(b.1)));
         std::thread::scope(|s| {
@@ -89,7 +93,7 @@ impl NameBuilder {
         // The stable sort detects the sorted runs and merges them.
         order.sort_by(by_name);
 
-        let mut ordinals = vec![0; count];
+        let mut ordinals = vec![0; self.offsets.len()];
         let mut names = Names { count, ..Default::default() };
         for (ordinal, &(_, id)) in order.iter().enumerate() {
             if ordinal % BLOCK == 0 {
@@ -167,7 +171,7 @@ mod tests {
         for (s, &id) in all.iter().zip(&ids) {
             assert_eq!(b.intern(s), id);
         }
-        let (names, ordinals) = b.finish();
+        let (names, ordinals) = b.finish(&HashSet::new());
         assert_eq!(names.len(), all.len());
         for (s, &id) in all.iter().zip(&ids) {
             assert_eq!(names.get(ordinals[id as usize]), s);

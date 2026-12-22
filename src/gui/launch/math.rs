@@ -33,6 +33,8 @@ fn is_date(text: &str) -> bool {
     (2..=3).contains(&parts.len())
         && parts.iter().all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
         && parts.iter().any(|p| p.len() == 4 && (p.starts_with("19") || p.starts_with("20")))
+        // 1920-1080 is a calculation.
+        && (parts.len() == 3 || parts.iter().any(|p| p.len() <= 2))
         && text.matches('/').count() != 1
 }
 
@@ -47,8 +49,9 @@ fn format(value: f64, digits: usize) -> Option<(String, String)> {
         let text = format!("{number}e{power}");
         return Some((text.clone(), text));
     }
-    let whole = if value.abs() < 1.0 { 0 } else { value.abs().log10().floor() as usize + 1 };
-    let mut plain = format!("{value:.*}", digits.saturating_sub(whole).min(12));
+    // Below 0.1, zeros after the point do not count as digits.
+    let whole = if value == 0.0 { 0 } else { value.abs().log10().floor() as i32 + 1 };
+    let mut plain = format!("{value:.*}", (digits as i32 - whole).max(0) as usize);
     if plain.contains('.') {
         plain = plain.trim_end_matches('0').trim_end_matches('.').to_string();
     }
@@ -104,8 +107,9 @@ impl Parser {
         let what: Vec<char> = what.chars().collect();
         let found = self.text[self.at..].starts_with(&what);
         // Words only whole.
+        let goes_on = |c: &char| c.is_alphabetic() || c.is_ascii_digit() && what[what.len() - 1].is_ascii_digit();
         let ends = !what[0].is_alphabetic()
-            || self.text.get(self.at + what.len()).is_none_or(|c| !c.is_alphabetic())
+            || self.text.get(self.at + what.len()).is_none_or(|c| !goes_on(c))
             || what == ['x'];
         if found && ends {
             self.at += what.len();
@@ -203,7 +207,7 @@ impl Parser {
             }
         }
         type Function = fn(f64) -> f64;
-        let functions: [(&str, Function); 13] = [
+        let functions: [(&str, Function); 15] = [
             ("sqrt", f64::sqrt),
             ("√", f64::sqrt),
             ("cbrt", f64::cbrt),
@@ -211,6 +215,8 @@ impl Parser {
             ("cos", f64::cos),
             ("tan", f64::tan),
             ("ln", f64::ln),
+            ("log10", f64::log10),
+            ("log2", f64::log2),
             ("log", f64::log10),
             ("exp", f64::exp),
             ("abs", f64::abs),
@@ -392,6 +398,17 @@ mod tests {
             ("=1+1", "2"),
             ("1920*1080", "2,073,600"),
             ("2^100", "1.26765060023e30"),
+            ("log10(100)", "2"),
+            ("log2(8)", "3"),
+            ("log 1000", "3"),
+            ("log100", "2"),
+            ("1920-1080", "840"),
+            ("2000-500", "1,500"),
+            ("2026-12", ""),
+            ("2026-12-21", ""),
+            ("100 bytes in gb", "0.0000000931323 GB"),
+            ("1 mb in tb", "0.000000953674 TB"),
+            ("0*5", "0"),
         ] {
             assert_eq!(shown(text), want, "{text}");
         }

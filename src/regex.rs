@@ -77,7 +77,8 @@ enum Node {
 }
 
 enum Inst {
-    Set(Set),
+    /// With a bit for each ASCII character that it matches, which nearly all are in names.
+    Set(Set, u128),
     Any,
     Split(usize, usize),
     Jump(usize),
@@ -102,6 +103,11 @@ impl Regex {
         let mut program = Vec::new();
         compile(&node, &mut program)?;
         program.push(Inst::Match);
+        for inst in &mut program {
+            if let Inst::Set(set, ascii) = inst {
+                *ascii = (0..128u8).filter(|&c| set.matches(c as char, case)).fold(0, |bits, c| bits | 1 << c);
+            }
+        }
         Ok(Self { program, case })
     }
 
@@ -122,9 +128,14 @@ impl Regex {
         let mut chars = text.chars();
         let mut c = chars.next();
         let mut start = true;
+        let only_at_start = matches!(self.program[0], Inst::Start);
         loop {
-            // A match may begin anywhere.
-            if self.add(now, 0, start, c.is_none(), stack) {
+            // A match may begin anywhere, unless the pattern says otherwise.
+            if !start && only_at_start {
+                if now.len == 0 {
+                    return false;
+                }
+            } else if self.add(now, 0, start, c.is_none(), stack) {
                 return true;
             }
             let Some(here) = c else { return false };
@@ -133,7 +144,8 @@ impl Regex {
             for i in 0..now.len {
                 let pc = now.dense[i];
                 let step = match &self.program[pc] {
-                    Inst::Set(set) => set.matches(here, self.case),
+                    Inst::Set(_, ascii) if here.is_ascii() => ascii >> here as u32 & 1 != 0,
+                    Inst::Set(set, _) => set.matches(here, self.case),
                     Inst::Any => true,
                     _ => false,
                 };
@@ -216,7 +228,7 @@ fn compile(node: &Node, out: &mut Vec<Inst>) -> Result<(), String> {
         return Err("the regular expression is too long".into());
     }
     match node {
-        Node::Set(s) => out.push(Inst::Set(s.clone())),
+        Node::Set(s) => out.push(Inst::Set(s.clone(), 0)),
         Node::Any => out.push(Inst::Any),
         Node::Start => out.push(Inst::Start),
         Node::End => out.push(Inst::End),
@@ -228,7 +240,12 @@ fn compile(node: &Node, out: &mut Vec<Inst>) -> Result<(), String> {
         Node::Alt(any) => compile_any(any, out)?,
         Node::Repeat(inner, min, max) => {
             for _ in 0..*min {
+                let before = out.len();
                 compile(inner, out)?;
+                // Nothing, however often it is repeated.
+                if out.len() == before {
+                    break;
+                }
             }
             match max {
                 None => {
@@ -311,7 +328,7 @@ impl Parser {
     }
 
     fn quantified(&mut self, mut atom: Node) -> Result<Node, String> {
-        loop {
+        for _ in 0..MAX_DEPTH {
             let (min, max) = match self.peek() {
                 Some('*') => (0, None),
                 Some('+') => (1, None),
@@ -337,6 +354,7 @@ impl Parser {
             let _ = self.eat('?') || self.eat('+');
             atom = Node::Repeat(Box::new(atom), min, max);
         }
+        Err("too many repeats of repeats in the regular expression".into())
     }
 
     /// `{n}`, `{n,}` or `{n,m}`, consumed; anything else is left as literal text.
@@ -512,6 +530,7 @@ mod tests {
             assert!(!is(p, t), "{p} should not match {t}");
         }
         assert!(!Regex::new("ABC", true).unwrap().is_match(b"abc"));
+        assert!(is("^a|b", "cb") && !is("^a|^b", "cb") && is("^$", "") && !is("^$", "a"));
     }
 
     #[test]

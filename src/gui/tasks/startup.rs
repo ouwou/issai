@@ -73,6 +73,8 @@ enum Event {
 
 enum Order {
     List,
+    /// Whose files are, so that those are read again.
+    Forget,
     Turn(Box<Entry>, bool),
 }
 
@@ -232,7 +234,11 @@ fn work(inbox: Receiver<Order>, programs: Programs, deliver: impl Fn(Event) + Cl
     let mut files = Files::default();
     while let Ok(order) = inbox.recv() {
         match order {
-            Order::List => files = Files::default(),
+            Order::List => {}
+            Order::Forget => {
+                files = Files::default();
+                continue;
+            }
             Order::Turn(entry, on) => {
                 let result = turn(&entry, on).map_err(|e| e.to_string());
                 deliver(Event::Turned(entry.name, on, result));
@@ -284,9 +290,14 @@ pub fn set_as_told(on: &str, id: &str) -> i32 {
     }
 }
 
-/// For when the page is shown.
-pub unsafe fn show() {
-    with_page(|p| p.orders.send(Order::List));
+/// For when the page is shown. `anew` also looks at each file again.
+pub unsafe fn show(anew: bool) {
+    with_page(|p| {
+        if anew {
+            let _ = p.orders.send(Order::Forget);
+        }
+        p.orders.send(Order::List)
+    });
 }
 
 /// For when the window closes.
@@ -296,6 +307,7 @@ pub unsafe fn clear() {
         *p.rows.borrow_mut() = Vec::new();
         *p.shown.borrow_mut() = Vec::new();
         p.listed.set(false);
+        let _ = p.orders.send(Order::Forget);
         SendMessageW(p.list, LVM_SETITEMCOUNT, 0, 0);
     });
 }
@@ -392,6 +404,8 @@ impl Page {
     unsafe fn handle(&self, event: Event) {
         unsafe {
             match event {
+                // Nobody waits for them any more, and the page asks again when it is shown.
+                Event::Listed(_) | Event::Programs(_) if IsWindowVisible(self.window) == 0 => {}
                 Event::Listed(entries) => {
                     let chosen = self.chosen(|r| r.entry.id.clone());
                     let row = |e: Entry| {
@@ -802,7 +816,7 @@ unsafe extern "system" fn page_proc(window: HWND, message: u32, wparam: WPARAM, 
 unsafe fn common_key(control: HWND, key: u16) -> bool {
     unsafe {
         if key == VK_F5 {
-            show();
+            show(true);
             return true;
         }
         super::common_key(control, key)

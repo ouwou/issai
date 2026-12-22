@@ -109,6 +109,14 @@ fn with<T>(f: impl FnOnce(&mut Syntax) -> T) -> Option<T> {
     OPEN.with(|o| o.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// For when Search is hidden, which does not hide this with it.
+pub unsafe fn close() {
+    let window = OPEN.with(|o| o.borrow().as_ref().map(|s| s.window));
+    if let Some(window) = window {
+        unsafe { DestroyWindow(window) };
+    }
+}
+
 /// Shows the syntax next to `owner`, or brings it forward if it is open already.
 pub unsafe fn show(owner: HWND, offscreen: bool) {
     unsafe {
@@ -171,7 +179,7 @@ fn beside(owner: &RECT, size: SIZE, work: &RECT) -> (i32, i32) {
     (x, owner.top.clamp(work.top, (work.bottom - size.cy).max(work.top)))
 }
 
-unsafe fn work_area(window: HWND) -> RECT {
+pub unsafe fn work_area(window: HWND) -> RECT {
     unsafe {
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -379,8 +387,9 @@ unsafe extern "system" fn proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 0
             }
             WM_MOUSEWHEEL => {
-                let notches = (wparam >> 16) as u16 as i16 as i32 / WHEEL_DELTA as i32;
-                with(|s| s.scroll_to(s.scroll - notches * 3 * s.line));
+                // Touchpads send much less than a whole step at a time.
+                let by = (wparam >> 16) as u16 as i16 as i32;
+                with(|s| s.scroll_to(s.scroll - by * 3 * s.line / WHEEL_DELTA as i32));
                 0
             }
             WM_VSCROLL => {

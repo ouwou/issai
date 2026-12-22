@@ -604,12 +604,18 @@ fn disk_space(prefix: &str) -> (u64, u64) {
 }
 
 /// Every indexed volume with its space, adding up all its files without keeping anything:
-/// also those cut off from the root mid-update, which still take room.
-pub fn drives(volumes: &[Arc<Shared>]) -> Vec<Drive> {
+/// also those cut off from the root mid-update, which still take room. Unless `all_sums`, only
+/// where Windows does not tell how much room there is.
+pub fn drives(volumes: &[Arc<Shared>], all_sums: bool) -> Vec<Drive> {
     let mut out = Vec::new();
     for volume in volumes {
-        let state = volume.state.read().unwrap();
+        let (capacity, free) = disk_space(&volume.prefix);
         let mut sum = Sum::default();
+        if capacity > 0 && !all_sums {
+            out.push(Drive { prefix: volume.prefix.clone(), capacity, free, sum });
+            continue;
+        }
+        let state = volume.state.read().unwrap();
         each_file(&state, |e, r| {
             let meta = state.meta(e);
             match meta.is_dir {
@@ -618,7 +624,6 @@ pub fn drives(volumes: &[Arc<Shared>]) -> Vec<Drive> {
             }
         });
         drop(state);
-        let (capacity, free) = disk_space(&volume.prefix);
         out.push(Drive { prefix: volume.prefix.clone(), capacity, free, sum });
     }
     out
@@ -871,6 +876,10 @@ pub fn matches(volumes: &[Arc<Shared>], text: &str, measure: Measure, limit: usi
     }
     let mut items = Vec::new();
     let mut total = Sum::default();
+    let mut count = 0;
+    let biggest_first = |a: &(String, Item), b: &(String, Item)| {
+        measure.of(&b.1.sum).cmp(&measure.of(&a.1.sum)).then_with(|| a.0.cmp(&b.0))
+    };
     for volume in volumes {
         let state = volume.state.read().unwrap();
         let view = [View { prefix: &volume.prefix, state: &state }];
@@ -879,9 +888,12 @@ pub fn matches(volumes: &[Arc<Shared>], text: &str, measure: Measure, limit: usi
             continue;
         }
         let totals = totals(volume, &state);
-        let folders: HashSet<u32> = hits.iter().filter(|&e| is_dir(&state, e)).map(|e| state.record_of(e)).collect();
+        let base = &state.base;
+        let folders: HashSet<u32> =
+            hits.iter(base).filter(|&e| is_dir(&state, e)).map(|e| state.record_of(e)).collect();
         let mut seen = HashSet::new();
-        for e in hits.iter() {
+        let mut found: Vec<(u64, u32)> = Vec::new();
+        for e in hits.iter(base) {
             let record = state.record_of(e);
             if record == ROOT_RECORD || !seen.insert(record) {
                 continue;
@@ -907,14 +919,23 @@ pub fn matches(volumes: &[Arc<Shared>], text: &str, measure: Measure, limit: usi
             let sum = if meta.is_dir { totals.of(record) } else { Sum::file(meta) };
             total.add(&sum);
             total.folders += meta.is_dir as u32;
-            let path = full_path(&volume.prefix, &state.path(e));
-            items
-                .push((path, Item { name: state.name(e).to_vec(), is_dir: meta.is_dir, modified: meta.modified, sum }));
+            found.push((measure.of(&sum), e));
         }
+        count += found.len();
+        // Only those that can end up in the list are worth their paths, which take far more room.
+        if limit < found.len() {
+            found.select_nth_unstable_by_key(limit, |&(size, e)| (std::cmp::Reverse(size), e));
+            found.truncate(limit);
+        }
+        items.extend(found.into_iter().map(|(_, e)| {
+            let meta = state.meta(e);
+            let sum = if meta.is_dir { totals.of(state.record_of(e)) } else { Sum::file(meta) };
+            let path = full_path(&volume.prefix, &state.path(e));
+            (path, Item { name: state.name(e).to_vec(), is_dir: meta.is_dir, modified: meta.modified, sum })
+        }));
+        items.sort_by(biggest_first);
+        items.truncate(limit);
     }
-    let count = items.len();
-    items.sort_by(|a, b| measure.of(&b.1.sum).cmp(&measure.of(&a.1.sum)).then_with(|| a.0.cmp(&b.0)));
-    items.truncate(limit);
     Matches { items, total, count, problem: None }
 }
 
@@ -1112,7 +1133,7 @@ mod tests {
         ])];
         let all = list(&v, "C:", Measure::Size, 9).unwrap();
         assert_eq!((all.sum.size, names(&all)), (1, vec!["g".to_string()]));
-        assert_eq!(drives(&v)[0].sum.files, 2);
+        assert_eq!(drives(&v, true)[0].sum.files, 2);
         let (_, nodes) = map(&v, "C:", Measure::Size, 1, 100).unwrap();
         assert_eq!(check_map(&nodes, Measure::Size), nodes.len());
     }

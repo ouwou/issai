@@ -67,7 +67,13 @@ impl Programs {
                     }
                     while let Some(path) = paths.get(next.fetch_add(1, Relaxed)) {
                         let [title, company] = described(path).unwrap_or_default();
-                        let program = Program { title, company, icon: icon_of(path) };
+                        let mut icon = icon_of(path);
+                        if icon < 0 && std::path::Path::new(path).exists() {
+                            // Windows fails at times when a lot goes on, and this is remembered.
+                            std::thread::sleep(OFTEN);
+                            icon = icon_of(path);
+                        }
+                        let program = Program { title, company, icon };
                         known.lock().unwrap().insert(path.clone(), Some(program.clone()));
                         let mut found = found.lock().unwrap();
                         found.0.push((path.clone(), program));

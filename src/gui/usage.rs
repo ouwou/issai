@@ -31,6 +31,8 @@ const TIMER: usize = 1;
 const TICK_MS: u32 = 1000;
 /// How long to wait for the service if it does not answer.
 const RETRY: Duration = Duration::from_secs(2);
+/// How long the problem of a command is shown at least.
+const SHOW_PROBLEM: Duration = Duration::from_secs(10);
 /// Keeps the service refreshing below this fraction of the time, if the window is in front or not.
 const REFRESH_COST: [u32; 2] = [20, 60];
 const MIN_REFRESH: Duration = Duration::from_secs(1);
@@ -181,6 +183,8 @@ struct Usage {
     soon: Cell<bool>,
     failed: Cell<bool>,
     problem: RefCell<String>,
+    /// Until when what went wrong with a command stays, which nothing that comes later corrects.
+    problem_until: Cell<Instant>,
     /// Fractions of the window: the tree's width, and the height above the map.
     split: Cell<(f64, f64)>,
     dragging: Cell<u8>,
@@ -382,6 +386,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) -> bool {
             soon: Cell::new(false),
             failed: Cell::new(false),
             problem: RefCell::default(),
+            problem_until: Cell::new(Instant::now()),
             split: Cell::new((0.66, 0.5)),
             dragging: Cell::new(0),
         };
@@ -761,14 +766,20 @@ impl Usage {
     /// Asks again for everything on screen, keeping what is open and selected.
     unsafe fn refresh(&self) {
         self.asking_anew();
+        // Also tells of the first drive, if there was none before.
+        self.fetcher.send(Job::Drives);
+        if Instant::now() >= self.problem_until.get() {
+            self.problem.borrow_mut().clear();
+        }
         let view = self.view.get();
         let measure = self.measure.get();
         let root = text(&self.root.borrow());
         if root.is_empty() {
             return;
         }
-        self.fetcher.send(Job::Drives);
-        for row in self.rows.borrow_mut().iter_mut().filter(|r| r.kind == Kind::Folder && r.expanded) {
+        // The first is always listed, for its totals and the map.
+        let folders = |r: &&mut Row| r.kind == Kind::Folder && (r.expanded || r.depth == 0);
+        for row in self.rows.borrow_mut().iter_mut().filter(folders) {
             row.loading = true;
             let job = Job::List { key: row.key, path: text(&row.path), measure, limit: row.limit };
             self.fetcher.send(job);
@@ -847,8 +858,9 @@ impl Usage {
                     }
                     self.show_status();
                 }
-                Event::Listed { key, listing } => {
+                Event::Listed { key, listing, elapsed } => {
                     self.failed.set(false);
+                    self.note_cost(elapsed);
                     self.listed(key, listing);
                 }
                 Event::Mapped { view, nodes, elapsed } => {
@@ -945,6 +957,7 @@ impl Usage {
             let listing = match listing {
                 Ok(l) => l,
                 Err(why) => {
+                    let (selected, top) = (self.selected_path(), self.top_path());
                     {
                         let mut rows = self.rows.borrow_mut();
                         rows[at].loading = false;
@@ -958,7 +971,7 @@ impl Usage {
                         look::say(self.notice, "There is nothing to show here", &why);
                     }
                     *self.problem.borrow_mut() = why;
-                    self.restructured();
+                    self.restructured_keeping(selected, top);
                     self.show_status();
                     return;
                 }
@@ -1082,6 +1095,9 @@ impl Usage {
     unsafe fn mapped(&self, nodes: Vec<Node>) {
         {
             let mut map = self.map.borrow_mut();
+            if map.nodes == nodes {
+                return;
+            }
             map.nodes = nodes;
             map.hover = None;
             map.width = 0;
@@ -1133,6 +1149,9 @@ impl Usage {
                     }
                 })
                 .collect();
+            if map.width != 0 && map.colors == colors {
+                return;
+            }
             map.colors = colors;
             map.width = 0;
         }
@@ -1149,6 +1168,7 @@ impl Usage {
         let measure = self.measure.get();
         let m = &mut *map;
         m.layout = Layout::new(&m.nodes, measure, width as f64, height as f64);
+        m.selected = self.selected_path().and_then(|p| self.node_of(m, &p)).filter(|&n| n > 0);
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         m.pixels.clear();
         m.pixels.resize(w * h, 0);
@@ -1261,10 +1281,7 @@ impl Usage {
         let path = self.selected_path();
         {
             let mut map = self.map.borrow_mut();
-            if map.layout.rects.len() != map.nodes.len() {
-                // Not laid out yet: done when painting.
-                map.selected = None;
-            }
+            // None if it is not laid out yet: then this is done when painting.
             let selected = path.and_then(|p| self.node_of(&map, &p)).filter(|&n| n > 0);
             map.selected = selected;
         }
@@ -1311,11 +1328,6 @@ impl Usage {
         }
     }
 
-    unsafe fn restructured(&self) {
-        let (selected, top) = (self.selected_path(), self.top_path());
-        unsafe { self.restructured_keeping(selected, top) };
-    }
-
     /// Rows came or went: shows them with the same row selected and at the top as before.
     unsafe fn restructured_keeping(&self, selected: Option<Vec<u8>>, top: Option<Vec<u8>>) {
         unsafe {
@@ -1328,6 +1340,13 @@ impl Usage {
             self.set_count();
             let fallback = self.selected().map(|i| i.min(self.rows.borrow().len().saturating_sub(1)));
             self.select_row(if selected.is_some() { now_selected.or(fallback) } else { fallback });
+            if selected.is_some() && now_selected.is_none() {
+                // The arrow keys go on from there, but it is not what was selected, and Delete
+                // must not take it for that.
+                let mut item: LVITEMW = std::mem::zeroed();
+                item.stateMask = LVIS_SELECTED;
+                SendMessageW(self.tree, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as LPARAM);
+            }
             if let Some(to) = now_top {
                 let mut r: RECT = std::mem::zeroed();
                 r.left = LVIR_BOUNDS as i32;
@@ -1735,6 +1754,10 @@ impl Usage {
             if self.failed.get() {
                 self.failed.set(false);
                 self.next_refresh.set(Instant::now() + RETRY);
+                // What is open stays so when only the service was started again.
+                if self.rows.borrow().first().is_some_and(|r| r.sum != Sum::default()) {
+                    return self.refresh();
+                }
                 self.problem.borrow_mut().clear();
                 self.fetcher.send(Job::Drives);
                 let root = self.root.borrow().clone();
@@ -1744,7 +1767,7 @@ impl Usage {
                 }
                 return;
             }
-            self.fetcher.send(Job::Stamp);
+            self.fetcher.send(Job::Stamp(text(&self.root.borrow())));
         }
     }
 
@@ -1830,6 +1853,7 @@ impl Usage {
                     && let Err(why) = m.run(self.window, id)
                 {
                     *self.problem.borrow_mut() = why.to_string();
+                    self.problem_until.set(Instant::now() + SHOW_PROBLEM);
                     self.show_status();
                 }
                 // Deleting and the like show up through the service shortly.
@@ -1849,6 +1873,7 @@ impl Usage {
             let outcome = explorer::Files::new(&[terminated(&path)]).and_then(|f| f.delete(self.window));
             if let Err(why) = outcome {
                 *self.problem.borrow_mut() = why.to_string();
+                self.problem_until.set(Instant::now() + SHOW_PROBLEM);
                 self.show_status();
             }
             self.refresh_soon();

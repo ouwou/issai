@@ -96,9 +96,13 @@ impl Config {
     pub fn save(&self) -> io::Result<()> {
         let dir = folder().ok_or_else(|| io::Error::other("no local application data folder"))?;
         fs::create_dir_all(&dir)?;
-        let temp = dir.join("gui.tmp");
-        fs::write(&temp, self.format())?;
-        fs::rename(temp, dir.join("gui.ini"))
+        let (file, temp, text) = (dir.join("gui.ini"), dir.join("gui.tmp"), self.format());
+        // This happens each time a window is closed, mostly with nothing new.
+        if fs::read_to_string(&file).is_ok_and(|before| before == text) {
+            return Ok(());
+        }
+        fs::write(&temp, text)?;
+        fs::rename(temp, file)
     }
 
     /// Anything missing or nonsensical keeps its default.

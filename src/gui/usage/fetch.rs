@@ -30,7 +30,8 @@ pub enum Job {
         measure: Measure,
         limit: u32,
     },
-    Stamp,
+    /// Of the drive that this path is on, or of all.
+    Stamp(String),
     /// Lets the service forget about us.
     Disconnect,
 }
@@ -40,6 +41,7 @@ pub enum Event {
     Listed {
         key: u64,
         listing: Result<Listing, String>,
+        elapsed: Duration,
     },
     Mapped {
         view: u64,
@@ -99,14 +101,14 @@ fn next(queue: &mut VecDeque<Job>, inbox: &Receiver<Job>) -> Option<Job> {
     queue.extend(inbox.try_iter());
     let last_map = queue.iter().rposition(|j| matches!(j, Job::Map { .. }));
     let last_types = queue.iter().rposition(|j| matches!(j, Job::Types { .. }));
-    let last_stamp = queue.iter().rposition(|j| matches!(j, Job::Stamp));
+    let last_stamp = queue.iter().rposition(|j| matches!(j, Job::Stamp(_)));
     let last_drives = queue.iter().rposition(|j| matches!(j, Job::Drives));
     let mut i = 0;
     queue.retain(|j| {
         let keep = match j {
             Job::Map { .. } => Some(i) == last_map,
             Job::Types { .. } => Some(i) == last_types,
-            Job::Stamp => Some(i) == last_stamp,
+            Job::Stamp(_) => Some(i) == last_stamp,
             Job::Drives => Some(i) == last_drives,
             _ => true,
         };
@@ -133,11 +135,13 @@ fn run(pipe: &str, client: &mut Option<Client>, job: Job) -> io::Result<Event> {
     let c = client.as_mut().expect("just connected");
     Ok(match job {
         Job::Drives => {
-            let (drives, indexing) = c.drives()?;
+            let (drives, indexing) = c.drives_by_room()?;
             Event::Drives(drives, indexing)
         }
         Job::List { key, path, measure, limit } => {
-            Event::Listed { key, listing: answer(c.list(&path, measure, limit))? }
+            let start = Instant::now();
+            let listing = answer(c.list(&path, measure, limit))?;
+            Event::Listed { key, listing, elapsed: start.elapsed() }
         }
         Job::Map { view, path, measure, min, limit } => {
             let start = Instant::now();
@@ -149,7 +153,7 @@ fn run(pipe: &str, client: &mut Option<Client>, job: Job) -> io::Result<Event> {
             let types = answer(c.types(&path, measure, limit))?;
             Event::Typed { view, types, elapsed: start.elapsed() }
         }
-        Job::Stamp => Event::Stamp(c.stamp()?),
+        Job::Stamp(path) => Event::Stamp(c.stamp_of(&path)?),
         Job::Disconnect => unreachable!("handled before"),
     })
 }
@@ -163,7 +167,8 @@ mod tests {
         let (send, inbox) = channel();
         let map = |view| Job::Map { view, path: String::new(), measure: Measure::Size, min: 0, limit: 1 };
         let list = |key| Job::List { key, path: String::new(), measure: Measure::Size, limit: 1 };
-        for job in [map(1), list(1), Job::Stamp, map(2), list(2), Job::Stamp, Job::Drives] {
+        for job in [map(1), list(1), Job::Stamp(String::new()), map(2), list(2), Job::Stamp(String::new()), Job::Drives]
+        {
             send.send(job).unwrap();
         }
         drop(send);
@@ -173,7 +178,7 @@ mod tests {
             order.push(match job {
                 Job::Map { view, .. } => format!("map{view}"),
                 Job::List { key, .. } => format!("list{key}"),
-                Job::Stamp => "stamp".into(),
+                Job::Stamp(_) => "stamp".into(),
                 Job::Drives => "drives".into(),
                 _ => "other".into(),
             });

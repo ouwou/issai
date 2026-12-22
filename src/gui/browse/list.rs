@@ -1,6 +1,6 @@
 //! The list of files: what it shows, how it is drawn, and what can be done with what is selected.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::Instant;
@@ -139,6 +139,9 @@ impl Browser {
                 self.pictures.restart(self.generation.get());
                 self.cache.borrow_mut().pending.clear();
                 self.ahead.set(0);
+                if !mode.is_big() {
+                    self.forget_pictures();
+                }
                 if let Some(f) = self.focused() {
                     SendMessageW(self.list, LVM_ENSUREVISIBLE, f, 0);
                 }
@@ -161,7 +164,7 @@ impl Browser {
         }
     }
 
-    fn row_path(&self, row: usize) -> Option<Vec<u16>> {
+    pub(super) fn row_path(&self, row: usize) -> Option<Vec<u16>> {
         let listed = self.listed.borrow().folder().map(<[u16]>::to_vec).unwrap_or_default();
         self.entry(row, |e| e.path(&listed))
     }
@@ -194,10 +197,6 @@ impl Browser {
         out
     }
 
-    pub(super) fn selected_names(&self) -> Vec<Box<[u16]>> {
-        self.selected_rows().into_iter().filter_map(|r| self.entry(r, |e| e.name.clone())).collect()
-    }
-
     pub(super) fn focused_name(&self) -> Option<Box<[u16]>> {
         self.focused().and_then(|r| self.entry(r, |e| e.name.clone()))
     }
@@ -227,11 +226,7 @@ impl Browser {
     /// Shows the entries, filtered by what is typed, keeping what was selected.
     pub(super) unsafe fn show_rows(&self, keep: bool) {
         unsafe {
-            let restore = self.restore.borrow_mut().take().unwrap_or_else(|| Restore {
-                selected: self.selected_names(),
-                focused: self.focused_name(),
-                top: None,
-            });
+            let restore = self.restore.borrow_mut().take().unwrap_or_else(|| self.selection());
             let rows: Vec<u32> = {
                 let filter = self.filter.borrow();
                 let searching = self.searching.get();
@@ -249,20 +244,25 @@ impl Browser {
             let flags = if keep { LVSICF_NOSCROLL } else { 0 };
             SendMessageW(self.list, LVM_SETITEMCOUNT, count, flags as LPARAM);
             self.set_state(-1, LVIS_SELECTED | LVIS_FOCUSED, false);
-            let by_name: HashMap<Box<[u16]>, usize> = {
-                let wanted: std::collections::HashSet<&Box<[u16]>> =
-                    restore.selected.iter().chain(restore.focused.iter()).collect();
+            // The index and the folder may not agree on capitals.
+            let key = |p: &[u16]| text(p).to_lowercase();
+            let by_path: HashMap<String, usize> = {
+                let wanted: HashSet<String> =
+                    restore.selected.iter().chain(restore.focused.iter()).map(|p| key(p)).collect();
+                // Most rows can be told apart by the name alone. Drives have none.
+                let names: HashSet<&str> = wanted.iter().map(|p| p.rsplit('\\').next().unwrap_or(p)).collect();
                 let rows = if wanted.is_empty() { 0 } else { count };
                 (0..rows)
-                    .filter_map(|r| self.entry(r, |e| wanted.contains(&e.name).then(|| (e.name.clone(), r))).flatten())
+                    .filter(|&r| self.entry(r, |e| names.contains(&*key(&e.name)) || names.contains("")) == Some(true))
+                    .filter_map(|r| self.row_path(r).map(|p| (key(&p), r)).filter(|(p, _)| wanted.contains(p)))
                     .collect()
             };
-            for name in &restore.selected {
-                if let Some(&r) = by_name.get(name) {
+            for path in &restore.selected {
+                if let Some(&r) = by_path.get(&key(path)) {
                     self.set_state(r as isize, LVIS_SELECTED, true);
                 }
             }
-            let focus = restore.focused.as_ref().and_then(|n| by_name.get(n).copied());
+            let focus = restore.focused.as_ref().and_then(|p| by_path.get(&key(p)).copied());
             match focus {
                 Some(r) => {
                     self.set_state(r as isize, LVIS_FOCUSED, true);
@@ -306,8 +306,7 @@ impl Browser {
 
     pub(super) unsafe fn resort(&self) {
         unsafe {
-            *self.restore.borrow_mut() =
-                Some(Restore { selected: self.selected_names(), focused: self.focused_name(), top: None });
+            *self.restore.borrow_mut() = Some(self.selection());
             let listed = self.listed.borrow().folder().map(<[u16]>::to_vec).unwrap_or_default();
             self.sort_entries(&mut self.entries.borrow_mut(), &listed);
             self.sort_entries(&mut self.found.borrow_mut(), &listed);
@@ -323,8 +322,7 @@ impl Browser {
     /// than following a row that moves.
     pub(super) unsafe fn resort_in_place(&self) {
         unsafe {
-            *self.restore.borrow_mut() =
-                Some(Restore { selected: self.selected_names(), focused: self.focused_name(), top: self.top_index() });
+            *self.restore.borrow_mut() = Some(Restore { top: self.top_index(), ..self.selection() });
             let listed = self.listed.borrow().folder().map(<[u16]>::to_vec).unwrap_or_default();
             self.sort_entries(&mut self.entries.borrow_mut(), &listed);
             self.sort_entries(&mut self.found.borrow_mut(), &listed);
@@ -825,17 +823,24 @@ impl Browser {
                     let rows = self.selected_rows();
                     let after = rows.last().map(|&r| r + 1).filter(|&r| r < self.rows.borrow().len());
                     let next = after.or_else(|| rows.first().and_then(|&r| r.checked_sub(1)));
-                    let focus = next.and_then(|r| self.entry(r, |e| e.name.clone()));
-                    *self.restore.borrow_mut() = Some(Restore {
-                        selected: focus.iter().cloned().collect(),
-                        focused: focus,
-                        top: self.top_index(),
-                    });
+                    let focus = next.and_then(|r| self.row_path(r));
+                    let restore =
+                        Restore { selected: focus.iter().cloned().collect(), focused: focus, top: self.top_index() };
+                    *self.after_delete.borrow_mut() = Some((self.selected_paths(), restore));
                     let for_good = id == C_DELETE_FOR_GOOD;
+                    let (post, generation) = (poster(self.window), self.generation.get());
                     self.ops.run(move |owner| {
-                        if let Ok(f) = explorer::Files::new(&paths) {
-                            let _ = if for_good { f.delete_for_good(owner) } else { f.delete(owner) };
+                        match explorer::Files::new(&paths) {
+                            Ok(f) => _ = if for_good { f.delete_for_good(owner) } else { f.delete(owner) },
+                            Err(e) => {
+                                let what = text(paths[0].strip_suffix(&[0]).unwrap_or(&paths[0]));
+                                let message = z(&wide(&format!("{what}\n\nThis cannot be deleted: {e}")));
+                                let title = z(&wide("Delete"));
+                                MessageBoxW(owner, message.as_ptr(), title.as_ptr(), MB_ICONERROR);
+                            }
                         }
+                        // Only the folder itself is watched, and not what is below it.
+                        post(Event::Changed { generation });
                     });
                 }
                 C_RENAME => {
@@ -939,7 +944,7 @@ impl Browser {
             }
             match explorer::rename(self.window, &z(&path), &z(&wide(name))) {
                 Ok(true) => {
-                    let new: Box<[u16]> = wide(name).into();
+                    let new = join(&listing::parent(&path).unwrap_or_default(), &wide(name));
                     *self.restore.borrow_mut() =
                         Some(Restore { selected: vec![new.clone()], focused: Some(new), top: self.top_index() });
                     self.reload();
@@ -1180,6 +1185,8 @@ impl Browser {
             let mut k = k.borrow_mut();
             if k.len() > MAX_KNOWN {
                 k.clear();
+                // Those on screen are asked for again.
+                self.details_urgent.borrow_mut().clear();
             }
             let known = k.entry(path).or_default();
             if known.modified != done.modified {
@@ -1467,7 +1474,8 @@ unsafe fn shortcut_folder(path: &[u16]) -> Option<Vec<u16>> {
         }
         let end = buf.iter().position(|&c| c == 0)?;
         let target = buf[..end].to_vec();
-        let attributes = GetFileAttributesW(z(&target).as_ptr());
+        let path = z(&target);
+        let attributes = super::in_time(&target, move || GetFileAttributesW(path.as_ptr()))?;
         (attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
             .then(|| listing::normalize(&text(&target)))
             .flatten()
@@ -1503,10 +1511,10 @@ impl ops::Place for DropPlace {
                 }
             }
             b.drop_row.set(row_hit);
-            for row in [before, row_hit].into_iter().flatten() {
-                SendMessageW(b.list, LVM_REDRAWITEMS, row, row as LPARAM);
-            }
             if before != row_hit {
+                for row in [before, row_hit].into_iter().flatten() {
+                    SendMessageW(b.list, LVM_REDRAWITEMS, row, row as LPARAM);
+                }
                 UpdateWindow(b.list);
             }
             target.map(|t| z(&t))

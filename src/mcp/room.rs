@@ -439,7 +439,8 @@ fn by_type(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<St
 
 fn of_matches(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<String, String> {
     let (limit, measure) = (items_argument(arguments)?, measure_argument(arguments)?);
-    let query = path_argument(arguments, "query").ok_or("query is missing")?;
+    let query = arguments.get("query").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty());
+    let query = super::expand_search(query.ok_or("query is missing")?);
     let query = super::without_drives(&query, hidden);
     let m = server.with_client(|c| c.matches(&query, measure, limit)).map_err(connection)?;
     if let Some(problem) = m.problem {
@@ -759,9 +760,8 @@ fn probe(server: &mut Server, probe: &Probe, drive: Option<char>, hidden: &[char
             let mut kept: Vec<String> = Vec::new();
             for folder in folders {
                 let inside = kept.iter().any(|k| {
-                    folder.len() > k.len()
-                        && folder[..k.len()].eq_ignore_ascii_case(k)
-                        && folder[k.len()..].starts_with('\\')
+                    let head = folder.get(..k.len()).filter(|head| head.eq_ignore_ascii_case(k));
+                    head.is_some() && folder[k.len()..].starts_with('\\')
                 });
                 if !inside {
                     kept.push(folder);

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::bits::{Bits, Ranked};
 use crate::column::{Column, Plain};
-use crate::index::{Index, Meta};
+use crate::index::{FIRST_OF_NAME, Index, Meta};
 use crate::mapped::MappedFile;
 use crate::names::Names;
 use crate::state::{Added, Overlay, State};
@@ -186,11 +186,12 @@ impl Store {
 
 pub fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let temp = path.with_extension("tmp");
-    let mut f = File::create(&temp)?;
-    write(&mut f)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&temp, path)
+    let written = File::create(&temp).and_then(|mut f| {
+        write(&mut f)?;
+        f.sync_all()
+    });
+    // What was written so far would fill up a disk that is full already.
+    written.and_then(|_| fs::rename(&temp, path)).inspect_err(|_| drop(fs::remove_file(&temp)))
 }
 
 fn write_base(f: &mut File, serial: u64, generation: u64, ix: &Index, position: Position) -> io::Result<()> {
@@ -290,6 +291,10 @@ fn read_base(path: &Path, map: bool) -> io::Result<(Index, u64, u64, Position)> 
         },
         stats: Default::default(),
     };
+    // Versions before 0.8.3 could count a name that no file has, which shifts all that follow it.
+    if index.order.iter().filter(|&e| e & FIRST_OF_NAME != 0).count() != index.names.count {
+        return Err(bad("names without files"));
+    }
     Ok((index, w[1], w[2], Position { journal: w[3], usn: w[4] as i64 }))
 }
 

@@ -472,6 +472,24 @@ mod tests {
     }
 
     #[test]
+    fn ignores_names_of_files_that_are_not_there() {
+        let ghost = |name: &str| record(1, 999 | 3 << 48, &[file_name(5, &utf16(name), 3)]);
+        let ix = build(
+            100,
+            vec![
+                record(1, 0, &[file_name(5, &utf16("b"), 3)]),
+                ghost("a"),
+                ghost("b"),
+                record(1, 0, &[file_name(5, &utf16("c"), 3)]),
+                ghost("d"),
+            ],
+        );
+        assert_eq!(rows(&ix), [(100, 5, "b".into(), 0, false), (103, 5, "c".into(), 0, false)]);
+        let groups: Vec<(usize, u32)> = (0..ix.names.len() as u32).map(|n| (ix.order_start(n), n)).collect();
+        assert_eq!((groups, ix.order.len()), (vec![(0, 0), (1, 1)], 2));
+    }
+
+    #[test]
     fn counts_what_files_take_on_disk() {
         let data = |size: u64, allocated: u64, named: bool| {
             let mut a = non_resident(ATTR_DATA, 0, size, &[0x11, 1, 2, 0]);

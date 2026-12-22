@@ -287,6 +287,8 @@ unsafe fn any_size(parent: Raw, item: Item) -> Option<u64> {
             let sorted = sorted.as_mut()?;
             let known = sorted.sizes.get(&id).copied();
             if known.is_some() {
+                // Sorting many takes a while, and must not lose them halfway.
+                sorted.used = Instant::now();
                 return known;
             }
         }

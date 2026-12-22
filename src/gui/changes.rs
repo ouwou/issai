@@ -156,10 +156,10 @@ pub fn open(pipe: &str, path: Option<&str>, dev: bool, offscreen: bool) {
             return;
         }
         with(|w| {
-            if let Some(path) = path {
-                w.go_to(path.to_string());
+            match path {
+                Some(path) => w.go_to(path.to_string()),
+                None => w.refresh(),
             }
-            w.refresh();
             SetTimer(w.window, TIMER, REFRESH_MS, None);
             if offscreen || side::host().is_some() {
                 ShowWindow(w.window, SW_SHOWNOACTIVATE);

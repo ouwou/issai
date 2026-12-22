@@ -31,6 +31,10 @@ fn packages() -> HashMap<String, Package> {
     let read = |full: String| {
         let key = Key::open(Root::User, &format!(r"{top}\{full}")).ok()?;
         let folder = key.text("PackageRootFolder")?;
+        // Languages and pictures of others.
+        if full.contains("_split.") || full.contains("_~_") {
+            return None;
+        }
         let name = key.text("DisplayName").map(|n| localized(&n)).unwrap_or_default();
         Some((family(&full)?, Package { name, folder }))
     };

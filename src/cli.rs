@@ -384,18 +384,20 @@ fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
     let found = client.search_sorted(&f.text, f.sort, f.descending, &[])?;
     let wanted = f.limit.map_or(found.count, |l| l.min(found.count));
     let mut rows = Vec::new();
-    while (rows.len() as u64) < wanted {
-        let count = (wanted - rows.len() as u64).min(PAGE) as u32;
-        let page = client.rows(rows.len() as u64, count)?;
+    let mut shown = 0;
+    while shown < wanted {
+        let page = client.rows(shown, (wanted - shown).min(PAGE) as u32)?;
         if page.is_empty() {
             break;
         }
-        if !f.json {
-            for row in &page {
-                writeln!(out, "{}", row_line(row))?;
-            }
+        shown += page.len() as u64;
+        if f.json {
+            rows.extend(page);
+            continue;
         }
-        rows.extend(page);
+        for row in &page {
+            writeln!(out, "{}", row_line(row))?;
+        }
     }
     if f.json {
         writeln!(out, "{}", json_report(f, &found, &rows).compact())?;
@@ -407,7 +409,7 @@ fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
     if !found.indexing.is_empty() {
         writeln!(out, "Not searched yet, because they are still being indexed: {}", found.indexing.trim())?;
     }
-    let more = (f.limit.is_some() && (rows.len() as u64) < found.count).then_some(" More with --limit N or --all.");
+    let more = (f.limit.is_some() && shown < found.count).then_some(" More with --limit N or --all.");
     writeln!(out, "{}{}", summary(found.count, rows.len() as u64, found.seconds), more.unwrap_or(""))?;
     Ok(found.problem.is_none())
 }
@@ -575,9 +577,15 @@ impl Space {
                 _ => words.push(arg),
             }
         }
-        o.path = words.join(" ");
+        o.path = path_of(&words);
         Ok(o)
     }
+}
+
+/// A path from the words of a command. Windows takes the end of "C:\\Some folder\\" for a quote that
+/// is part of the path, which none ever is.
+fn path_of(words: &[&str]) -> String {
+    words.join(" ").trim_end_matches('"').to_string()
 }
 
 /// Prints what takes room.
@@ -657,7 +665,7 @@ fn changes(args: &[String]) -> ExitCode {
     if from >= to {
         return wrong("--until has to be later than --since");
     }
-    let path = words.join(" ");
+    let path = path_of(&words);
     let report = Client::connect(&pipe).and_then(|mut c| c.history(&path, from, to, limit));
     let written = report.and_then(|r| io::stdout().write_all(r.describe(&path, from, to, now, offset).as_bytes()));
     // Such as when only the first lines were wanted.

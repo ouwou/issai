@@ -277,8 +277,12 @@ pub enum Program {
 impl Program {
     fn write(&self, target: &Path) -> io::Result<()> {
         match self {
-            // Installed already, and this is the installed one.
-            Program::File(source) if source == target => Ok(()),
+            // Installed already, and this is the installed one, however its path was typed.
+            Program::File(source)
+                if fs::canonicalize(target).is_ok_and(|t| fs::canonicalize(source).is_ok_and(|s| s == t)) =>
+            {
+                Ok(())
+            }
             Program::File(source) => fs::copy(source, target).map(|_| ()),
             Program::Bytes(bytes) => fs::write(target, bytes),
         }

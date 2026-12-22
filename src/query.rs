@@ -12,6 +12,7 @@ use crate::regex::Regex;
 
 const MAX_LEAVES: usize = 64;
 const MAX_DEPTH: usize = 32;
+const MAX_CHOICES: usize = 64;
 /// More alternatives than this are faster to check one name at a time.
 const MAX_ANCHORS: usize = 4;
 
@@ -377,7 +378,10 @@ impl Leaf {
                     Some(dot) => &name[dot + 1..],
                     None => b"",
                 };
-                list.iter().any(|e| same_folded(e, ext)).into()
+                match ext.is_ascii() {
+                    true => list.iter().any(|e| e.eq_ignore_ascii_case(ext)).into(),
+                    false => list.iter().any(|e| same_folded(e, ext)).into(),
+                }
             }
             Leaf::Path(p) if p.split.is_none() && p.whole.is_in(name) => Yes,
             Leaf::Path(p) if p.split.is_none() && p.whole.len == 0 => Yes,
@@ -576,7 +580,7 @@ impl Parser<'_> {
             self.rest = self.rest.strip_prefix('>').unwrap_or(self.rest);
             inner
         } else {
-            let word = self.word();
+            let word = self.word(depth > 0);
             self.leaf(&word.0, word.1, Modifiers::default())?
         };
         Ok(match expr {
@@ -586,7 +590,7 @@ impl Parser<'_> {
     }
 
     /// The next word without its quotes, and where its quoted part began.
-    fn word(&mut self) -> (String, Option<usize>) {
+    fn word(&mut self, in_brackets: bool) -> (String, Option<usize>) {
         let (mut out, mut quoted, mut first_quote) = (String::new(), false, None);
         let mut end = self.rest.len();
         for (i, c) in self.rest.char_indices() {
@@ -598,6 +602,11 @@ impl Parser<'_> {
                 _ if quoted => out.push(c),
                 // Comparisons such as size:>1mb, as opposed to brackets.
                 '<' | '>' if out.ends_with(':') => out.push(c),
+                // One after a regular expression closes the bracket that this is in.
+                '>' if in_brackets && is_regex(&out) && ends_word(&self.rest[i + 1..]) => {
+                    end = i;
+                    break;
+                }
                 // Regular expressions have their own use for these.
                 '|' | '<' | '>' if is_regex(&out) => out.push(c),
                 c if c.is_whitespace() || "|<>".contains(c) => {
@@ -617,24 +626,35 @@ impl Parser<'_> {
             return Err("the search is too long".into());
         }
         let colon = word.find(':').filter(|&i| quote.is_none_or(|q| i < q));
-        let Some(colon) = colon else { return Ok(self.text(word, m)) };
+        let Some(colon) = colon else { return self.text(word, m) };
         let (function, value) = (word[..colon].to_lowercase(), &word[colon + 1..]);
         let inner_quote = quote.map(|q| q.saturating_sub(colon + 1));
         let one = |l| Ok(Some(Expr::Leaf(l)));
         let drive = function.len() == 1 && function.as_bytes()[0].is_ascii_alphabetic();
         if drive && (value.is_empty() || value.starts_with(['\\', '/'])) {
             m.path = true;
-            return Ok(self.text(word, m));
+            return self.text(word, m);
+        }
+        if value.starts_with('<') && !is_range(&function) && !is_regex(word) {
+            return Err(format!("brackets cannot follow {function}:, only go around it: <{function}:a|{function}:b>"));
         }
         match function.as_str() {
             "ext" => {
-                let list: Vec<Vec<u8>> = value
+                // Several may be written as in *.{jpg,png}.
+                let several = value.trim().trim_start_matches("*.").trim_start_matches('{').trim_end_matches('}');
+                let list = several
                     .split([';', ','])
                     .map(|e| e.trim().trim_start_matches("*.").trim_start_matches('.'))
-                    .filter(|e| !e.is_empty())
-                    .map(|e| e.chars().map(fold::fold).collect::<String>().into_bytes())
-                    .collect();
-                if list.is_empty() { Ok(None) } else { one(Leaf::Extension(list)) }
+                    .filter(|e| !e.is_empty());
+                // Only what follows the last dot is an extension, so tar.gz is the end of a name.
+                let (ends, list): (Vec<&str>, Vec<&str>) = list.partition(|e| e.contains('.'));
+                let mut any: Vec<Expr> =
+                    ends.iter().map(|e| Expr::Leaf(Leaf::Glob(Glob::new(&format!("*.{e}"), false)))).collect();
+                if !list.is_empty() {
+                    let folded = list.iter().map(|e| e.chars().map(fold::fold).collect::<String>().into_bytes());
+                    any.push(Expr::Leaf(Leaf::Extension(folded.collect())));
+                }
+                Ok(group(any, Expr::Or))
             }
             "noext" => self.with(Leaf::Extension(vec![Vec::new()]), value, inner_quote, m),
             "audio" => self.with(extensions(AUDIO), value, inner_quote, m),
@@ -662,7 +682,7 @@ impl Parser<'_> {
             }
             "parent" | "infolder" => self.parent(value),
             "in" | "under" | "within" => match folder_text(value)? {
-                Some(folder) => Ok(self.text(&folder, Modifiers { path: true, ..m })),
+                Some(folder) => self.text(&folder, Modifiers { path: true, ..m }),
                 None => Ok(None),
             },
             "dc" | "created" | "datecreated" | "da" | "accessed" | "dateaccessed" => {
@@ -705,13 +725,15 @@ impl Parser<'_> {
         Ok(Some(Expr::Leaf(Leaf::Path(PathTerm { whole: Term::new("\0", false), split, id }))))
     }
 
-    fn text(&mut self, text: &str, m: Modifiers) -> Option<Expr> {
+    fn text(&mut self, text: &str, m: Modifiers) -> Result<Option<Expr>, String> {
+        let any: Vec<Expr> = braces(text)?.iter().filter_map(|t| self.plain_text(t, m)).collect();
+        Ok(group(any, Expr::Or))
+    }
+
+    /// Without choices in braces.
+    fn plain_text(&mut self, text: &str, m: Modifiers) -> Option<Expr> {
         if text.is_empty() {
             return None;
-        }
-        if let Some(choices) = braces(text) {
-            let any: Vec<Expr> = choices.iter().filter_map(|t| self.text(t, m)).collect();
-            return group(any, Expr::Or);
         }
         let text = text.replace('/', "\\");
         let is_path = m.path || text.contains('\\');
@@ -785,6 +807,16 @@ fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     rest.starts_with(char::is_whitespace).then_some(rest)
 }
 
+/// Whether a word ends before this text.
+fn ends_word(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || "|>".contains(c))
+}
+
+/// Whether what follows the function may be compared, as in `size:<1mb`.
+fn is_range(function: &str) -> bool {
+    ["size", "dm", "datemodified", "modified", "date", "mtime"].contains(&function)
+}
+
 /// Whether a word being read is a regular expression.
 fn is_regex(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
@@ -813,27 +845,26 @@ fn folder_text(value: &str) -> Result<Option<String>, String> {
     Ok(Some(folder))
 }
 
-/// The texts that `a{b,c}d` stands for, as in shells. `None` without such braces, or with
-/// too many choices.
-fn braces(text: &str) -> Option<Vec<String>> {
+/// The texts that `a{b,c}d` stands for, as in shells: only the one without such braces.
+fn braces(text: &str) -> Result<Vec<String>, String> {
+    let mut texts = vec![text.to_string()];
+    while let Some(at) = texts.iter().position(|t| choices(t).is_some()) {
+        let more = choices(&texts[at]).expect("it has some");
+        texts.splice(at..=at, more);
+        if texts.len() > MAX_CHOICES {
+            return Err(format!("more than {MAX_CHOICES} combinations of what is in {{ }}"));
+        }
+    }
+    Ok(texts)
+}
+
+/// With each choice of the first braces.
+fn choices(text: &str) -> Option<Vec<String>> {
     let open = text.find('{')?;
     let close = open + text[open..].find('}')?;
     let inside = &text[open + 1..close];
-    if !inside.contains(',') {
-        return None;
-    }
-    let mut out = Vec::new();
-    for choice in inside.split(',') {
-        let one = format!("{}{choice}{}", &text[..open], &text[close + 1..]);
-        match braces(&one) {
-            Some(more) => out.extend(more),
-            None => out.push(one),
-        }
-        if out.len() > 32 {
-            return None;
-        }
-    }
-    Some(out)
+    let with = |choice| format!("{}{choice}{}", &text[..open], &text[close + 1..]);
+    inside.contains(',').then(|| inside.split(',').take(MAX_CHOICES + 1).map(with).collect())
 }
 
 fn group(mut all: Vec<Expr>, wrap: fn(Vec<Expr>) -> Expr) -> Option<Expr> {
@@ -1323,6 +1354,27 @@ mod tests {
         assert!(query(&"<".repeat(5000)).problem.is_some());
         assert!(query(&"a ".repeat(500)).problem.is_some());
         assert!(query(&"!".repeat(5001)).problem.is_none());
+    }
+
+    #[test]
+    fn short_searches_are_quick_to_read() {
+        let started = std::time::Instant::now();
+        assert!(query(&"{a,b}".repeat(40)).problem.is_some());
+        assert!(query(&format!("{{{}}}", "a,".repeat(500))).problem.is_some());
+        assert!(query(&format!("regex:{}{}{}", "(".repeat(20), "x{0}", "){1000}".repeat(20))).problem.is_none());
+        assert!(query(&format!("regex:a{}", "?".repeat(20_000))).problem.is_some());
+        assert!(started.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn brackets_around_functions() {
+        let songs = hits("song");
+        assert_eq!(hits("<regex:^song>"), songs);
+        assert_eq!(hits("<regex:^song|nothing>"), songs);
+        assert_eq!(hits("ext:{mp3,nothing}"), hits("ext:mp3"));
+        assert_eq!(hits("ext:*.{mp3,nothing}"), hits("ext:mp3"));
+        assert_eq!(hits("size:<1mb"), hits("<size:<1mb>"));
+        assert!(query("ext:<mp3|txt>").problem.is_some());
     }
 
     #[test]

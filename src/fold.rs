@@ -66,8 +66,15 @@ pub fn sort_prefix(b: &[u8]) -> u64 {
     let mut used = 0;
     for code in folded(b) {
         let mut buf = [0u8; 4];
-        let Some(c) = char::from_u32(code) else { break };
-        for &x in c.encode_utf8(&mut buf).as_bytes() {
+        let bytes = match char::from_u32(code) {
+            Some(c) => c.encode_utf8(&mut buf).as_bytes(),
+            // Half a character, which names may hold: the same way, so that it stays in order.
+            None => {
+                buf = [0xE0 | (code >> 12) as u8, 0x80 | (code >> 6 & 0x3F) as u8, 0x80 | (code & 0x3F) as u8, 0];
+                &buf[..3]
+            }
+        };
+        for &x in bytes {
             if used == 8 {
                 return u64::from_be_bytes(key);
             }
@@ -110,9 +117,11 @@ mod tests {
             "~",
             "Ünïcode",
         ];
-        for a in names {
-            for b in names {
-                let (a, b) = (a.as_bytes(), b.as_bytes());
+        // Also with half a character.
+        let halves: [&[u8]; 3] = [b"a\xED\xA0\x80", b"a\xED\xA0\x80b", b"\xED\xB0\x80"];
+        let names: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).chain(halves).collect();
+        for &a in &names {
+            for &b in &names {
                 let prefix = sort_prefix(a).cmp(&sort_prefix(b));
                 if prefix != Ordering::Equal {
                     assert_eq!(prefix, compare(a, b), "{a:?} {b:?}");

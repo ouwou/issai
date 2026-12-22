@@ -2,7 +2,7 @@
 //! folder, read when first opened.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::*;
@@ -17,10 +17,14 @@ use super::listing::{self, Entry, join, text, wide, z};
 use super::{Browser, C_OPEN, C_OPEN_NEW_WINDOW, Event, How, Location, MAIN, open, places, poster, service};
 
 struct Node {
+    /// 0 once it is no longer in the tree.
     item: HTREEITEM,
     location: Option<Location>,
+    parent: Option<usize>,
     /// Its folders were asked for.
     filled: bool,
+    /// They are there.
+    has_children: bool,
 }
 
 #[derive(Default)]
@@ -46,9 +50,8 @@ impl Tree {
     unsafe fn insert(
         &self,
         b: &Browser,
-        parent: HTREEITEM,
-        label: &[u16],
-        icon: i32,
+        (parent, after): (Option<usize>, HTREEITEM),
+        (label, icon): (&[u16], i32),
         location: Option<Location>,
         children: bool,
     ) -> usize {
@@ -56,8 +59,8 @@ impl Tree {
             let index = self.nodes.borrow().len();
             let mut label = z(label);
             let mut insert: TVINSERTSTRUCTW = std::mem::zeroed();
-            insert.hParent = parent;
-            insert.hInsertAfter = TVI_LAST;
+            insert.hParent = parent.map_or(TVI_ROOT, |n| self.nodes.borrow()[n].item);
+            insert.hInsertAfter = after;
             insert.Anonymous.item = TVITEMW {
                 mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_CHILDREN,
                 hItem: 0,
@@ -77,7 +80,7 @@ impl Tree {
             if location == Some(Location::Computer) {
                 self.computer.set(index);
             }
-            self.nodes.borrow_mut().push(Node { item, location, filled: false });
+            self.nodes.borrow_mut().push(Node { item, location, parent, filled: false, has_children: false });
             index
         }
     }
@@ -85,7 +88,7 @@ impl Tree {
     pub fn fill(&self, b: &Browser) {
         unsafe {
             let quick_icon = places::shell_icon(places::QUICK_ACCESS);
-            let quick = self.insert(b, TVI_ROOT, &wide("Quick access"), quick_icon, None, true);
+            let quick = self.insert(b, (None, TVI_LAST), (&wide("Quick access"), quick_icon), None, true);
             let quick_item = self.nodes.borrow()[quick].item;
             self.quick.set(quick);
             // As last read; read again at once, and whenever it changes.
@@ -96,12 +99,13 @@ impl Tree {
                     .collect()
             });
             self.set_quick_access(b, &known);
-            let computer = self.insert(b, TVI_ROOT, &wide("This PC"), b.computer_icon, Some(Location::Computer), true);
+            let location = Some(Location::Computer);
+            let computer = self.insert(b, (None, TVI_LAST), (&wide("This PC"), b.computer_icon), location, true);
             let computer_item = self.nodes.borrow()[computer].item;
             for root in places::drive_letters() {
                 let label = root[..2].to_vec();
-                let n =
-                    self.insert(b, computer_item, &label, places::folder_icon(), Some(Location::Folder(root)), true);
+                let location = Some(Location::Folder(root));
+                let n = self.insert(b, (Some(computer), TVI_LAST), (&label, places::folder_icon()), location, true);
                 self.drive_nodes.borrow_mut().push(n);
             }
             self.nodes.borrow_mut()[computer].filled = true;
@@ -125,14 +129,12 @@ impl Tree {
     fn set_quick_access(&self, b: &Browser, folders: &[places::Pinned]) {
         unsafe {
             for n in self.quick_nodes.borrow_mut().drain(..) {
-                let item = self.nodes.borrow()[n].item;
-                SendMessageW(b.tree, TVM_DELETEITEM, 0, item as LPARAM);
-                self.nodes.borrow_mut()[n].location = None;
+                self.remove(b, n);
             }
             let quick_item = self.nodes.borrow()[self.quick.get()].item;
             for f in folders {
                 let location = Some(Location::Folder(f.path.clone()));
-                let n = self.insert(b, quick_item, &f.name, f.icon, location, true);
+                let n = self.insert(b, (Some(self.quick.get()), TVI_LAST), (&f.name, f.icon), location, true);
                 // These are shortcuts: the same folders show elsewhere in the tree with their place.
                 let path = key(&f.path);
                 if self.by_path.borrow().get(&path) == Some(&n) {
@@ -148,7 +150,6 @@ impl Tree {
     /// The drives with their names, once known; also when one came or went.
     pub fn drives(&self, b: &Browser, drives: &[places::Drive]) {
         unsafe {
-            let computer_item = self.nodes.borrow()[self.computer.get()].item;
             let existing: Vec<(usize, Vec<u16>)> = self
                 .drive_nodes
                 .borrow()
@@ -159,23 +160,28 @@ impl Tree {
                 })
                 .collect();
             let same = existing.len() == drives.len() && existing.iter().zip(drives).all(|((_, p), d)| *p == d.root);
-            if !same {
-                for (n, p) in &existing {
-                    let item = self.nodes.borrow()[*n].item;
-                    SendMessageW(b.tree, TVM_DELETEITEM, 0, item as LPARAM);
-                    self.nodes.borrow_mut()[*n].location = None;
-                    self.by_path.borrow_mut().remove(&key(p));
-                }
-                self.drive_nodes.borrow_mut().clear();
-                for d in drives {
-                    let location = Some(Location::Folder(d.root.clone()));
-                    let n = self.insert(b, computer_item, &d.label, d.icon, location, true);
-                    self.drive_nodes.borrow_mut().push(n);
-                }
-                return;
+            // The others stay as they are, with what is open in them.
+            for (n, _) in existing.iter().filter(|(_, p)| !drives.iter().any(|d| d.root == *p)) {
+                self.remove(b, *n);
             }
-            for ((n, _), d) in existing.iter().zip(drives) {
-                let item = self.nodes.borrow()[*n].item;
+            let mut nodes = Vec::new();
+            let mut after = TVI_FIRST;
+            for d in drives {
+                let known = existing.iter().find(|(_, p)| *p == d.root).map(|(n, _)| *n);
+                let n = known.unwrap_or_else(|| {
+                    let location = Some(Location::Folder(d.root.clone()));
+                    self.insert(b, (Some(self.computer.get()), after), (&d.label, d.icon), location, true)
+                });
+                nodes.push(n);
+                after = self.nodes.borrow()[n].item;
+            }
+            *self.drive_nodes.borrow_mut() = nodes.clone();
+            if !same {
+                let location = b.location.borrow().clone();
+                self.select(b, &location);
+            }
+            for (n, d) in nodes.into_iter().zip(drives) {
+                let item = self.nodes.borrow()[n].item;
                 let mut label = z(&d.label);
                 let mut t: TVITEMW = std::mem::zeroed();
                 t.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
@@ -186,6 +192,37 @@ impl Tree {
                 SendMessageW(b.tree, TVM_SETITEMW, 0, &t as *const _ as LPARAM);
             }
         }
+    }
+
+    unsafe fn remove(&self, b: &Browser, node: usize) {
+        let item = self.nodes.borrow()[node].item;
+        self.forget_below(node);
+        self.forget(&HashSet::from([node]));
+        unsafe { SendMessageW(b.tree, TVM_DELETEITEM, 0, item as LPARAM) };
+    }
+
+    /// Forgets the folders in a node, which are taken out of the tree with it.
+    fn forget_below(&self, node: usize) {
+        let mut gone = HashSet::from([node]);
+        // Each comes after the one it is in.
+        for (i, n) in self.nodes.borrow().iter().enumerate().skip(node + 1) {
+            if n.parent.is_some_and(|p| gone.contains(&p)) {
+                gone.insert(i);
+            }
+        }
+        gone.remove(&node);
+        self.forget(&gone);
+        let n = &mut self.nodes.borrow_mut()[node];
+        (n.filled, n.has_children) = (false, false);
+    }
+
+    fn forget(&self, gone: &HashSet<usize>) {
+        let mut nodes = self.nodes.borrow_mut();
+        for &i in gone {
+            (nodes[i].item, nodes[i].location) = (0, None);
+        }
+        self.by_path.borrow_mut().retain(|_, n| !gone.contains(n));
+        self.children_of.borrow_mut().retain(|n, _| !gone.contains(n));
     }
 
     /// Marks where the window is, if that is in the tree.
@@ -210,6 +247,18 @@ impl Tree {
                     let info = &*(header as *const NMTREEVIEWW);
                     if info.action == TVE_EXPAND {
                         self.expand(b, info.itemNew.lParam as usize);
+                    }
+                    Some(0)
+                }
+                // Read anew the next time, as what is in it may have changed.
+                TVN_ITEMEXPANDEDW => {
+                    let info = &*(header as *const NMTREEVIEWW);
+                    let node = info.itemNew.lParam as usize;
+                    let filled = self.nodes.borrow().get(node).is_some_and(|n| n.has_children);
+                    if info.action == TVE_COLLAPSE && filled {
+                        self.forget_below(node);
+                        let how = (TVE_COLLAPSE | TVE_COLLAPSERESET) as usize;
+                        SendMessageW(b.tree, TVM_EXPAND, how, info.itemNew.hItem as LPARAM);
                     }
                     Some(0)
                 }
@@ -274,7 +323,8 @@ impl Tree {
     pub fn children(&self, b: &Browser, node: usize, folders: Vec<Entry>) {
         unsafe {
             let Some((item, path)) = self.nodes.borrow().get(node).and_then(|n| match &n.location {
-                Some(Location::Folder(p)) => Some((n.item, p.clone())),
+                // Unless it was closed meanwhile, or opened twice.
+                Some(Location::Folder(p)) if n.filled && !n.has_children => Some((n.item, p.clone())),
                 _ => None,
             }) else {
                 return;
@@ -289,9 +339,13 @@ impl Tree {
             let icon = places::folder_icon();
             let first = self.nodes.borrow().len();
             for f in &folders {
-                self.insert(b, item, &f.name, icon, Some(Location::Folder(join(&path, &f.name))), true);
+                let location = Some(Location::Folder(join(&path, &f.name)));
+                self.insert(b, (Some(node), TVI_LAST), (&f.name, icon), location, true);
             }
+            self.nodes.borrow_mut()[node].has_children = true;
             self.children_of.borrow_mut().insert(node, (first, folders.len()));
+            // Windows did not open it while there was nothing in it.
+            SendMessageW(b.tree, TVM_EXPAND, TVE_EXPAND as usize, item as LPARAM);
         }
     }
 
@@ -302,7 +356,7 @@ impl Tree {
                 if has || i >= count {
                     continue;
                 }
-                let item = self.nodes.borrow().get(first + i).map(|n| n.item);
+                let item = self.nodes.borrow().get(first + i).map(|n| n.item).filter(|&item| item != 0);
                 if let Some(item) = item {
                     let mut t: TVITEMW = std::mem::zeroed();
                     t.mask = TVIF_CHILDREN;
@@ -334,10 +388,10 @@ impl Tree {
             if item == 0 {
                 return;
             }
-            let location = {
-                let nodes = self.nodes.borrow();
-                nodes.iter().find(|n| n.item == item).and_then(|n| n.location.clone())
-            };
+            let mut t: TVITEMW = std::mem::zeroed();
+            (t.mask, t.hItem) = (TVIF_PARAM, item);
+            SendMessageW(b.tree, TVM_GETITEMW, 0, &mut t as *mut _ as LPARAM);
+            let location = self.nodes.borrow().get(t.lParam as usize).and_then(|n| n.location.clone());
             let Some(Location::Folder(path)) = location else { return };
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, C_OPEN as usize, z(&wide("&Open")).as_ptr());

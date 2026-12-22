@@ -4,11 +4,13 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Sender, channel};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_sys::Win32::System::Ole::{DROPEFFECT_NONE, OleInitialize, OleUninitialize};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::core::{GUID, HRESULT};
 
 use super::super::explorer::Files;
@@ -16,19 +18,30 @@ use crate::com::{Object, check};
 
 type Work = Box<dyn FnOnce(HWND) + Send>;
 
+/// What is still being done, by all windows, also those closed since.
+static UNDONE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_busy() -> bool {
+    UNDONE.load(SeqCst) > 0
+}
+
 /// One thread for everything that changes files, in the order asked for.
 pub struct Ops {
     sender: Sender<Work>,
 }
 
 impl Ops {
-    pub fn start(owner: HWND) -> Self {
+    /// `main` is told when all is done, as issai may only be waiting for that to end.
+    pub fn start(owner: HWND, main: HWND) -> Self {
         let (sender, receiver) = channel::<Work>();
-        let owner = owner as isize;
+        let (owner, main) = (owner as isize, main as isize);
         std::thread::spawn(move || unsafe {
             OleInitialize(null());
             for work in receiver {
                 work(owner as HWND);
+                if UNDONE.fetch_sub(1, SeqCst) == 1 && main != 0 {
+                    PostMessageW(main as HWND, super::super::WM_USAGE_CLOSED, 0, 0);
+                }
             }
             OleUninitialize();
         });
@@ -36,7 +49,10 @@ impl Ops {
     }
 
     pub fn run(&self, work: impl FnOnce(HWND) + Send + 'static) {
-        let _ = self.sender.send(Box::new(work));
+        UNDONE.fetch_add(1, SeqCst);
+        if self.sender.send(Box::new(work)).is_err() {
+            UNDONE.fetch_sub(1, SeqCst);
+        }
     }
 }
 

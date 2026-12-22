@@ -10,6 +10,8 @@ use crate::space::Sum;
 
 /// How often to look whether the drives changed, so that sizes stay current.
 const CHECK: Duration = Duration::from_secs(2);
+/// The same while the window is behind others. It looks at once when it comes to the front.
+const CHECK_BEHIND: Duration = Duration::from_secs(10);
 /// Most results of a search that are shown.
 pub const MAX_FOUND: u32 = 20_000;
 
@@ -25,6 +27,8 @@ pub enum Ask {
     },
     /// Stops looking for changes, while nothing is shown.
     Rest,
+    /// Whether the window is behind others.
+    Behind(bool),
 }
 
 pub enum Answer {
@@ -93,9 +97,11 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
     // The sizes last asked for, to ask again when something changes.
     let mut watched: Option<(u64, Vec<u16>, Vec<Box<[u16]>>)> = None;
     let mut stamp = None;
+    let mut told = Vec::new();
+    let mut behind = false;
     loop {
         let next = match watched {
-            Some(_) => receiver.recv_timeout(CHECK),
+            Some(_) => receiver.recv_timeout(if behind { CHECK_BEHIND } else { CHECK }),
             None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let ask = match next {
@@ -110,6 +116,7 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
             match ask {
                 Ask::Sizes { generation, folder, names } => sizes = Some((generation, folder, names)),
                 Ask::Search { generation, query } => search = Some((generation, query)),
+                Ask::Behind(now) => behind = now,
                 Ask::Rest => {
                     watched = None;
                     sizes = None;
@@ -118,6 +125,8 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
         }
         if let Some((generation, query)) = search {
             let found = connection.with(|c| {
+                // Makes the service take note of what changed just now, such as a new name.
+                c.stamp()?;
                 let found = c.search(&query)?;
                 let wanted = found.count.min(MAX_FOUND as u64);
                 let mut rows = Vec::new();
@@ -139,21 +148,28 @@ fn serve(pipe: &str, receiver: &Receiver<Ask>, deliver: &dyn Fn(Answer)) {
         if sizes.is_none() && watched.is_none() {
             continue;
         }
-        let now = connection.with(|c| c.stamp());
+        let folder = sizes.as_ref().or(watched.as_ref()).map(|(_, f, _)| String::from_utf16_lossy(f));
+        let now = connection.with(|c| c.stamp_of(folder.as_deref().unwrap_or_default()));
         let changed = now.is_some() && now != stamp;
         stamp = now;
-        if sizes.is_none() && changed {
+        let again = sizes.is_none();
+        if again && changed {
             sizes = watched.clone();
         }
         if let Some((generation, folder, names)) = sizes {
-            watched = Some((generation, folder.clone(), names.clone()));
             if names.is_empty() {
+                watched = None;
                 continue;
             }
+            watched = Some((generation, folder.clone(), names.clone()));
             let text = String::from_utf16_lossy(&folder);
             let encoded: Vec<Vec<u8>> = names.iter().map(|n| wtf8(n)).collect();
             if let Some(sums) = connection.with(|c| c.sizes(&text, &encoded)) {
-                deliver(Answer::Sizes { generation, names, sums });
+                // Mostly something changed elsewhere on the drive.
+                if !again || told != sums {
+                    told.clone_from(&sums);
+                    deliver(Answer::Sizes { generation, names, sums });
+                }
             }
         }
     }

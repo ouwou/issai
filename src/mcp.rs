@@ -60,7 +60,7 @@ pub fn run(pipe: Option<&str>) -> io::Result<()> {
 
 struct Server {
     pipe: String,
-    /// Kept between searches, and made again if the service was restarted.
+    /// Kept during a call, and made again if the service was restarted.
     client: Option<Client>,
 }
 
@@ -91,14 +91,17 @@ impl Server {
             }
             "tools/call" => {
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
-                match params.get("name").and_then(Value::as_str) {
+                let answer = match params.get("name").and_then(Value::as_str) {
                     Some("search") => success(id, self.search(&arguments)),
                     Some(name) => match room::call(self, name, &arguments) {
                         Some(result) => success(id, result),
                         None => failure(id, INVALID_PARAMS, "there is no such tool"),
                     },
                     None => failure(id, INVALID_PARAMS, "there is no such tool"),
-                }
+                };
+                // The next call may be hours away, and the service keeps what was found until then.
+                self.client = None;
+                answer
             }
             _ => failure(id, NO_SUCH_METHOD, "unknown method"),
         })
@@ -190,8 +193,9 @@ fn without_drives(query: &str, hidden: &[char]) -> String {
         return query.to_string();
     }
     let not: String = hidden.iter().map(|l| format!(r" !{l}:\")).collect();
-    // The space ends a regular expression, which would otherwise take in the bracket.
-    format!("<{query} >{not}")
+    // These come first, so that nothing in the search, such as a quote that is never closed, can
+    // take them in. The space ends a regular expression, which would take in the bracket.
+    format!("{} <{query} >", not.trim_start())
 }
 
 fn initialized(params: &Value) -> Value {
@@ -325,7 +329,7 @@ impl Request {
             Some(_) => return Err("sort must be name, size, modified or path".into()),
         };
         let descending = arguments.get("descending").and_then(Value::as_bool).unwrap_or(false);
-        Ok(Self { query: expand(query), limit, sort, descending })
+        Ok(Self { query: expand_search(query), limit, sort, descending })
     }
 
     /// The search, but never on these drives.
@@ -362,7 +366,24 @@ fn looks_like_regex(query: &str) -> bool {
 
 /// What Claude may write for the user's folders: the service runs as another account, so it
 /// cannot know them. %NAME% for environment variables, and ~ at the start of a path.
-pub fn expand(query: &str) -> String {
+pub fn expand(path: &str) -> String {
+    fill_in(path, false)
+}
+
+/// The same within a search, where only quotes keep a folder with a space in one piece.
+fn expand_search(query: &str) -> String {
+    fill_in(query, true)
+}
+
+fn fill_in(query: &str, quote: bool) -> String {
+    let add = |out: &mut String, value: &str| {
+        let value = value.trim_end_matches('\\');
+        let is_quoted = out.matches('"').count() % 2 == 1;
+        match quote && !is_quoted && value.contains(char::is_whitespace) {
+            true => *out += &format!("\"{value}\""),
+            false => *out += value,
+        }
+    };
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
     while let Some(start) = rest.find('%') {
@@ -371,7 +392,7 @@ pub fn expand(query: &str) -> String {
         let value = after.find('%').and_then(|end| Some((end, std::env::var(&after[..end]).ok()?)));
         match value {
             Some((end, value)) if end > 0 => {
-                out += value.trim_end_matches('\\');
+                add(&mut out, &value);
                 rest = &after[end + 1..];
             }
             _ => {
@@ -388,7 +409,7 @@ pub fn expand(query: &str) -> String {
     while let Some(c) = chars.next() {
         let at_start = previous.is_whitespace() || "!<|\":".contains(previous);
         if c == '~' && at_start && chars.peek().is_none_or(|n| *n == '\\' || *n == '/' || n.is_whitespace()) {
-            expanded += home.trim_end_matches('\\');
+            add(&mut expanded, &home);
         } else {
             expanded.push(c);
         }
@@ -683,7 +704,7 @@ mod tests {
         // Leaving drives out.
         let request = Request::parse(&Value::parse(r#"{"query":"007|008"}"#).unwrap()).unwrap();
         let query = request.query_without(&['K']);
-        assert_eq!(query, r"<007|008 > !K:\");
+        assert_eq!(query, r"!K:\ <007|008 >");
         let mut client = Client::connect(&pipe).unwrap();
         assert_eq!(client.search(&request.query).unwrap().count, 4);
         assert_eq!(client.search(&query).unwrap().count, 2);
@@ -794,6 +815,10 @@ mod tests {
         let home = std::env::var("USERPROFILE").unwrap();
         let windows = std::env::var("WINDIR").unwrap();
         assert_eq!(expand(r"~\Downloads\ .pdf"), format!(r"{home}\Downloads\ .pdf"));
+        // In a search, a folder with a space stays in one piece.
+        assert_eq!(fill_in(r"%ProgramFiles%\ .exe", true), "\"C:\\Program Files\"\\ .exe");
+        assert_eq!(fill_in("\"%ProgramFiles%\\\" .exe", true), "\"C:\\Program Files\\\" .exe");
+        assert_eq!(expand(r"%ProgramFiles%\x"), r"C:\Program Files\x");
         assert_eq!(expand("in:~/x !~ a~b ~"), format!("in:{home}/x !{home} a~b {home}"));
         assert_eq!(
             expand(r"%WINDIR%\ %windir% 100% %NOPE_NOT_SET% %"),
@@ -808,7 +833,7 @@ mod tests {
         assert!(looks_like_regex(r".*\.rs$") && looks_like_regex("^main") && !looks_like_regex(r"regex:^a\.b"));
         assert!(!looks_like_folders("a OR b") && looks_like_folders("issai changelog"));
         let request = parse(r#"{"query":"regex:a|b"}"#).unwrap();
-        assert_eq!(request.query_without(&['K']), r"<regex:a|b > !K:\");
+        assert_eq!(request.query_without(&['K']), r"!K:\ <regex:a|b >");
         assert!(crate::query::Query::new(&request.query_without(&['K'])).problem.is_none());
     }
 

@@ -423,10 +423,10 @@ impl Session {
             OP_STATUS => out.extend(catalog.status().into_bytes()),
             OP_STAMP => {
                 catalog.catch_up();
-                out.extend(stamp(&catalog.volumes(), &catalog.indexing()).to_le_bytes());
+                out.extend(stamp(&catalog.volumes(), &catalog.indexing(), r.0).to_le_bytes());
             }
             OP_DRIVES => {
-                let drives = space::drives(&catalog.volumes());
+                let drives = space::drives(&catalog.volumes(), r.0.is_empty());
                 put_count(&mut out, drives.len());
                 for d in drives {
                     put_bytes(&mut out, d.prefix.as_bytes());
@@ -545,13 +545,17 @@ impl Session {
 }
 
 /// Changes whenever anything on any drive does, or a drive comes or goes.
-fn stamp(volumes: &[Arc<Shared>], indexing: &str) -> u64 {
+fn stamp(volumes: &[Arc<Shared>], indexing: &str, path: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     indexing.hash(&mut h);
     for volume in volumes {
-        let state = volume.state.read().unwrap();
-        (Arc::as_ptr(volume) as usize, state.epoch, state.log.end()).hash(&mut h);
+        (Arc::as_ptr(volume) as usize).hash(&mut h);
+        let prefix = volume.prefix.trim_end_matches('\\').as_bytes();
+        if path.is_empty() || path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+            let state = volume.state.read().unwrap();
+            (state.epoch, state.log.end()).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -689,7 +693,12 @@ impl Client {
 
     /// Something that changes whenever what is on the drives does.
     pub fn stamp(&mut self) -> io::Result<u64> {
-        Reader(&self.request(OP_STAMP, &[])?).u64()
+        self.stamp_of("")
+    }
+
+    /// The same for the drive that `path` is on, or all if it is empty.
+    pub fn stamp_of(&mut self, path: &str) -> io::Result<u64> {
+        Reader(&self.request(OP_STAMP, path.as_bytes())?).u64()
     }
 
     /// What each running process did with drives so far, which Windows tells only the service.
@@ -705,7 +714,16 @@ impl Client {
 
     /// Every indexed drive with its space, and the drives still being indexed.
     pub fn drives(&mut self) -> io::Result<(Vec<Drive>, String)> {
-        let reply = self.request(OP_DRIVES, &[])?;
+        self.drives_with(&[])
+    }
+
+    /// The same, but without adding up files where Windows tells how much room there is.
+    pub fn drives_by_room(&mut self) -> io::Result<(Vec<Drive>, String)> {
+        self.drives_with(&[1])
+    }
+
+    fn drives_with(&mut self, options: &[u8]) -> io::Result<(Vec<Drive>, String)> {
+        let reply = self.request(OP_DRIVES, options)?;
         let mut r = Reader(&reply);
         let drives = (0..r.u32()?)
             .map(|_| Ok(Drive { prefix: r.text()?, capacity: r.u64()?, free: r.u64()?, sum: r.sum()? }))
@@ -892,6 +910,15 @@ mod tests {
         assert_ne!(c.stamp().unwrap(), second);
         volumes.lock().unwrap().push(gone);
         assert_eq!(c.stamp().unwrap(), second);
+        let (this, that) = {
+            let volumes = volumes.lock().unwrap();
+            (format!(r"{}\x", volumes[1].prefix), format!(r"{}\x", volumes[0].prefix))
+        };
+        let before = [c.stamp_of(&this).unwrap(), c.stamp_of(&that).unwrap()];
+        volumes.lock().unwrap()[1].state.write().unwrap().apply(7000, None);
+        assert_ne!(c.stamp_of(&this).unwrap(), before[0]);
+        assert_eq!(c.stamp_of(&that).unwrap(), before[1]);
+        assert_eq!(c.drives().unwrap().0.len(), c.drives_by_room().unwrap().0.len());
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::index::{FIRST_OF_NAME, Meta};
+use crate::fold;
+use crate::index::{FIRST_OF_NAME, Index, Meta};
 use crate::names::BLOCK;
 use crate::paths::Memo;
 use crate::query::{Anchor, Candidate, PathTerm, Query, Term, Verdict};
@@ -183,28 +184,87 @@ fn scan(hay: &[u8], first: u32, term: &Term, frequency: &[u32; 256], found: &mut
 /// Matching entries of one volume, as two sequences in name order.
 #[derive(Default)]
 pub struct Hits {
-    base: Vec<u32>,
+    base: Base,
     /// Entries added since the base index was built.
     pub added: Vec<u32>,
 }
 
+/// Matching entries of a base index, which has to be the same whenever it is asked for.
+enum Base {
+    Listed(Vec<u32>),
+    /// All that were live. The index has them in name order, so that only the positions there of
+    /// those that were not have to be known, rather than those of a drive's millions of files.
+    Live {
+        count: usize,
+        dead: Vec<u32>,
+    },
+}
+
+impl Default for Base {
+    fn default() -> Self {
+        Base::Listed(Vec::new())
+    }
+}
+
 impl Hits {
     pub fn len(&self) -> usize {
-        self.base.len() + self.added.len()
+        self.base_len() + self.added.len()
     }
 
     pub fn base_len(&self) -> usize {
-        self.base.len()
+        match &self.base {
+            Base::Listed(all) => all.len(),
+            Base::Live { count, .. } => *count,
+        }
     }
 
-    pub fn base_entry(&self, i: usize) -> u32 {
-        self.base[i]
+    pub fn base_entry(&self, index: &Index, i: usize) -> u32 {
+        match &self.base {
+            Base::Listed(all) => all[i],
+            Base::Live { dead, .. } => {
+                // How many of the dead come before the `i`th that is live.
+                let (mut lo, mut hi) = (0, dead.len());
+                while lo < hi {
+                    let middle = (lo + hi) / 2;
+                    match dead[middle] as usize - middle <= i {
+                        true => lo = middle + 1,
+                        false => hi = middle,
+                    }
+                }
+                index.order[i + lo] & !FIRST_OF_NAME
+            }
+        }
     }
 
     /// The base entries, then the added ones.
-    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.base.iter().chain(&self.added).copied()
+    pub fn iter<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = u32> + 'a {
+        let (listed, order, dead) = match &self.base {
+            Base::Listed(all) => (&all[..], &[][..], &[][..]),
+            Base::Live { dead, .. } => (&[][..], &index.order[..], &dead[..]),
+        };
+        let mut dead = dead.iter().copied().peekable();
+        let live = (0..).zip(order).filter(move |(at, _)| dead.next_if_eq(at).is_none());
+        listed.iter().copied().chain(live.map(|(_, e)| e & !FIRST_OF_NAME)).chain(self.added.iter().copied())
     }
+
+    /// The same with every entry listed, which takes room but makes for quicker reading.
+    pub fn listed(&self, index: &Index) -> Self {
+        let mut base = Vec::with_capacity(self.base_len());
+        base.extend(self.iter(index).take(self.base_len()));
+        Self { base: Base::Listed(base), added: self.added.clone() }
+    }
+}
+
+/// Adds the positions in the index's name order of base entries that are gone, for some `blocks`.
+fn find_dead(state: &State, blocks: Range<usize>, out: &mut Vec<u32>) {
+    let (index, dead) = (&state.base, &state.overlay.dead);
+    let start_of = |block: usize| match block * BLOCK {
+        name if name < index.names.len() => index.order_start(name as u32),
+        _ => index.order.len(),
+    };
+    let range = start_of(blocks.start)..start_of(blocks.end);
+    let places = (range.start as u32..).zip(&index.order[range]);
+    out.extend(places.filter(|(_, e)| dead.get(*e & !FIRST_OF_NAME)).map(|(at, _)| at));
 }
 
 /// Adds the live base entries with names in `blocks` that match to `out`.
@@ -221,12 +281,6 @@ fn search_base(scope: &Scope, blocks: Range<usize>, out: &mut Vec<u32>) {
             v => out.extend(live.filter(|&e| scope.accepts(e, name, v))),
         }
     };
-    if scope.query.expr.is_none() {
-        let end = (blocks.end * BLOCK).min(index.names.len());
-        let end = if end < index.names.len() { index.order_start(end as u32) } else { index.order.len() };
-        emit(index.order_start(first), end, b"", Verdict::Yes);
-        return;
-    }
     // Matches arrive in name order, so nearby names continue from the previous one.
     let (mut at, mut at_name) = (0, u32::MAX);
     let hay = index.names.block_bytes(blocks);
@@ -263,7 +317,11 @@ fn search_added(scope: &Scope) -> Vec<u32> {
             }
         });
     }
-    out.sort_by(|&a, &b| state.compare_names(a, b));
+    // Most names already differ in how they begin, which spares looking them up again and again.
+    let mut sorted: Vec<(u64, u32)> = out.iter().map(|&e| (fold::sort_prefix(state.name(e)), e)).collect();
+    sorted
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| state.compare_names(a.1, b.1)).then_with(|| a.1.cmp(&b.1)));
+    out.iter_mut().zip(sorted).for_each(|(slot, (_, e))| *slot = e);
     out
 }
 
@@ -281,7 +339,11 @@ pub fn search(volumes: &[View], query: &Query) -> Vec<Hits> {
         .collect();
     let mut tasks: Vec<(usize, Range<usize>)> = Vec::new();
     for (v, scope) in volumes.iter().enumerate() {
-        let n = scope.view.state.base.names.block_count();
+        let state = scope.view.state;
+        if query.expr.is_none() && state.overlay.dead_count == 0 {
+            continue;
+        }
+        let n = state.base.names.block_count();
         tasks.extend((0..n).step_by(BLOCKS_PER_TASK).map(|b| (v, b..(b + BLOCKS_PER_TASK).min(n))));
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS);
@@ -294,7 +356,10 @@ pub fn search(volumes: &[View], query: &Query) -> Vec<Hits> {
             let i = next.fetch_add(1, Relaxed);
             let Some((v, blocks)) = tasks.get(i) else { return (found, parts) };
             let start = found.len();
-            search_base(&volumes[*v], blocks.clone(), &mut found);
+            match query.expr {
+                Some(_) => search_base(&volumes[*v], blocks.clone(), &mut found),
+                None => find_dead(volumes[*v].view.state, blocks.clone(), &mut found),
+            }
             parts.push((i, start..found.len()));
         }
     };
@@ -310,22 +375,24 @@ pub fn search(volumes: &[View], query: &Query) -> Vec<Hits> {
 
     let mut sizes = vec![0; volumes.len()];
     parts.iter().for_each(|(task, entries)| sizes[tasks[*task].0] += entries.len());
-    let mut out: Vec<Hits> =
-        sizes.into_iter().map(|n| Hits { base: Vec::with_capacity(n), added: Vec::new() }).collect();
+    let mut found: Vec<Vec<u32>> = sizes.into_iter().map(Vec::with_capacity).collect();
     for (task, entries) in parts {
-        out[tasks[task].0].base.extend_from_slice(entries);
+        found[tasks[task].0].extend_from_slice(entries);
     }
     drop(lists);
-    for (hits, scope) in out.iter_mut().zip(&volumes) {
-        hits.added = search_added(scope);
-    }
-    out
+    let hits = |(found, scope): (Vec<u32>, &Scope)| {
+        let base = match query.expr {
+            Some(_) => Base::Listed(found),
+            None => Base::Live { count: scope.view.state.base.order.len() - found.len(), dead: found },
+        };
+        Hits { base, added: search_added(scope) }
+    };
+    found.into_iter().zip(&volumes).map(hits).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fold;
     use crate::index::{Batch, Builder, Link};
     use crate::state::FileState;
 
@@ -391,10 +458,10 @@ mod tests {
                 .iter()
                 .zip([&a, &b])
                 .map(|(hits, state)| {
-                    let mut entries: Vec<u32> = hits.iter().collect();
+                    let mut entries: Vec<u32> = hits.iter(&state.base).collect();
                     assert!(entries.is_sorted_by(|&x, &y| state.compare_names(x, y).is_le()));
                     assert_eq!(entries.len(), hits.len());
-                    assert!((0..hits.base_len()).all(|i| hits.base_entry(i) == entries[i]));
+                    assert!((0..hits.base_len()).all(|i| hits.base_entry(&state.base, i) == entries[i]));
                     entries.sort_unstable();
                     entries
                 })
@@ -431,11 +498,36 @@ mod tests {
     #[test]
     fn empty_query_matches_everything_and_empty_index_matches_nothing() {
         let ix = index(&["a".into(), "b".into(), "a".into()]);
-        let all: Vec<u32> = search(&[&ix], &Query::new("  "))[0].iter().collect();
+        let all: Vec<u32> = search(&[&ix], &Query::new("  "))[0].iter(&ix.base).collect();
         assert_eq!(all, [0, 2, 1]);
         let none = State::new(Builder::default().finish());
         assert_eq!(search(&[&none], &Query::new("a"))[0].len(), 0);
         assert_eq!(search(&[&none], &Query::new(""))[0].len(), 0);
+    }
+
+    #[test]
+    fn everything_leaves_out_what_is_gone() {
+        let names = corpus(3000);
+        let mut state = index(&names);
+        let mut rng = crate::state::tests::Rng(5);
+        for round in 0..30 {
+            // At first nothing, at last nearly everything, with both ends.
+            for _ in 0..round * 10 {
+                state.apply(100 + 2 * rng.below(3000), None);
+            }
+            if round == 20 {
+                for at in [0, state.base.order.len() - 1] {
+                    let entry = state.base.order[at] & !FIRST_OF_NAME;
+                    state.apply(state.base.record_of(entry), None);
+                }
+            }
+            let hits = &search(&[&state], &Query::new(""))[0];
+            let want: Vec<u32> = state.base.order.iter().map(|e| e & !FIRST_OF_NAME).collect();
+            let want: Vec<u32> = want.into_iter().filter(|&e| state.is_live(e)).collect();
+            assert!(hits.iter(&state.base).eq(want.iter().copied()) && hits.len() == want.len());
+            assert!((0..hits.len()).all(|i| hits.base_entry(&state.base, i) == want[i]));
+            assert!(hits.listed(&state.base).iter(&state.base).eq(want));
+        }
     }
 
     /// Random folders and files, then every query against a check of each full path.
@@ -516,7 +608,7 @@ mod tests {
         for text in queries {
             let query = Query::new(text);
             assert_eq!(query.problem, None, "{text}");
-            let mut got: Vec<u32> = search(&[&state], &query)[0].iter().collect();
+            let mut got: Vec<u32> = search(&[&state], &query)[0].iter(&state.base).collect();
             got.sort_unstable();
             let want: Vec<u32> = (0..state.entry_bound())
                 .filter(|&e| state.is_live(e))
@@ -541,7 +633,7 @@ mod tests {
         ix.apply(200, file("added.txt"));
         let names = |q: &str| -> Vec<String> {
             let found = search(&[&ix], &Query::new(q));
-            found[0].iter().map(|e| String::from_utf8(ix.name(e).to_vec()).unwrap()).collect()
+            found[0].iter(&ix.base).map(|e| String::from_utf8(ix.name(e).to_vec()).unwrap()).collect()
         };
         assert_eq!(names("txt"), ["keep.txt", "added.txt", "Новый.txt"]);
         assert_eq!(names("НОВЫЙ"), ["Новый.txt"]);

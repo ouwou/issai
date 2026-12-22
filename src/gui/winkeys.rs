@@ -5,7 +5,7 @@
 //! and the window's thread is sometimes busy. While issai is not running, Windows has them back.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +32,8 @@ static TASKS: AtomicBool = AtomicBool::new(false);
 /// The window that gets Alt+Space, or 0.
 static LAUNCHER: AtomicIsize = AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// The hook's thread while it takes messages, or 0.
+static THREAD: AtomicU32 = AtomicU32::new(0);
 /// The key taken, so that its repeats and its release are taken too.
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 /// Marks the key presses made here, which the hook lets through.
@@ -42,42 +44,57 @@ const NOTHING: VIRTUAL_KEY = 0xFF;
 /// Which keys `window` gets from now on.
 pub fn set(window: HWND, search: bool, files: bool, tasks: bool) {
     TARGET.store(window as isize, Relaxed);
-    SEARCH.store(search, Relaxed);
-    FILES.store(files, Relaxed);
-    TASKS.store(tasks, Relaxed);
-    if search || files || tasks {
-        start();
-    }
+    SEARCH.store(search, SeqCst);
+    FILES.store(files, SeqCst);
+    TASKS.store(tasks, SeqCst);
+    start_or_stop();
 }
 
 /// `window` gets Alt+Space from now on, even where another program has registered it. Null leaves
 /// it alone again.
 pub fn set_launcher(window: HWND) {
-    LAUNCHER.store(window as isize, Relaxed);
-    if !window.is_null() {
-        start();
+    LAUNCHER.store(window as isize, SeqCst);
+    start_or_stop();
+}
+
+fn is_any_wanted() -> bool {
+    [&SEARCH, &FILES, &TASKS].iter().any(|k| k.load(SeqCst)) || LAUNCHER.load(SeqCst) != 0
+}
+
+/// Without any key to take, no key pressed anywhere has to go through here.
+fn start_or_stop() {
+    if !is_any_wanted() {
+        let thread = THREAD.load(SeqCst);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        }
+    } else if !STARTED.swap(true, SeqCst) {
+        std::thread::spawn(|| {
+            // Again if a key was wanted once more just as it ended.
+            while watch() && is_any_wanted() && !STARTED.swap(true, SeqCst) {}
+        });
     }
 }
 
-fn start() {
-    if !STARTED.swap(true, Relaxed) {
-        std::thread::spawn(watch);
-    }
-}
-
-fn watch() {
+/// Watches the keyboard until no key is wanted any more. Whether it could.
+fn watch() -> bool {
     unsafe {
         // Every key waits for this, so it must not wait for other programs. It takes no time.
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let set = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0);
         let mut hook = set();
         if hook.is_null() {
-            STARTED.store(false, Relaxed);
-            return;
+            STARTED.store(false, SeqCst);
+            return false;
         }
         // The hook is called through this thread's messages.
         let mut message: MSG = std::mem::zeroed();
-        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+        THREAD.store(GetCurrentThreadId(), SeqCst);
+        while is_any_wanted() {
+            if GetMessageW(&mut message, null_mut(), 0, 0) <= 0 {
+                continue;
+            }
             if message.message == WM_LATE {
                 UnhookWindowsHookEx(hook);
                 hook = set();
@@ -85,6 +102,10 @@ fn watch() {
             DispatchMessageW(&message);
         }
         UnhookWindowsHookEx(hook);
+        THREAD.store(0, SeqCst);
+        TAKEN.store(0, SeqCst);
+        STARTED.store(false, SeqCst);
+        true
     }
 }
 
