@@ -3,6 +3,8 @@
 ## Unreleased
 
 - The launcher also lists windows on other virtual desktops, and goes there with them.
+- `issai-gui.exe --find TEXT` shows Search with a text, and `--tasks TEXT` the Task Manager, also when
+  issai is open already. It used to forget the text then.
 
 ## 0.9.0
 

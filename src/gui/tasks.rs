@@ -1560,7 +1560,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             // Another copy of this program was started to open this.
             WM_COPYDATA if (*(lparam as *const COPYDATASTRUCT)).dwData == super::COPY_TASKS => {
-                with_tasks(|t| t.open(None));
+                let text = super::copied_text(&*(lparam as *const COPYDATASTRUCT));
+                with_tasks(|t| t.open(Some(text.as_str()).filter(|t| !t.is_empty())));
                 return 1;
             }
             WM_TIMER if wparam == READY_TIMER => {

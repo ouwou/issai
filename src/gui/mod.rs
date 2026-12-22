@@ -153,6 +153,8 @@ const COPY_SEARCH: usize = 0x7365;
 const COPY_USAGE: usize = 0x7573;
 const COPY_CHANGES: usize = 0x6368;
 const COPY_USING: usize = 0x7569;
+/// Something to search for, as it would be typed.
+const COPY_FIND: usize = 0x6669;
 const ID_FILTER: u16 = 300;
 const ID_BOOKMARK: u16 = 400;
 /// Most files that actions apply to at once.
@@ -324,6 +326,9 @@ pub fn run() {
             "--changes" => changed = Some(integrate::menu::path(&args.next().unwrap_or_default())),
             // Shows the main window with a search in a folder.
             "--search" => search_in = Some(integrate::menu::path(&args.next().unwrap_or_default())),
+            // Shows the main window with a search. The same as without the option, for texts that may
+            // start like one.
+            "--find" => query = args.next().unwrap_or_default(),
             // Opens the Task Manager with whatever has a file or folder open.
             "--using" => using = Some(integrate::menu::path(&args.next().unwrap_or_default())),
             // Opens a folder window, at This PC for "".
@@ -360,7 +365,9 @@ pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Something other than the main window to show.
+        let find = Some(query.clone()).filter(|q| !q.is_empty());
         let wanted = [
+            (COPY_FIND, &find),
             (COPY_BROWSE, &browse),
             (COPY_USAGE, &usage),
             (COPY_CHANGES, &changed),
@@ -639,6 +646,13 @@ unsafe fn forward(what: usize, text: &str) -> bool {
         AllowSetForegroundWindow(process);
         send_text(other, what, text)
     }
+}
+
+/// What `send_text` sent.
+unsafe fn copied_text(data: &COPYDATASTRUCT) -> String {
+    let length = if data.lpData.is_null() { 0 } else { data.cbData as usize / 2 };
+    let units: Vec<u16> = (0..length).map(|i| unsafe { (data.lpData as *const u16).add(i).read_unaligned() }).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// Whether the window took it.
@@ -2716,18 +2730,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_COPYDATA => {
                 let data = &*(lparam as *const COPYDATASTRUCT);
-                if data.dwData == COPY_TASKS {
-                    with_app(|a| tasks::open(&a.pipe, None, false));
-                    return 1;
-                }
-                let is_known = [COPY_BROWSE, COPY_USAGE, COPY_CHANGES, COPY_USING, COPY_SEARCH].contains(&data.dwData);
-                if is_known {
-                    let length = if data.lpData.is_null() { 0 } else { data.cbData as usize / 2 };
-                    let units: Vec<u16> =
-                        (0..length).map(|i| (data.lpData as *const u16).add(i).read_unaligned()).collect();
-                    let text = String::from_utf16_lossy(&units);
+                let known = [COPY_TASKS, COPY_BROWSE, COPY_USAGE, COPY_CHANGES, COPY_USING, COPY_SEARCH, COPY_FIND];
+                if known.contains(&data.dwData) {
+                    let text = copied_text(data);
                     let path = Some(text.as_str()).filter(|p| !p.is_empty());
                     with_app(|a| match data.dwData {
+                        COPY_TASKS => tasks::open(&a.pipe, path, false),
+                        COPY_FIND => a.search_for(&text),
                         COPY_BROWSE => browse::open(&a.pipe, a.dev, window, path, false),
                         COPY_USAGE => usage::open(&a.pipe, path, None, a.dev, false),
                         COPY_CHANGES => changes::open(&a.pipe, path, a.dev, false),
