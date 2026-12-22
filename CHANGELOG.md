@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.3
+
+A round of looking for mistakes in every part of issai, and for work it can do without.
+
+- issai's service needs far less memory for open searches, finds faster, and sorts by path almost
+  four times as fast. It saves what changed about half as often.
+- The windows do less while they are minimized or behind others, and draw only what changed.
+- In the File Browser, the selection stays on the same file when what is found or in the folder
+  changes, also where several have the same name. Before, it could
+  move to another one, which Delete would then take.
+- The File Browser goes back to where it was when a folder cannot be opened, does not stand still
+  for computers on the network that do not answer, updates what it found below a folder, and shows
+  why something cannot be deleted. In its list of folders, one click opens a folder instead of
+  two, and what is open stays so when a drive comes or goes.
+- Closing issai no longer stops files that are still being copied or deleted.
+- Alt+F4 closes the File Browser, and AltGr types letters in it.
+- Search understands `ext:{jpg,png}`, `ext:tar.gz` and `<…>` around functions, and explains what it
+  cannot do with others. Very long patterns can no longer keep it busy.
+- The Task Manager no longer loses icons for a moment, and lists what starts with Windows anew each
+  time you open that page.
+- Disk Usage always shows the drive or folder it is at, and recovers by itself when issai's service
+  was restarted.
+- The calculator of the launcher knows `log2` and `log10`, and shows very small results in full.
+  Holding Enter opens something only once.
+- issai uses the colors of Windows' high contrast themes.
+- Claude's searches keep to the drives they may show whatever the search says, work in folders with
+  spaces, and no longer fail for some names with accents.
+
 ## 0.8.2
 
 - F1 in Search shows the search syntax in a window of its own, set out in two columns, which can
