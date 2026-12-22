@@ -2329,7 +2329,7 @@ fn connect_claude(on: bool) {
             .filter(|(app, _)| outcome.changed.contains(app))
             .map(|(_, when)| *when)
             .collect();
-            format!("Claude can now search with issai: {}.", when.join(", and "))
+            format!("Claude can now use issai: {}.", when.join(", and "))
         };
         let icon = if outcome.problems.is_empty() { MB_ICONINFORMATION } else { MB_ICONWARNING };
         unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide(TITLE).as_ptr(), icon | MB_SETFOREGROUND) };

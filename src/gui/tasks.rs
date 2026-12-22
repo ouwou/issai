@@ -9,7 +9,6 @@ mod page;
 mod programs;
 mod query;
 mod ready;
-mod scripts;
 mod starter;
 mod startup;
 mod worker;

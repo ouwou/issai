@@ -35,6 +35,7 @@ pub mod registry;
 pub mod reserve;
 pub mod results;
 pub mod scan;
+pub mod scripts;
 pub mod search;
 pub mod selftest;
 pub mod service;

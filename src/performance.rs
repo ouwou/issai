@@ -389,24 +389,38 @@ impl Machine {
             up: Duration::from_millis(unsafe { GetTickCount64() }),
             ..Now::default()
         };
-        unsafe {
-            let mut p: PERFORMANCE_INFORMATION = std::mem::zeroed();
-            if GetPerformanceInfo(&mut p, size_of_val(&p) as u32) != 0 {
-                let bytes = |pages: usize| (pages * p.PageSize) as u64;
-                now.memory = Memory {
-                    used: bytes(p.PhysicalTotal - p.PhysicalAvailable),
-                    total: bytes(p.PhysicalTotal),
-                    available: bytes(p.PhysicalAvailable),
-                    cached: bytes(p.SystemCache),
-                    committed: bytes(p.CommitTotal),
-                    commit_limit: bytes(p.CommitLimit),
-                    paged_pool: bytes(p.KernelPaged),
-                    nonpaged_pool: bytes(p.KernelNonpaged),
-                };
-                (now.processes, now.threads, now.handles) = (p.ProcessCount, p.ThreadCount, p.HandleCount);
-            }
+        if let Some(p) = information() {
+            now.memory = Memory::of(&p);
+            (now.processes, now.threads, now.handles) = (p.ProcessCount, p.ThreadCount, p.HandleCount);
         }
         now
+    }
+}
+
+fn information() -> Option<PERFORMANCE_INFORMATION> {
+    unsafe {
+        let mut p: PERFORMANCE_INFORMATION = std::mem::zeroed();
+        (GetPerformanceInfo(&mut p, size_of_val(&p) as u32) != 0).then_some(p)
+    }
+}
+
+impl Memory {
+    pub fn now() -> Option<Self> {
+        information().map(|p| Self::of(&p))
+    }
+
+    fn of(p: &PERFORMANCE_INFORMATION) -> Self {
+        let bytes = |pages: usize| (pages * p.PageSize) as u64;
+        Self {
+            used: bytes(p.PhysicalTotal - p.PhysicalAvailable),
+            total: bytes(p.PhysicalTotal),
+            available: bytes(p.PhysicalAvailable),
+            cached: bytes(p.SystemCache),
+            committed: bytes(p.CommitTotal),
+            commit_limit: bytes(p.CommitLimit),
+            paged_pool: bytes(p.KernelPaged),
+            nonpaged_pool: bytes(p.KernelNonpaged),
+        }
     }
 }
 

@@ -19,12 +19,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::model::{Detail, GENERATIONS, Task};
 use super::programs::{Program, Programs};
-use super::scripts;
 use super::starter::{self, agent};
 use crate::performance::gpu::{self, Counters};
 use crate::performance::{self, Attached, Disk, Hardware, Machine, Network};
 use crate::pipe::Client;
 use crate::processes::{self, Devices, IDLE, Id, Process, Sampler};
+use crate::scripts;
 
 const INTERVAL: Duration = Duration::from_secs(1);
 /// Until there is something to compare with: first in a hurry, then well enough.

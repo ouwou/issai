@@ -440,8 +440,18 @@ pub fn services() -> HashMap<u32, Vec<String>> {
 
 /// The network ports of this computer in use, with the process that uses each.
 pub fn ports() -> HashSet<(u16, u32)> {
-    // Every connection and listener with its process, the last in each list of such kinds.
+    // Every connection and listener with its process.
     const TCP_ALL: i32 = 5;
+    ports_of(TCP_ALL, true)
+}
+
+/// Only those on which something waits for others to connect.
+pub fn listening() -> HashSet<(u16, u32)> {
+    const TCP_LISTENERS: i32 = 3;
+    ports_of(TCP_LISTENERS, false)
+}
+
+fn ports_of(tcp_kind: i32, with_udp: bool) -> HashSet<(u16, u32)> {
     const UDP_ALL: i32 = 1;
     const IPV4: u32 = 2;
     const IPV6: u32 = 23;
@@ -449,7 +459,7 @@ pub fn ports() -> HashSet<(u16, u32)> {
     const LAYOUTS: [(bool, u32, usize, usize, usize); 4] =
         [(true, IPV4, 6, 2, 5), (true, IPV6, 14, 5, 13), (false, IPV4, 3, 1, 2), (false, IPV6, 7, 5, 6)];
     let mut out = HashSet::new();
-    for (tcp, family, width, port, process) in LAYOUTS {
+    for (tcp, family, width, port, process) in LAYOUTS.into_iter().filter(|l| l.0 || with_udp) {
         let mut buf = vec![0u32; 16 << 10];
         // The list can grow between asking for its size and reading it.
         for _ in 0..5 {
@@ -457,7 +467,7 @@ pub fn ports() -> HashSet<(u16, u32)> {
             let to = buf.as_mut_ptr().cast();
             let result = unsafe {
                 if tcp {
-                    GetExtendedTcpTable(to, &mut size, 0, family, TCP_ALL, 0)
+                    GetExtendedTcpTable(to, &mut size, 0, family, tcp_kind, 0)
                 } else {
                     GetExtendedUdpTable(to, &mut size, 0, family, UDP_ALL, 0)
                 }
@@ -714,7 +724,11 @@ mod tests {
         let me = std::process::id();
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let Ok(listener) = std::net::TcpListener::bind(address) else { continue };
-            assert!(ports().contains(&(listener.local_addr().unwrap().port(), me)), "{address}");
+            let port = listener.local_addr().unwrap().port();
+            assert!(ports().contains(&(port, me)) && listening().contains(&(port, me)), "{address}");
+            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let port = client.local_addr().unwrap().port();
+            assert!(ports().contains(&(port, me)) && !listening().contains(&(port, me)), "{address}");
         }
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         assert!(ports().contains(&(socket.local_addr().unwrap().port(), me)));

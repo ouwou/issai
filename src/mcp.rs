@@ -1,6 +1,7 @@
 //! Lets Claude search through issai: an MCP server on standard input and output, which Claude
 //! starts by itself once issai is added to its settings.
 
+mod programs;
 mod room;
 
 use std::ffi::OsStr;
@@ -86,15 +87,16 @@ impl Server {
             "initialize" => success(id, initialized(&params)),
             "ping" => success(id, Value::Object(Vec::new())),
             "tools/list" => {
-                let tools = [vec![search_tool()], room::tools()].concat();
+                let tools = [vec![search_tool()], room::tools(), programs::tools()].concat();
                 success(id, object([("tools", Value::Array(tools))]))
             }
             "tools/call" => {
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Object(Vec::new()));
                 let answer = match params.get("name").and_then(Value::as_str) {
                     Some("search") => success(id, self.search(&arguments)),
-                    Some(name) => match room::call(self, name, &arguments) {
-                        Some(result) => success(id, result),
+                    Some(name) => match self.other(name, &arguments) {
+                        Some(Ok(text)) => success(id, tool_text(text, false)),
+                        Some(Err(problem)) => success(id, tool_text(problem, true)),
                         None => failure(id, INVALID_PARAMS, "there is no such tool"),
                     },
                     None => failure(id, INVALID_PARAMS, "there is no such tool"),
@@ -104,6 +106,15 @@ impl Server {
                 answer
             }
             _ => failure(id, NO_SUCH_METHOD, "unknown method"),
+        })
+    }
+
+    /// Answers any tool but the search, or `None` if there is none with this name.
+    fn other(&mut self, name: &str, arguments: &Value) -> Option<Result<String, String>> {
+        let everywhere = Config::load().claude_everywhere;
+        programs::call(name, arguments, everywhere).or_else(|| {
+            let hidden = if everywhere { Vec::new() } else { hidden_drives() };
+            room::call(self, name, arguments, &hidden)
         })
     }
 
@@ -173,6 +184,24 @@ fn tool_text(text: String, error: bool) -> Value {
     object([("content", Value::Array(vec![content])), ("isError", error.into())])
 }
 
+/// How a tool that only reads is listed.
+fn tool(name: &str, title: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let schema = object([
+        ("type", "object".into()),
+        ("properties", properties),
+        ("required", Value::Array(required.iter().map(|&r| r.into()).collect())),
+        ("additionalProperties", false.into()),
+    ]);
+    let annotations = object([("title", title.into()), ("readOnlyHint", true.into()), ("openWorldHint", false.into())]);
+    object([
+        ("name", name.into()),
+        ("title", title.into()),
+        ("description", description.into()),
+        ("inputSchema", schema),
+        ("annotations", annotations),
+    ])
+}
+
 fn string_property(description: &str) -> Value {
     object([("type", "string".into()), ("description", description.into())])
 }
@@ -213,7 +242,10 @@ fn initialized(params: &Value) -> Value {
         what takes room on disk just as fast, from the same index, without walking any folder: use them, rather \
         than scripts, PowerShell or WizTree, when the user wants to know what fills a drive or how to free space. \
         Its disk_changes tool tells what grew or was deleted over the last hours, days or weeks, which cannot be \
-        found out afterwards in any other way: use it when a drive is suddenly full, or to see what something wrote.";
+        found out afterwards in any other way: use it when a drive is suddenly full, or to see what something wrote. \
+        Its processes tool tells what keeps a file or folder from being deleted or replaced (access denied, file in \
+        use), what is on a port, and what runs or slows the computer down: use it before guessing or ending \
+        processes. startup_programs lists what starts by itself.";
     object([
         ("protocolVersion", version.into()),
         ("capabilities", object([("tools", object([("listChanged", false.into())]))])),
@@ -255,7 +287,6 @@ fn search_tool() -> Value {
          terms instead of asking for more results; with none, drop a word or turn it into a folder term.\n\n\
          Full syntax:\n{syntax}"
     );
-    let string = |text: &str| object([("type", "string".into()), ("description", text.into())]);
     let limit = object([
         ("type", "integer".into()),
         ("minimum", 1u64.into()),
@@ -278,7 +309,7 @@ fn search_tool() -> Value {
     let properties = object([
         (
             "query",
-            string(
+            string_property(
                 r"What to search for, such as: report .pdf, or: ext:png dm:today, or: \issai\ changelog, or: C:\Users\ budget",
             ),
         ),
@@ -286,24 +317,7 @@ fn search_tool() -> Value {
         ("sort", sort),
         ("descending", descending),
     ]);
-    let schema = object([
-        ("type", "object".into()),
-        ("properties", properties),
-        ("required", Value::Array(vec!["query".into()])),
-        ("additionalProperties", false.into()),
-    ]);
-    let annotations = object([
-        ("title", "Search files by name".into()),
-        ("readOnlyHint", true.into()),
-        ("openWorldHint", false.into()),
-    ]);
-    object([
-        ("name", "search".into()),
-        ("title", "Search files by name".into()),
-        ("description", description.into()),
-        ("inputSchema", schema),
-        ("annotations", annotations),
-    ])
+    tool("search", "Search files by name", &description, properties, &["query"])
 }
 
 #[derive(Debug, PartialEq)]
@@ -764,8 +778,16 @@ mod tests {
         };
 
         let tools = call(&mut server, r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#).compact();
-        for name in ["search", "disk_usage", "disk_changes", "space_by_type", "space_of_matches", "cleanup_candidates"]
-        {
+        for name in [
+            "search",
+            "disk_usage",
+            "disk_changes",
+            "space_by_type",
+            "space_of_matches",
+            "cleanup_candidates",
+            "processes",
+            "startup_programs",
+        ] {
             assert!(tools.contains(&format!(r#""name":"{name}""#)), "{name}");
         }
 

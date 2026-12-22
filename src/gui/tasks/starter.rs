@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use super::model::{GENERATIONS, Task, parent, run_of};
-use super::scripts::Run;
 use crate::processes::IDLE;
+use crate::scripts::Run;
 
 /// For what started it having ended since.
 pub const ENDED: &str = "(ended)";
@@ -173,7 +173,7 @@ mod tests {
     fn knows_agents() {
         assert_eq!(agent("Claude.exe", None), Some("Claude"));
         assert_eq!(agent("chrome.exe", None), None);
-        let run = super::super::scripts::run("node.exe", "", r"node.exe C:\n\node_modules\@openai\codex\bin\codex.js");
+        let run = crate::scripts::run("node.exe", "", r"node.exe C:\n\node_modules\@openai\codex\bin\codex.js");
         assert_eq!(agent("node.exe", run.as_ref()), Some("Codex"));
     }
 

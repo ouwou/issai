@@ -42,7 +42,7 @@ directly instead of walking folders, then follows Windows' change journal to sta
   Explorer you have, if you turn that on.
 - **Light and dark**, as Windows is set or as you choose.
 - **[Useful to AI assistants](#ai-assistants).** Claude, Codex and anything else that speaks MCP can
-  search with it too, and ask what takes up space, if you let them.
+  search with it too, and ask what takes up space or what is running, if you let them.
 
 ## Install
 
@@ -238,7 +238,14 @@ instead of walking folders. They can also ask what takes up space (`disk_usage`,
 `space_of_matches`) and for places that commonly waste it, such as caches, build folders, old
 Windows updates and the recycle bin, with how to clean each (`cleanup_candidates`), and what filled or
 freed a drive lately (`disk_changes`). So "how can I free up space on C:?" or "what filled C: since
-yesterday?" gets an answer in about a second, without any scripts. issai never deletes anything itself.
+yesterday?" gets an answer in about a second, without any scripts.
+
+They can ask what is running as well (`processes`): what keeps a file or folder from being deleted, what
+is on a port, what slows the computer down, and which of five `node.exe` belongs to which project. And
+what starts with Windows (`startup_programs`). They never see what a program was started with, which
+can hold passwords, only the name of a script.
+
+issai only tells: none of this deletes, ends or changes anything.
 
 **Claude Code and Claude Desktop** are set up for you if they are installed. Claude Code picks it up
 in new conversations, Claude Desktop once it is restarted. The options turn this off, which takes

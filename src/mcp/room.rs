@@ -3,8 +3,7 @@
 
 use std::io;
 
-use super::{Server, expand, hidden_drives, string_property, tool_text, whole_number};
-use crate::gui::config::Config;
+use super::{Server, expand, string_property, tool, whole_number};
 use crate::history;
 use crate::json::{Value, object};
 use crate::results::Sort;
@@ -20,15 +19,6 @@ const BIG_FILES: u32 = 10;
 
 pub(super) fn tools() -> Vec<Value> {
     let path = |what: &str| string_property(what);
-    let items = |what: &str| {
-        object([
-            ("type", "integer".into()),
-            ("minimum", 1u64.into()),
-            ("maximum", MAX_ITEMS.into()),
-            ("default", DEFAULT_ITEMS.into()),
-            ("description", what.into()),
-        ])
-    };
     let measure = object([
         ("type", "string".into()),
         ("enum", Value::Array(vec!["on_disk".into(), "size".into()])),
@@ -40,23 +30,6 @@ pub(super) fn tools() -> Vec<Value> {
                 .into(),
         ),
     ]);
-    let tool = |name: &str, title: &str, description: &str, properties: Value, required: &[&str]| {
-        let schema = object([
-            ("type", "object".into()),
-            ("properties", properties),
-            ("required", Value::Array(required.iter().map(|&r| r.into()).collect())),
-            ("additionalProperties", false.into()),
-        ]);
-        let annotations =
-            object([("title", title.into()), ("readOnlyHint", true.into()), ("openWorldHint", false.into())]);
-        object([
-            ("name", name.into()),
-            ("title", title.into()),
-            ("description", description.into()),
-            ("inputSchema", schema),
-            ("annotations", annotations),
-        ])
-    };
     vec![
         tool(
             "disk_usage",
@@ -154,19 +127,19 @@ pub(super) fn tools() -> Vec<Value> {
 }
 
 /// Answers one of these tools, or `None` if `name` is none of them.
-pub(super) fn call(server: &mut Server, name: &str, arguments: &Value) -> Option<Value> {
-    let hidden = if Config::load().claude_everywhere { Vec::new() } else { hidden_drives() };
-    let answer = match name {
-        "disk_usage" => disk_usage(server, arguments, &hidden),
-        "disk_changes" => changes(server, arguments, &hidden),
-        "space_by_type" => by_type(server, arguments, &hidden),
-        "space_of_matches" => of_matches(server, arguments, &hidden),
-        "cleanup_candidates" => cleanup(server, arguments, &hidden),
+pub(super) fn call(
+    server: &mut Server,
+    name: &str,
+    arguments: &Value,
+    hidden: &[char],
+) -> Option<Result<String, String>> {
+    Some(match name {
+        "disk_usage" => disk_usage(server, arguments, hidden),
+        "disk_changes" => changes(server, arguments, hidden),
+        "space_by_type" => by_type(server, arguments, hidden),
+        "space_of_matches" => of_matches(server, arguments, hidden),
+        "cleanup_candidates" => cleanup(server, arguments, hidden),
         _ => return None,
-    };
-    Some(match answer {
-        Ok(text) => tool_text(text, false),
-        Err(e) => tool_text(e, true),
     })
 }
 
@@ -203,7 +176,17 @@ fn changes(server: &mut Server, arguments: &Value, hidden: &[char]) -> Result<St
     Ok(out.join("\n"))
 }
 
-fn items_argument(arguments: &Value) -> Result<u32, String> {
+pub(super) fn items(what: &str) -> Value {
+    object([
+        ("type", "integer".into()),
+        ("minimum", 1u64.into()),
+        ("maximum", MAX_ITEMS.into()),
+        ("default", DEFAULT_ITEMS.into()),
+        ("description", what.into()),
+    ])
+}
+
+pub(super) fn items_argument(arguments: &Value) -> Result<u32, String> {
     match arguments.get("limit") {
         None | Some(Value::Null) => Ok(DEFAULT_ITEMS as u32),
         Some(v) => whole_number(v, MAX_ITEMS)
@@ -221,12 +204,12 @@ fn measure_argument(arguments: &Value) -> Result<Measure, String> {
 }
 
 /// A path as Claude may write it, with variables and ~ filled in and quotes taken off.
-fn path_argument(arguments: &Value, key: &str) -> Option<String> {
+pub(super) fn path_argument(arguments: &Value, key: &str) -> Option<String> {
     let raw = arguments.get(key)?.as_str()?.trim().trim_matches('"').trim();
     (!raw.is_empty()).then(|| expand(raw))
 }
 
-fn drive_of(path: &str) -> Option<char> {
+pub(super) fn drive_of(path: &str) -> Option<char> {
     let mut chars = path.chars();
     let letter = chars.next()?.to_ascii_uppercase();
     (letter.is_ascii_alphabetic() && chars.next() == Some(':')).then_some(letter)

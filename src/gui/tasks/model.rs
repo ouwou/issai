@@ -7,9 +7,9 @@ use std::sync::{Arc, OnceLock};
 
 use super::programs::Program;
 use super::query::{Facts, Query};
-use super::scripts::{self, Run};
 use super::starter::{self, agent, starter};
 use crate::processes::{IDLE, Id};
+use crate::scripts::{self, Run};
 
 /// What does not change while a process runs.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -143,7 +143,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                 );
 
                 d.heading("Claude", [RIGHT, 228, WIDTH, 20]);
-                let text = "Let &Claude search with issai (Claude Code, Claude Desktop)";
+                let text = "Let &Claude use issai (Claude Code, Claude Desktop)";
                 check(text, ID_CLAUDE, now.claude, [RIGHT, 250]);
                 let text = "&Including drives that may be encrypted or removed";
                 let everywhere = check(text, ID_EVERYWHERE, now.claude_everywhere, [RIGHT + 20, 274]);
