@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- Claude and other assistants can ask issai what is running: what keeps a file or folder from being
+  deleted, what is on a port, what slows the computer down, and which script and folder a process
+  belongs to.
+- They can also ask what starts with Windows, in one list with what is turned off or left behind.
+- Neither changes anything or tells what programs were started with, as that can hold passwords. If
+  the options keep some drives from Claude, programs that run from those stay unnamed.
+
 ## 0.8.3
 
 A round of looking for mistakes in every part of issai, and for work it can do without.

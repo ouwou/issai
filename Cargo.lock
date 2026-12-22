@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "issai"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "issai-explorer"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "issai",
  "windows-sys",
