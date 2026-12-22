@@ -30,46 +30,61 @@ pub struct Open {
     pub is_elsewhere: bool,
 }
 
-/// Those that Alt+Tab would show, the last used first, and those on other desktops.
-pub fn list() -> Vec<Open> {
-    struct Found {
-        open: Vec<Open>,
-        /// Only made if anything is hidden.
-        desktops: Option<Desktops>,
+impl Open {
+    fn new(window: HWND, is_elsewhere: bool) -> Self {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        let title = unsafe { crate::gui::window_text(window) };
+        let program = program(pid).unwrap_or_default();
+        let file = program.rsplit('\\').next().unwrap_or_default();
+        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+        let (name, others) = (Name::new(&title), vec![Name::new(stem)]);
+        Open { window: window as isize, title, program, name, others, is_elsewhere }
     }
+}
+
+#[derive(Default)]
+pub struct Windows {
+    /// Those that Alt+Tab would show, the last used first.
+    pub open: Vec<Open>,
+    /// Those that Windows hides, for `elsewhere`.
+    pub hidden: Vec<isize>,
+}
+
+pub fn list() -> Windows {
     unsafe extern "system" fn each(window: HWND, to: LPARAM) -> windows_sys::core::BOOL {
         unsafe {
+            // The desktop is a window, too.
             let wanted = IsWindowVisible(window) != 0
                 && GetWindow(window, GW_OWNER).is_null()
                 && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
-                && GetWindowTextLengthW(window) > 0;
+                && GetWindowTextLengthW(window) > 0
+                && window != GetShellWindow();
             if !wanted {
                 return 1;
             }
-            // On another desktop, or an app that Windows put to sleep.
+            let out = &mut *(to as *mut Windows);
             let mut cloaked = 0u32;
             DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
-            let found = &mut *(to as *mut Found);
-            let is_elsewhere =
-                cloaked == CLOAKED_SHELL && found.desktops.get_or_insert_with(Desktops::new).is_elsewhere(window);
-            // The desktop is a window, too.
-            if cloaked != 0 && !is_elsewhere || window == GetShellWindow() {
-                return 1;
+            match cloaked {
+                0 => out.open.push(Open::new(window, false)),
+                CLOAKED_SHELL => out.hidden.push(window as isize),
+                _ => {}
             }
-            let mut pid = 0;
-            GetWindowThreadProcessId(window, &mut pid);
-            let title = crate::gui::window_text(window);
-            let program = program(pid).unwrap_or_default();
-            let file = program.rsplit('\\').next().unwrap_or_default();
-            let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-            let (name, others) = (Name::new(&title), vec![Name::new(stem)]);
-            found.open.push(Open { window: window as isize, title, program, name, others, is_elsewhere });
         }
         1
     }
-    let mut found = Found { open: Vec::new(), desktops: None };
-    unsafe { EnumWindows(Some(each), &raw mut found as LPARAM) };
-    found.open
+    let mut out = Windows::default();
+    unsafe { EnumWindows(Some(each), &raw mut out as LPARAM) };
+    out
+}
+
+/// Which of the hidden ones are on other virtual desktops. Explorer is what knows, so this takes as
+/// long as it does to answer.
+pub fn elsewhere(hidden: &[isize]) -> Vec<Open> {
+    let desktops = Desktops::new();
+    let windows = hidden.iter().map(|&w| w as HWND);
+    windows.filter(|&w| desktops.is_elsewhere(w)).map(|w| Open::new(w, true)).collect()
 }
 
 /// What Windows tells of its virtual desktops, if it does.

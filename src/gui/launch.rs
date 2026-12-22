@@ -23,6 +23,7 @@ use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::*;
@@ -74,6 +75,8 @@ const EXPLORER_ANSWERS: Duration = Duration::from_millis(500);
 const MOST_ICONS: usize = 300;
 
 enum Event {
+    /// On other virtual desktops, for when the box was shown for the given time.
+    Windows(u64, Vec<Open>),
     Apps(Vec<App>),
     Files(u64, Vec<File>),
     Picture(Done),
@@ -182,6 +185,8 @@ struct Launcher {
     scope: RefCell<Option<Scope>>,
     /// The number of the latest question for files.
     asked: Cell<u64>,
+    /// How often the box was shown or hidden.
+    round: Cell<u64>,
     items: RefCell<Vec<Item>>,
     chosen: Cell<usize>,
     /// Moved by hand since the last key, so that nothing may take its place.
@@ -351,6 +356,7 @@ unsafe fn create(pipe: &str, dev: bool, offscreen: bool) {
             found: RefCell::default(),
             scope: RefCell::default(),
             asked: Cell::new(0),
+            round: Cell::new(0),
             items: RefCell::default(),
             chosen: Cell::new(0),
             moved: Cell::new(false),
@@ -420,6 +426,25 @@ impl Launcher {
         self.icons_asked.borrow_mut().clear();
     }
 
+    /// Looks for windows on other virtual desktops, without waiting for Explorer.
+    fn find_elsewhere(&self, hidden: Vec<isize>) {
+        static ASKING: AtomicBool = AtomicBool::new(false);
+        // One that got no answer yet is enough.
+        if hidden.is_empty() || ASKING.swap(true, Relaxed) {
+            return;
+        }
+        let (post, round) = (poster(self.window), self.round.get());
+        std::thread::spawn(move || unsafe {
+            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let found = windows::elsewhere(&hidden);
+            CoUninitialize();
+            ASKING.store(false, Relaxed);
+            if !found.is_empty() {
+                post(Event::Windows(round, found));
+            }
+        });
+    }
+
     fn read_apps(&self) {
         if self.apps_read.get().is_some_and(|t| t.elapsed() < APPS_AGE) {
             return;
@@ -469,12 +494,16 @@ impl Launcher {
 
     unsafe fn show(&self) {
         let start = Instant::now();
+        let mut hidden = Vec::new();
+        self.round.set(self.round.get() + 1);
         unsafe {
             self.before.set(GetForegroundWindow());
             let cue = match &*self.scope.borrow() {
                 Some(s) => s.cue(),
                 None => {
-                    *self.open.borrow_mut() = windows::list();
+                    let all = windows::list();
+                    *self.open.borrow_mut() = all.open;
+                    hidden = all.hidden;
                     "Search apps, windows, files and settings".into()
                 }
             };
@@ -492,6 +521,7 @@ impl Launcher {
             RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         }
         self.took.set(start.elapsed());
+        self.find_elsewhere(hidden);
         if self.scope.borrow().is_none() {
             self.read_apps();
         }
@@ -513,6 +543,7 @@ impl Launcher {
         self.sure.set(None);
         *self.scope.borrow_mut() = None;
         self.asked.set(self.asked.get() + 1);
+        self.round.set(self.round.get() + 1);
         self.files.rest();
         self.found.borrow_mut().clear();
         self.open.borrow_mut().clear();
@@ -751,6 +782,11 @@ impl Launcher {
                         InvalidateRect(self.window, null(), 0);
                     }
                 }
+                Event::Windows(round, found) if round == self.round.get() => {
+                    self.open.borrow_mut().extend(found);
+                    self.update(self.moved.get());
+                }
+                Event::Windows(..) => {}
                 Event::Files(id, found) if id == self.asked.get() => {
                     *self.found.borrow_mut() = found;
                     self.update(self.moved.get());
