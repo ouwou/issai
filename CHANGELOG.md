@@ -11,6 +11,8 @@
   while someone types. See `issai find --help`.
 - `issai find --json` tells of each result whether it is `private`: on an encrypted, removable or
   network drive, so that its name should not be written down on another one.
+- Right-clicking a file or folder offers to pin it, if a program that takes pins says so in the
+  registry, under `HKCU\Software\issai\Pin`. Private files are left out.
 
 ## 0.9.0
 

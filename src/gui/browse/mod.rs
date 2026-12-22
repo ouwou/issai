@@ -128,6 +128,7 @@ const C_SELECT_NONE: u16 = 126;
 const C_INVERT: u16 = 127;
 const C_FIT_COLUMNS: u16 = 128;
 const C_USERS: u16 = 129;
+const C_PIN: u16 = 130;
 const C_MODE: u16 = 200;
 const C_SORT_BY: u16 = 220;
 /// Each of `Column::CHOICES`, shown or not.

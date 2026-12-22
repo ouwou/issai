@@ -16,6 +16,7 @@ mod launch;
 mod look;
 mod modal;
 mod options;
+mod pin;
 pub mod replace;
 mod syntax;
 mod tasks;
@@ -146,6 +147,7 @@ const ID_MENU_BAR: u16 = 130;
 const ID_MORE: u16 = 131;
 const ID_FILTERS: u16 = 132;
 const ID_NOTICE: u16 = 133;
+const ID_PIN: u16 = 134;
 /// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
 const COPY_TASKS: usize = 0x746D;
@@ -2083,20 +2085,29 @@ impl App {
                 (x, y) = (p.x, p.y);
             }
             let Some(rows) = self.selected_rows(MAX_IN_MENU) else { return };
+            let pinner = match &rows[..] {
+                [(path, _)] => {
+                    let path = String::from_utf16_lossy(path);
+                    pin::offered(&path).map(|p| (p, path))
+                }
+                _ => None,
+            };
             let window = self.window.get();
             let files = match explorer::Files::new(&terminated(rows)) {
                 Ok(f) => f,
                 Err(e) => return self.set_status(&e.to_string()),
             };
-            let common = [
+            let pin_title = pinner.as_ref().map(|(p, _)| p.title());
+            let mut common = vec![
                 (ID_OPEN_FOLDER, "Open Folder\tCtrl+Enter"),
                 (ID_COPY_NAME, "Copy Name"),
                 (ID_COPY_PATH, "Copy Full Path\tCtrl+Shift+C"),
                 (ID_SHOW_BROWSE, "Show in File &Browser"),
                 (ID_SHOW_USAGE, "Show in Disk &Usage"),
                 (ID_USERS, "What's Using This?"),
-                (0, ""),
             ];
+            common.extend(pin_title.as_deref().map(|t| (ID_PIN, t)));
+            common.push((0, ""));
             let menu;
             let id;
             match files.menu() {
@@ -2127,8 +2138,10 @@ impl App {
                     id = TrackPopupMenu(menu, flags, x, y, 0, window, null()) as u32;
                 }
             }
-            if (1..explorer::FIRST).contains(&id) {
-                self.command(id as u16);
+            match pinner {
+                Some((pinner, path)) if id == ID_PIN as u32 => pinner.pin(path),
+                _ if (1..explorer::FIRST).contains(&id) => self.command(id as u16),
+                _ => {}
             }
             DestroyMenu(menu);
         }

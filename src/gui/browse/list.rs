@@ -1292,6 +1292,10 @@ impl Browser {
         unsafe {
             let paths: Vec<Vec<u16>> = self.selected_paths().iter().map(|p| z(p)).collect();
             let all_folders = self.selected_rows().iter().all(|&r| self.entry(r, |e| e.is_dir()).unwrap_or(false));
+            let pinner = match &self.selected_paths()[..] {
+                [path] => super::super::pin::offered(&text(path)).map(|p| (p, text(path))),
+                _ => None,
+            };
             let menu = CreatePopupMenu();
             if all_folders && paths.len() == 1 {
                 AppendMenuW(menu, MF_STRING, C_OPEN as usize, z(&wide("&Open")).as_ptr());
@@ -1312,6 +1316,9 @@ impl Browser {
                     if paths.len() == 1 {
                         AppendMenuW(menu, MF_STRING, C_USERS as usize, z(&wide("What's Using This?")).as_ptr());
                     }
+                    if let Some((p, _)) = &pinner {
+                        AppendMenuW(menu, MF_STRING, C_PIN as usize, z(&wide(&p.title())).as_ptr());
+                    }
                     m.track(menu, x, y, self.window)
                 }
                 Err(_) => {
@@ -1328,7 +1335,9 @@ impl Browser {
                 }
             };
             DestroyMenu(menu);
-            if (1..explorer::FIRST).contains(&id) {
+            if let Some((pinner, path)) = pinner.filter(|_| id == C_PIN as u32) {
+                pinner.pin(path);
+            } else if (1..explorer::FIRST).contains(&id) {
                 self.command(id as u16);
             } else if id >= explorer::FIRST
                 && let Ok(m) = &shell
