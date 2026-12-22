@@ -112,6 +112,24 @@ fn process_of(window: HWND) -> (u32, u32) {
     (thread, process)
 }
 
+/// Whether a process is Windows' own Explorer. Others have windows of the same classes, such as
+/// what shows a taskbar in place of its own, and must not get what is made for Explorer.
+fn is_windows_explorer(process: u32) -> bool {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    let found = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            return false;
+        }
+        let found = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(handle);
+        found
+    };
+    let own = crate::admin::windows_dir().join("explorer.exe");
+    found && String::from_utf16_lossy(&path[..length as usize]).eq_ignore_ascii_case(&own.to_string_lossy())
+}
+
 /// Whether it is in a process already.
 fn is_in(process: u32, signal: &str) -> bool {
     unsafe {
@@ -139,7 +157,7 @@ fn is_new(process: u32) -> bool {
 /// Sees to it that the program this window belongs to shows folder sizes.
 pub fn visit(window: HWND, told: HWND, message: u32) {
     let (thread, process) = process_of(window);
-    if !is_on() || thread == 0 || !is_new(process) {
+    if !is_on() || thread == 0 || !is_windows_explorer(process) || !is_new(process) {
         return;
     }
     let Ok(library) = library() else { return };
@@ -167,9 +185,16 @@ pub fn visit(window: HWND, told: HWND, message: u32) {
     let _ = std::thread::Builder::new().stack_size(STACK).spawn(work);
 }
 
-/// The same for the program that shows the taskbar.
+/// The same for the Explorer that shows the taskbar, which may not be the only one with one, nor the
+/// first.
 pub fn visit_taskbar(told: HWND, message: u32) {
-    visit(unsafe { FindWindowW(wide(TASKBAR).as_ptr(), null()) }, told, message);
+    let class = wide(TASKBAR);
+    let next = |after| unsafe { FindWindowExW(null_mut(), after, class.as_ptr(), null()) };
+    let mut window = next(null_mut());
+    while !window.is_null() {
+        visit(window, told, message);
+        window = next(window);
+    }
 }
 
 unsafe fn bring(library: &Path, signal: &str, window: HWND, thread: u32, process: u32) -> io::Result<()> {
@@ -294,6 +319,15 @@ mod tests {
         std::fs::write(dir.join(&new), "new").unwrap();
         assert_eq!(find_library(&dir).unwrap(), dir.join(&new));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn knows_windows_explorer() {
+        assert!(!is_windows_explorer(std::process::id()) && !is_windows_explorer(0));
+        let desktop = unsafe { GetShellWindow() };
+        if !desktop.is_null() {
+            assert!(is_windows_explorer(process_of(desktop).1));
+        }
     }
 
     #[test]

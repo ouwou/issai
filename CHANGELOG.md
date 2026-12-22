@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Folder sizes in Explorer work beside programs that show a taskbar of their own. issai could take
+  such a program for Explorer, and load its part for Explorer into it.
 - The launcher also lists windows on other virtual desktops, and goes there with them.
 - `issai-gui.exe --find TEXT` shows Search with a text, and `--tasks TEXT` the Task Manager, also when
   issai is open already. It used to forget the text then.
