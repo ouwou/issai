@@ -7,6 +7,10 @@
 - The launcher also lists windows on other virtual desktops, and goes there with them.
 - `issai-gui.exe --find TEXT` shows Search with a text, and `--tasks TEXT` the Task Manager, also when
   issai is open already. It used to forget the text then.
+- `issai find --serve` answers one search after another, for other programs that search with issai
+  while someone types. See `issai find --help`.
+- `issai find --json` tells of each result whether it is `private`: on an encrypted, removable or
+  network drive, so that its name should not be written down on another one.
 
 ## 0.9.0
 

@@ -73,6 +73,13 @@ pub fn check_internal(drive: &Drive) -> Result<(), String> {
     check_bus(bus, descriptor[10] != 0)
 }
 
+/// Whether nothing about what is on a drive may be written down on another: it may be encrypted, or
+/// go elsewhere. Anything unfamiliar counts, too.
+pub fn is_private(letter: char) -> bool {
+    let letter = letter.to_ascii_uppercase();
+    letter != crate::admin::system_letter() && !drive(letter).is_some_and(|d| check_internal(&d).is_ok())
+}
+
 /// Values of STORAGE_BUS_TYPE.
 fn check_bus(bus: i32, removable: bool) -> Result<(), String> {
     match bus {

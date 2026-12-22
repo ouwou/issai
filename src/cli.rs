@@ -1,4 +1,6 @@
-use std::io::{self, BufRead, Write};
+mod stream;
+
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,7 @@ issai find [OPTIONS] TEXT        search through the service
   -s, --sort KEY     name, size, modified or path (name unless given)
   -d, --desc         largest, newest or last first
       --json         one JSON object: count, and each result's path, size and date modified
+      --serve        answer one search after another, for other programs
   -h, --help         this help
       --             what follows is search text, even if it starts with -
 
@@ -289,19 +292,41 @@ struct Find {
     sort: Sort,
     descending: bool,
     json: bool,
+    /// Searches come one by one from standard input.
+    serve: bool,
     help: bool,
+    /// For a test server.
+    pipe: String,
 }
 
-impl Find {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut f = Find {
+impl Default for Find {
+    fn default() -> Self {
+        Find {
             text: String::new(),
             limit: Some(FIND_ROWS),
             sort: Sort::Name,
             descending: false,
             json: false,
+            serve: false,
             help: false,
-        };
+            pipe: PIPE.into(),
+        }
+    }
+}
+
+fn sort_by_name(name: &str) -> Option<Sort> {
+    Some(match name.to_lowercase().as_str() {
+        "name" => Sort::Name,
+        "size" => Sort::Size,
+        "modified" | "date" | "dm" => Sort::Modified,
+        "path" => Sort::Path,
+        _ => return None,
+    })
+}
+
+impl Find {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut f = Find::default();
         let mut words: Vec<&str> = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -323,6 +348,8 @@ impl Find {
                 "-d" | "--desc" | "--descending" => f.descending = true,
                 "--asc" | "--ascending" => f.descending = false,
                 "--json" => f.json = true,
+                "--serve" => f.serve = true,
+                "--pipe" => f.pipe = value("a name")?,
                 "-n" | "--limit" => {
                     let v = value("a number")?;
                     let n = v.parse::<u64>().ok().filter(|&n| n > 0);
@@ -330,13 +357,7 @@ impl Find {
                 }
                 "-s" | "--sort" => {
                     let v = value("name, size, modified or path")?;
-                    f.sort = match v.to_lowercase().as_str() {
-                        "name" => Sort::Name,
-                        "size" => Sort::Size,
-                        "modified" | "date" | "dm" => Sort::Modified,
-                        "path" => Sort::Path,
-                        _ => return Err(format!("{name} must be name, size, modified or path, not {v}")),
-                    };
+                    f.sort = sort_by_name(&v).ok_or(format!("{name} must be name, size, modified or path, not {v}"))?;
                 }
                 _ if arg.starts_with('-') && arg.len() > 1 => {
                     return Err(format!(
@@ -360,8 +381,13 @@ fn find(args: &[String]) -> ExitCode {
         }
     };
     if f.help {
-        println!("{FIND_USAGE}");
+        println!("{FIND_USAGE}\n\n{}", stream::HELP);
         return ExitCode::SUCCESS;
+    }
+    if f.serve {
+        let served = stream::serve(&f.pipe, BufReader::new(io::stdin()), io::stdout().lock());
+        // Whoever asked may have ended.
+        return done(served.or_else(|e| if e.kind() == io::ErrorKind::BrokenPipe { Ok(()) } else { Err(e) }));
     }
     let out = io::stdout().lock();
     let mut out = io::BufWriter::new(out);
@@ -378,12 +404,31 @@ fn find(args: &[String]) -> ExitCode {
     }
 }
 
-/// Whether the search was understood.
-fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
-    let mut client = Client::connect(PIPE)?;
+/// What a search finds, with all the rows that are wanted.
+fn fetch(client: &mut Client, f: &Find) -> io::Result<(crate::pipe::Found, Vec<Row>)> {
     let found = client.search_sorted(&f.text, f.sort, f.descending, &[])?;
     let wanted = f.limit.map_or(found.count, |l| l.min(found.count));
     let mut rows = Vec::new();
+    while (rows.len() as u64) < wanted {
+        let page = client.rows(rows.len() as u64, (wanted - rows.len() as u64).min(PAGE) as u32)?;
+        if page.is_empty() {
+            break;
+        }
+        rows.extend(page);
+    }
+    Ok((found, rows))
+}
+
+/// Whether the search was understood.
+fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
+    let mut client = Client::connect(&f.pipe)?;
+    if f.json {
+        let (found, rows) = fetch(&mut client, f)?;
+        writeln!(out, "{}", json_report(f, &found, &rows).compact())?;
+        return Ok(found.problem.is_none());
+    }
+    let found = client.search_sorted(&f.text, f.sort, f.descending, &[])?;
+    let wanted = f.limit.map_or(found.count, |l| l.min(found.count));
     let mut shown = 0;
     while shown < wanted {
         let page = client.rows(shown, (wanted - shown).min(PAGE) as u32)?;
@@ -391,17 +436,9 @@ fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
             break;
         }
         shown += page.len() as u64;
-        if f.json {
-            rows.extend(page);
-            continue;
-        }
         for row in &page {
             writeln!(out, "{}", row_line(row))?;
         }
-    }
-    if f.json {
-        writeln!(out, "{}", json_report(f, &found, &rows).compact())?;
-        return Ok(found.problem.is_none());
     }
     if let Some(problem) = &found.problem {
         writeln!(out, "issai did not understand the search: {problem}")?;
@@ -410,7 +447,7 @@ fn search_and_print(f: &Find, out: &mut impl Write) -> io::Result<bool> {
         writeln!(out, "Not searched yet, because they are still being indexed: {}", found.indexing.trim())?;
     }
     let more = (f.limit.is_some() && shown < found.count).then_some(" More with --limit N or --all.");
-    writeln!(out, "{}{}", summary(found.count, rows.len() as u64, found.seconds), more.unwrap_or(""))?;
+    writeln!(out, "{}{}", summary(found.count, shown, found.seconds), more.unwrap_or(""))?;
     Ok(found.problem.is_none())
 }
 
@@ -459,6 +496,17 @@ fn row_line(row: &Row) -> String {
     format!("{size:>15}  {date:<16}  {}", row_path(row))
 }
 
+/// Whether a folder is on a private drive. `known` are the drives asked about before.
+fn is_private(folder: &[u8], known: &mut Vec<(u8, bool)>) -> bool {
+    let &[letter, b':', ..] = folder else { return true };
+    if let Some((_, private)) = known.iter().find(|(l, _)| *l == letter) {
+        return *private;
+    }
+    let private = !letter.is_ascii_alphabetic() || volume::is_private(letter as char);
+    known.push((letter, private));
+    private
+}
+
 fn json_report(f: &Find, found: &crate::pipe::Found, rows: &[Row]) -> Value {
     let sort = match f.sort {
         Sort::Name => "name",
@@ -467,6 +515,7 @@ fn json_report(f: &Find, found: &crate::pipe::Found, rows: &[Row]) -> Value {
         Sort::Path => "path",
     };
     let text = |t: &str| if t.is_empty() { Value::Null } else { t.into() };
+    let mut drives: Vec<(u8, bool)> = Vec::new();
     let results = rows
         .iter()
         .map(|row| {
@@ -479,6 +528,7 @@ fn json_report(f: &Find, found: &crate::pipe::Found, rows: &[Row]) -> Value {
                 ("size", size),
                 ("modified", date),
                 ("modified_unix", unix),
+                ("private", is_private(&row.folder, &mut drives).into()),
             ])
         })
         .collect();

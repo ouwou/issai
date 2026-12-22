@@ -125,9 +125,7 @@ struct Private(Vec<char>);
 
 impl Private {
     fn read() -> Self {
-        let system = admin::system_letter();
-        let drives = volume::drives().into_iter().filter(|d| d.letter != system);
-        Self(drives.filter(|d| volume::check_internal(d).is_err()).map(|d| d.letter).collect())
+        Self(volume::drives().into_iter().map(|d| d.letter).filter(|&l| volume::is_private(l)).collect())
     }
 
     /// Whether a path or command has anything to do with one of them.
