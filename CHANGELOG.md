@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1
 
 - Folder sizes in Explorer work beside programs that show a taskbar of their own. issai could take
   such a program for Explorer, and load its part for Explorer into it.
