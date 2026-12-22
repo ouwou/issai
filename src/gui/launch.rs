@@ -653,7 +653,10 @@ impl Launcher {
                     id: Some(id),
                     title: o.title.clone(),
                     marks: f.marks,
-                    about: "Switch to this window".into(),
+                    about: match o.is_elsewhere {
+                        true => "Switch to this window, on another desktop".into(),
+                        false => "Switch to this window".into(),
+                    },
                     kind: "Window",
                     icon: Icon::Of(wide(&o.program).into()),
                     action: Action::Window(o.window),

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The launcher also lists windows on other virtual desktops, and goes there with them.
+
 ## 0.9.0
 
 - Claude and other assistants can ask issai what is running: what keeps a file or folder from being
