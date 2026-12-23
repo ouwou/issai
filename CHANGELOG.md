@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2
 
 - Ctrl+X in Search cuts the selected files, which then look faded, to move them where they are pasted.
   Only copying worked there. Cut is also in the Edit menu, and Ctrl+X and Ctrl+C work from the search
