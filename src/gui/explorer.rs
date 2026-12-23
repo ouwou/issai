@@ -4,10 +4,15 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleSetClipboard};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+};
+use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleSetClipboard};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
 };
@@ -32,6 +37,7 @@ const COPYENGINE_CANCELLED: HRESULT = 0x80270000_u32 as i32;
 
 // Positions of the methods used in each interface's table.
 const BIND_TO_HANDLER: usize = 3;
+const DATA_SET: usize = 7;
 const OPERATION_SET_FLAGS: usize = 5;
 const OPERATION_SET_OWNER: usize = 9;
 const OPERATION_RENAME_ITEM: usize = 12;
@@ -107,9 +113,34 @@ impl Files {
         unsafe { self.bind(&BHID_DataObject, &IDATA_OBJECT) }
     }
 
-    /// Puts the files on the clipboard.
+    /// Puts the files on the clipboard, to be copied when pasted.
     pub unsafe fn copy(&self) -> io::Result<()> {
-        unsafe { check(OleSetClipboard(self.data()?.0)) }
+        unsafe { self.to_clipboard(DROPEFFECT_COPY | DROPEFFECT_LINK) }
+    }
+
+    /// Puts the files on the clipboard, to be moved when pasted.
+    pub unsafe fn cut(&self) -> io::Result<()> {
+        unsafe { self.to_clipboard(DROPEFFECT_MOVE) }
+    }
+
+    unsafe fn to_clipboard(&self, effect: DROPEFFECT) -> io::Result<()> {
+        unsafe {
+            let data = self.data()?;
+            prefer(&data, effect)?;
+            // Another program may have it open for a moment, such as one that keeps what is copied.
+            let mut outcome = OleSetClipboard(data.0);
+            for _ in 0..30 {
+                if outcome != CLIPBRD_E_CANT_OPEN {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                outcome = OleSetClipboard(data.0);
+            }
+            if outcome == CLIPBRD_E_CANT_OPEN {
+                return Err(io::Error::other("another program is using the clipboard, try again"));
+            }
+            check(outcome)
+        }
     }
 
     pub unsafe fn properties(&self) -> io::Result<()> {
@@ -149,6 +180,36 @@ impl Files {
             let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
             check(SHDoDragDrop(owner, data.0, null_mut(), effects, &mut effect))
         }
+    }
+}
+
+/// Says in the data what pasting it should do.
+unsafe fn prefer(data: &Object, effect: DROPEFFECT) -> io::Result<()> {
+    type SetData = unsafe extern "system" fn(*mut c_void, *const FORMATETC, *const STGMEDIUM, i32) -> HRESULT;
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<DROPEFFECT>());
+        if memory.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        *(GlobalLock(memory) as *mut DROPEFFECT) = effect;
+        GlobalUnlock(memory);
+        let format = FORMATETC {
+            cfFormat: RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        let mut medium: STGMEDIUM = std::mem::zeroed();
+        medium.tymed = TYMED_HGLOBAL as u32;
+        medium.u.hGlobal = memory;
+        let f: SetData = std::mem::transmute(data.method(DATA_SET));
+        // On success the data owns the memory.
+        let outcome = check(f(data.0, &format, &medium, 1));
+        if outcome.is_err() {
+            GlobalFree(memory);
+        }
+        outcome
     }
 }
 
@@ -602,9 +663,6 @@ mod tests {
     #[ignore]
     fn pastes_into_a_folder() {
         const ALL: u32 = 0x1000_0000;
-        let (base, paths) = sample("paste", "a");
-        let target = base.join("to");
-        std::fs::create_dir(&target).unwrap();
         unsafe {
             let station = CreateWindowStationW(null(), 0, ALL, null());
             assert!(SetProcessWindowStation(station) != 0, "{}", io::Error::last_os_error());
@@ -612,14 +670,22 @@ mod tests {
             let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0, ALL, null());
             assert!(SetThreadDesktop(desktop) != 0, "{}", io::Error::last_os_error());
             OleInitialize(null());
-            Files::new(&paths).unwrap().copy().unwrap();
-            let folder: Vec<u16> = target.to_string_lossy().encode_utf16().chain([0]).collect();
-            background(&folder).unwrap().run_verb(null_mut(), "paste").unwrap();
+            for (cut, second) in [(false, "a"), (false, "b"), (true, "a"), (true, "b")] {
+                let (base, paths) = sample(if cut { "cut" } else { "paste" }, second);
+                let target = base.join("to");
+                std::fs::create_dir(&target).unwrap();
+                let files = Files::new(&paths).unwrap();
+                if cut { files.cut() } else { files.copy() }.unwrap();
+                let folder: Vec<u16> = target.to_string_lossy().encode_utf16().chain([0]).collect();
+                background(&folder).unwrap().run_verb(null_mut(), "paste").unwrap();
+                let mut there: Vec<_> = std::fs::read_dir(&target).unwrap().map(|e| e.unwrap().file_name()).collect();
+                there.sort();
+                let left = [base.join("a").join("один.txt"), base.join(second).join("two.txt")].map(|p| p.exists());
+                std::fs::remove_dir_all(&base).unwrap();
+                assert_eq!(there, ["two.txt", "один.txt"], "cut: {cut}, {second}");
+                assert_eq!(left, [!cut; 2], "cut: {cut}, {second}");
+            }
         }
-        let mut there: Vec<_> = std::fs::read_dir(&target).unwrap().map(|e| e.unwrap().file_name()).collect();
-        there.sort();
-        assert_eq!(there, ["two.txt", "один.txt"]);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// Puts issai in the real menu for a moment, with something else in its place, and uses it. Run

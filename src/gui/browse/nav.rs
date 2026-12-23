@@ -367,6 +367,29 @@ impl Tree {
         }
     }
 
+    unsafe fn folder(&self, b: &Browser, item: HTREEITEM) -> Option<Vec<u16>> {
+        unsafe {
+            let mut t: TVITEMW = std::mem::zeroed();
+            (t.mask, t.hItem) = (TVIF_PARAM, item);
+            if SendMessageW(b.tree, TVM_GETITEMW, 0, &mut t as *mut _ as LPARAM) == 0 {
+                return None;
+            }
+            match self.nodes.borrow().get(t.lParam as usize)?.location.clone()? {
+                Location::Folder(path) => Some(path),
+                Location::Computer => None,
+            }
+        }
+    }
+
+    /// Puts the selected folder on the clipboard.
+    pub fn to_clipboard(&self, b: &Browser, cut: bool) {
+        let item = unsafe { SendMessageW(b.tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) as HTREEITEM };
+        // A drive can be copied, but not moved.
+        if let Some(path) = unsafe { self.folder(b, item) }.filter(|p| !cut || p.len() > 3) {
+            b.to_clipboard(vec![path], cut);
+        }
+    }
+
     pub fn context_menu(&self, b: &Browser, mut x: i32, mut y: i32) {
         unsafe {
             let item = if (x, y) == (-1, -1) {
@@ -388,11 +411,7 @@ impl Tree {
             if item == 0 {
                 return;
             }
-            let mut t: TVITEMW = std::mem::zeroed();
-            (t.mask, t.hItem) = (TVIF_PARAM, item);
-            SendMessageW(b.tree, TVM_GETITEMW, 0, &mut t as *mut _ as LPARAM);
-            let location = self.nodes.borrow().get(t.lParam as usize).and_then(|n| n.location.clone());
-            let Some(Location::Folder(path)) = location else { return };
+            let Some(path) = self.folder(b, item) else { return };
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, C_OPEN as usize, z(&wide("&Open")).as_ptr());
             SetMenuDefaultItem(menu, C_OPEN as u32, 0);
@@ -413,7 +432,11 @@ impl Tree {
                 C_OPEN_NEW_WINDOW => open(&b.pipe, b.dev, MAIN.with(|m| m.get()), Some(&text(&path)), false),
                 _ if id >= explorer::FIRST => {
                     if let Ok(m) = &shell {
-                        let _ = m.run(b.window, id);
+                        match m.verb(id).as_str() {
+                            "cut" => b.to_clipboard(vec![path], true),
+                            "copy" => b.to_clipboard(vec![path], false),
+                            _ => _ = m.run(b.window, id),
+                        }
                     }
                 }
                 _ => {}

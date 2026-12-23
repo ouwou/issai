@@ -754,6 +754,29 @@ impl Browser {
 
     // ---- doing things with the selection
 
+    /// Puts files on the clipboard, and shows the ones to be moved as such.
+    pub(super) fn to_clipboard(&self, paths: Vec<Vec<u16>>, cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        unsafe {
+            let terminated: Vec<Vec<u16>> = paths.iter().map(|p| z(p)).collect();
+            let outcome = explorer::Files::new(&terminated).and_then(|f| if cut { f.cut() } else { f.copy() });
+            if outcome.is_ok() {
+                self.cut.borrow_mut().clear();
+                if cut {
+                    self.cut.borrow_mut().extend(paths);
+                }
+                self.cut_sequence.set(GetClipboardSequenceNumber());
+                InvalidateRect(self.list, null(), 0);
+            }
+            self.selection_changed();
+            if let Err(e) = outcome {
+                SendMessageW(self.status, SB_SETTEXTW, 1, z(&wide(&e.to_string())).as_ptr() as LPARAM);
+            }
+        }
+    }
+
     pub(super) fn item_command(&self, id: u16) {
         unsafe {
             let window = self.window;
@@ -780,27 +803,10 @@ impl Browser {
                     }
                 }
                 C_CUT | C_COPY => {
-                    let paths = self.selected_paths();
-                    if paths.is_empty() {
-                        return;
+                    // A drive can be copied, but not moved.
+                    if id == C_COPY || *self.listed.borrow() != Location::Computer {
+                        self.to_clipboard(self.selected_paths(), id == C_CUT);
                     }
-                    let terminated: Vec<Vec<u16>> = paths.iter().map(|p| z(p)).collect();
-                    let verb = if id == C_CUT { "cut" } else { "copy" };
-                    let outcome =
-                        explorer::Files::new(&terminated).and_then(|f| f.menu()).and_then(|m| m.run_verb(window, verb));
-                    if outcome.is_err() {
-                        // Files from several folders, as among search results, have no shared menu.
-                        if let Ok(f) = explorer::Files::new(&terminated) {
-                            let _ = f.copy();
-                        }
-                    }
-                    self.cut.borrow_mut().clear();
-                    if id == C_CUT {
-                        self.cut.borrow_mut().extend(paths);
-                    }
-                    self.cut_sequence.set(GetClipboardSequenceNumber());
-                    InvalidateRect(self.list, null(), 0);
-                    self.selection_changed();
                 }
                 C_PASTE => {
                     let Some(folder) = self.current_folder() else { return };

@@ -2109,6 +2109,9 @@ impl Browser {
                 k if in_list && ctrl && shift && k == b'C' as u16 => self.command(C_COPY_PATH),
                 k if in_list && ctrl && k == b'C' as u16 => self.command(C_COPY),
                 k if in_list && ctrl && k == b'X' as u16 => self.command(C_CUT),
+                k if focus == self.tree && ctrl && !shift && (k == b'C' as u16 || k == b'X' as u16) => {
+                    self.folders.to_clipboard(self, k == b'X' as u16)
+                }
                 k if (in_list || focus == self.tree) && ctrl && k == b'V' as u16 => self.command(C_PASTE),
                 k if in_list && ctrl && k == b'A' as u16 => self.command(C_SELECT_ALL),
                 _ => return false,

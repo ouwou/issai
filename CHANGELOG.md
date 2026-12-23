@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Ctrl+X in Search cuts the selected files, which then look faded, to move them where they are pasted.
+  Only copying worked there. Cut is also in the Edit menu, and Ctrl+X and Ctrl+C work from the search
+  box while no text is selected in it.
+- Cutting files from several folders in the File Browser, as among search results, moves them when
+  they are pasted. They looked cut, but were only copied.
+- Ctrl+X and Ctrl+C work in the File Browser's folder tree.
+- Cutting and copying in the File Browser takes far less work.
+
 ## 0.9.1
 
 - Folder sizes in Explorer work beside programs that show a taskbar of their own. issai could take

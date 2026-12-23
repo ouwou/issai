@@ -148,6 +148,7 @@ const ID_MORE: u16 = 131;
 const ID_FILTERS: u16 = 132;
 const ID_NOTICE: u16 = 133;
 const ID_PIN: u16 = 134;
+const ID_CUT_FILES: u16 = 135;
 /// Sent by a second instance in `COPYDATASTRUCT`: with a folder to open, or for the Task Manager.
 const COPY_BROWSE: usize = 0x6272;
 const COPY_TASKS: usize = 0x746D;
@@ -184,6 +185,9 @@ struct App {
     /// What the status bar says of the results.
     found: RefCell<String>,
     selected_soon: Cell<bool>,
+    /// Files to be moved when pasted, for as long as the clipboard has this number.
+    cut: RefCell<HashSet<Vec<u16>>>,
+    cut_sequence: Cell<u32>,
     /// The list had the focus when the user last left.
     left_list: Cell<bool>,
     font: Cell<HFONT>,
@@ -457,6 +461,8 @@ pub fn run() {
             notice: Cell::new(null_mut()),
             found: RefCell::default(),
             selected_soon: Cell::new(false),
+            cut: RefCell::default(),
+            cut_sequence: Cell::new(0),
             left_list: Cell::new(false),
             font: Cell::new(null_mut()),
             bold: Cell::new(null_mut()),
@@ -692,7 +698,8 @@ unsafe fn menu_bar() -> (HMENU, HMENU, HMENU) {
             &[
                 (ID_COPY_NAME, "Copy &Name"),
                 (ID_COPY_PATH, "Copy &Full Path\tCtrl+Shift+C"),
-                (ID_COPY_FILES, "&Copy Files"),
+                (ID_CUT_FILES, "Cu&t Files\tCtrl+X"),
+                (ID_COPY_FILES, "&Copy Files\tCtrl+C"),
                 (ID_RENAME, "&Rename\tF2"),
                 (ID_DELETE, "&Delete Files"),
                 (0, ""),
@@ -820,6 +827,7 @@ impl App {
             );
             let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
             SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, extended as LPARAM);
+            SendMessageW(list, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
             SetWindowTheme(list, wide("Explorer").as_ptr(), null());
             let status = child(STATUSCLASSNAMEW, "", 0, SBARS_SIZEGRIP, 0);
             self.edit.set(edit);
@@ -1533,6 +1541,33 @@ impl App {
         None
     }
 
+    fn is_cut(&self, index: usize) -> bool {
+        let cut = self.cut.borrow();
+        !cut.is_empty() && self.row(index, |r| cut.contains(&full_path(&r.folder, &r.name))).unwrap_or(false)
+    }
+
+    /// Shows which files are to be moved when pasted, and follows the clipboard while there are any.
+    unsafe fn show_cut(&self, files: HashSet<Vec<u16>>) {
+        unsafe {
+            let window = self.window.get();
+            RemoveClipboardFormatListener(window);
+            if !files.is_empty() {
+                self.cut_sequence.set(GetClipboardSequenceNumber());
+                AddClipboardFormatListener(window);
+            }
+            *self.cut.borrow_mut() = files;
+            InvalidateRect(self.list.get(), null(), 0);
+        }
+    }
+
+    unsafe fn clipboard_changed(&self) {
+        unsafe {
+            if GetClipboardSequenceNumber() != self.cut_sequence.get() {
+                self.show_cut(HashSet::new());
+            }
+        }
+    }
+
     fn cell(&self, index: usize, column: i32) -> Vec<u16> {
         let text = self.row(index, |r| match column {
             NAME => to_wide(&r.name),
@@ -1614,7 +1649,10 @@ impl App {
                 ImageList_GetIconSize(images, &mut width, &mut height);
                 let r = self.cell_part(index, column, LVIR_ICON);
                 let y = r.top + (r.bottom - r.top - height) / 2;
-                ImageList_Draw(images, self.icon(index), dc, r.left, y, ILD_TRANSPARENT);
+                // Without a colour to blend with, it is the background that shows through.
+                let none = CLR_NONE as COLORREF;
+                let style = ILD_TRANSPARENT | if self.is_cut(index) { ILD_BLEND50 } else { 0 };
+                ImageList_DrawEx(images, self.icon(index), dc, r.left, y, 0, 0, none, none, style);
             }
             let area = self.text_area(index, column);
             let old = SetTextColor(dc, theme::palette().text);
@@ -1965,6 +2003,17 @@ impl App {
                         }
                     }
                 }
+                ID_CUT_FILES => {
+                    let files: HashSet<Vec<u16>> = rows.iter().map(|r| r.0.clone()).collect();
+                    match explorer::Files::new(&terminated(rows)).and_then(|f| f.cut()) {
+                        Ok(()) => {
+                            let what = if files.len() == 1 { "1 item" } else { &format!("{} items", files.len()) };
+                            self.show_cut(files);
+                            self.set_status(&format!("{what} cut, to be moved to the folder you paste into"));
+                        }
+                        Err(e) => self.set_status(&e.to_string()),
+                    }
+                }
                 ID_PROPERTIES | ID_COPY_FILES | ID_DELETE => {
                     let outcome = explorer::Files::new(&terminated(rows)).and_then(|f| match id {
                         ID_PROPERTIES => f.properties(),
@@ -2120,6 +2169,8 @@ impl App {
                     if id >= explorer::FIRST {
                         if e.is_rename(id) {
                             self.rename();
+                        } else if e.verb(id) == "cut" {
+                            self.command(ID_CUT_FILES);
                         } else if let Err(why) = e.run(window, id) {
                             self.set_status(&why.to_string());
                         }
@@ -2128,6 +2179,7 @@ impl App {
                 Err(_) => {
                     let own = [
                         (ID_OPEN, "&Open\tEnter"),
+                        (ID_CUT_FILES, "Cu&t\tCtrl+X"),
                         (ID_COPY_FILES, "&Copy\tCtrl+C"),
                         (ID_DELETE, "&Delete\tDel"),
                         (0, ""),
@@ -2164,6 +2216,9 @@ impl App {
                     if item.mask & LVIF_IMAGE != 0 {
                         item.iImage = self.icon(index);
                     }
+                    if item.mask & LVIF_STATE != 0 && self.is_cut(index) {
+                        item.state |= LVIS_CUT;
+                    }
                 }
                 NM_CUSTOMDRAW if from_list => {
                     return self.custom_draw(&mut *(header as *mut NMLVCUSTOMDRAW)) as LRESULT;
@@ -2196,6 +2251,7 @@ impl App {
                         VK_TAB => self.command(ID_FOCUS),
                         VK_DELETE if !shift && !control => self.command(ID_DELETE),
                         k if k == b'C' as u16 && control && !shift => self.command(ID_COPY_FILES),
+                        k if k == b'X' as u16 && control && !shift => self.command(ID_CUT_FILES),
                         k if k == b'A' as u16 && control => self.command(ID_SELECT_ALL),
                         VK_ESCAPE => {
                             self.deselect();
@@ -2227,6 +2283,18 @@ impl App {
                 }
                 VK_TAB => {
                     SetFocus(self.list.get());
+                    true
+                }
+                // With no text selected, these can only mean the files.
+                k if k == b'C' as u16 || k == b'X' as u16 => {
+                    let down = |k: u16| GetKeyState(k as i32) < 0;
+                    let (mut from, mut to) = (0u32, 0u32);
+                    SendMessageW(self.edit.get(), EM_GETSEL, &raw mut from as usize, &raw mut to as LPARAM);
+                    let only_control = down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU);
+                    if !only_control || from != to || self.selected().is_none() {
+                        return false;
+                    }
+                    self.command(if k == b'C' as u16 { ID_COPY_FILES } else { ID_CUT_FILES });
                     true
                 }
                 VK_RETURN => {
@@ -2649,6 +2717,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                         _ => {}
                     });
                 }
+                return 0;
+            }
+            WM_CLIPBOARDUPDATE => {
+                with_app(|a| a.clipboard_changed());
                 return 0;
             }
             WM_NOTIFY => {
