@@ -94,6 +94,23 @@ fn check_bus(bus: i32, removable: bool) -> Result<(), String> {
     }
 }
 
+/// Whether the disk a drive is on has to move something to get from one file to the next, as hard
+/// disks do. `None` if it does not say. Needs no special rights.
+pub fn seeks(letter: char) -> Option<bool> {
+    device_seeks(open_device(&format!(r"\\.\{letter}:"), 0).ok()?.0)
+}
+
+/// The same for an open drive or disk.
+pub(crate) fn device_seeks(device: HANDLE) -> Option<bool> {
+    const SEEKS: u8 = 7;
+    let mut answer = [0u8; 12];
+    let query = [SEEKS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    match ioctl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut answer) {
+        Ok(9..) => Some(answer[8] != 0),
+        _ => None,
+    }
+}
+
 /// One bit per drive letter in use.
 pub fn letter_mask() -> u32 {
     unsafe { GetLogicalDrives() }

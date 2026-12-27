@@ -26,7 +26,7 @@ use crate::service::Program;
 use crate::state::Shared;
 use crate::state::State;
 use crate::volume::{self, Kind};
-use crate::{admin, appdata, mcp, scan, selftest, service, verify, walk};
+use crate::{admin, appdata, guard, mcp, scan, selftest, service, verify, walk};
 
 const VERSION: &str = concat!("issai ", env!("CARGO_PKG_VERSION"));
 const USAGE: &str = "\
@@ -46,6 +46,8 @@ issai space  [OPTIONS] [FOLDER]  what takes room: drives, or the biggest things 
 issai changes [OPTIONS] [FOLDER] what grew and what was freed lately
                                    (see issai changes --help)
 issai mcp                        answer searches from Claude (Claude starts this by itself)
+issai hook                       tell Claude Code which searches would take too long (Claude Code
+                                   starts this by itself, if the options say so)
 issai drive X: MODE              set how a drive is indexed (needs admin):
                                    auto, save, ram (never saved) or skip (not indexed)
 
@@ -125,6 +127,7 @@ pub fn run() -> ExitCode {
             };
             return done(mcp::run(pipe));
         }
+        "hook" => return done(guard::run()),
         "version" | "--version" | "-V" => {
             println!("{VERSION}");
             return ExitCode::SUCCESS;
@@ -209,7 +212,7 @@ fn uninstall(args: &[String]) -> ExitCode {
         if elevated {
             println!("if issai was added to Claude Code, remove it there with: claude mcp remove --scope user issai");
         } else {
-            mcp::connect(false);
+            mcp::connect(false, false);
             // Again, as the one who gave the rights may be someone else.
             crate::gui::integrate::remove();
         }
@@ -463,7 +466,7 @@ fn summary(count: u64, shown: u64, seconds: f64) -> String {
 }
 
 /// With commas between thousands.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

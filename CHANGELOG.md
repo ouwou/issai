@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Claude Code can be kept from slow searches: with "Stop Claude Code's slow searches" in the options, it
+  asks issai before it runs a command. One that would walk hundreds of thousands of files, or tens of
+  thousands on a hard disk, is stopped, and gets issai's answer instead where there is one. Everything
+  else runs as before.
+
 ## 0.9.2
 
 - Ctrl+X in Search cuts the selected files, which then look faded, to move them where they are pasted.

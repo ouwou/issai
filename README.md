@@ -255,6 +255,11 @@ issai out of Claude's settings again, and later updates leave it out. By hand:
 claude mcp add --scope user issai -- "C:\Program Files\issai\issai.exe" mcp
 ```
 
+**Slow searches:** Claude Code likes to walk whole drives with `find`, `grep -r` or `Get-ChildItem -Recurse`,
+even where issai would know. *Stop Claude Code's slow searches* in the options has it ask issai first
+(as a [hook](https://code.claude.com/docs/en/hooks)). issai knows how many files are in each folder, so it only
+stops what would really take long, and answers from its index where it can. Off unless you turn it on.
+
 **Codex:**
 
 ```

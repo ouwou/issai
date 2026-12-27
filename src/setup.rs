@@ -50,8 +50,9 @@ pub fn run(console: &Program, window: &Program, library: &Program) -> ExitCode {
         }
     }
     // As the user, who may have turned it off before.
-    if Config::load().claude {
-        let outcome = mcp::connect(true);
+    let config = Config::load();
+    if config.claude {
+        let outcome = mcp::connect(true, config.claude_guard);
         if !outcome.problems.is_empty() {
             say(
                 &format!("issai was installed, but Claude cannot use it yet:\n\n{}", outcome.problems.join("\n")),

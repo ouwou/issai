@@ -613,7 +613,7 @@ pub fn uninstall() -> io::Result<()> {
         }
     }
     close_window();
-    let outcome = crate::mcp::connect(false);
+    let outcome = crate::mcp::connect(false, false);
     for app in outcome.changed {
         println!("removed from {app}");
     }

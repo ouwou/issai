@@ -28,6 +28,8 @@ pub struct Config {
     pub claude: bool,
     /// Whether that includes drives that may be encrypted or removed.
     pub claude_everywhere: bool,
+    /// Whether Claude Code asks issai before it searches, to be kept from slow ones.
+    pub claude_guard: bool,
     /// Win+S opens this window instead of Windows search.
     pub win_s: bool,
     /// Win+E opens a folder window instead of File Explorer.
@@ -66,6 +68,8 @@ impl Default for Config {
             told: false,
             claude: true,
             claude_everywhere: true,
+            // It changes what Claude does.
+            claude_guard: false,
             // Keys Windows has its own use for are taken only when asked.
             win_s: false,
             win_e: false,
@@ -136,6 +140,7 @@ impl Config {
                 "told" => c.told = yes,
                 "claude" => c.claude = yes,
                 "claude_everywhere" => c.claude_everywhere = yes,
+                "claude_guard" => c.claude_guard = yes,
                 "win_s" => c.win_s = yes,
                 "updates" => c.updates = yes,
                 "update_checked" => c.update_checked = value.trim().parse().unwrap_or(0),
@@ -173,6 +178,7 @@ impl Config {
             ("told", self.told),
             ("claude", self.claude),
             ("claude_everywhere", self.claude_everywhere),
+            ("claude_guard", self.claude_guard),
             ("win_s", self.win_s),
             ("updates", self.updates),
             ("win_e", self.win_e),
@@ -206,6 +212,7 @@ mod tests {
             told: true,
             claude: false,
             claude_everywhere: false,
+            claude_guard: true,
             win_s: true,
             win_e: true,
             ctrl_shift_esc: true,
@@ -242,7 +249,7 @@ mod tests {
         let read = Config::parse(text);
         assert_eq!(read, old);
         assert!(!read.updates && !read.win_s && !read.win_e && !read.ctrl_shift_esc && !read.launcher);
-        assert!(!read.ctrl_f && !read.folder_sizes);
+        assert!(!read.ctrl_f && !read.folder_sizes && !read.claude_guard);
         assert_eq!(Config::parse(&read.format()), old);
     }
 

@@ -1165,6 +1165,7 @@ impl App {
                     startup: tray::starts_with_windows(),
                     claude: c.claude,
                     claude_everywhere: c.claude_everywhere,
+                    claude_guard: c.claude_guard,
                     win_s: c.win_s,
                     win_e: c.win_e,
                     updates: c.updates,
@@ -1192,6 +1193,7 @@ impl App {
                     config.background = c.background;
                     config.claude = c.claude;
                     config.claude_everywhere = c.claude_everywhere;
+                    config.claude_guard = c.claude_guard;
                     config.win_s = c.win_s;
                     config.win_e = c.win_e;
                     config.updates = c.updates;
@@ -1213,8 +1215,8 @@ impl App {
                 if c.side != now.side {
                     self.say_if_failed(integrate::side::set(c.side));
                 }
-                if c.claude != now.claude {
-                    connect_claude(c.claude);
+                if c.claude != now.claude || c.claude && c.claude_guard != now.claude_guard {
+                    connect_claude(c.claude, c.claude_guard, c.claude != now.claude);
                 }
                 if c.replace != now.replace {
                     replace_task_manager(c.replace);
@@ -2404,12 +2406,13 @@ unsafe fn shoot(window: HWND, file: &str) {
 }
 
 /// Adds issai to Claude or takes it out, in the background because Claude Code takes a moment.
-fn connect_claude(on: bool) {
+/// Says how it went, or with `!tell` only what went wrong.
+fn connect_claude(on: bool, guard: bool, tell: bool) {
     std::thread::spawn(move || {
-        let outcome = crate::mcp::connect(on);
+        let outcome = crate::mcp::connect(on, guard);
         let text = if !outcome.problems.is_empty() {
             outcome.problems.join("\n")
-        } else if !on {
+        } else if !on || !tell {
             return;
         } else if outcome.changed.is_empty() {
             "Neither Claude Code nor Claude Desktop was found for this account. Once one of them is installed, \

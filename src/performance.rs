@@ -21,7 +21,7 @@ use windows_sys::Win32::System::SystemInformation::*;
 use windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 
-use crate::volume::{ioctl, letter_mask, open_device};
+use crate::volume::{device_seeks, ioctl, letter_mask, open_device};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -514,17 +514,10 @@ impl Disk {
         };
         // Who made it, if it says so, and what it is.
         let model = format!("{} {}", text(12), text(16)).trim().to_string();
-        const SEEKS: u8 = 7;
-        let mut seeks = [0u8; 12];
-        let kind = match ioctl(
-            device.0,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            &[SEEKS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            &mut seeks,
-        ) {
-            Ok(9..) if seeks[8] != 0 => "HDD",
-            Ok(9..) => "SSD",
-            _ => "",
+        let kind = match device_seeks(device.0) {
+            Some(true) => "HDD",
+            Some(false) => "SSD",
+            None => "",
         };
         let mut geometry = [0u8; 256];
         let capacity = ioctl(device.0, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geometry)

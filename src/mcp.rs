@@ -29,6 +29,10 @@ const NAME: &str = "issai";
 const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 500;
 const COMMAND: &str = "mcp";
+/// What Claude Code starts before it searches.
+const HOOK: &str = "hook";
+/// The tools of Claude Code that can search.
+const SEARCHING: &str = "Bash|PowerShell|Glob|Grep";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -354,7 +358,7 @@ impl Request {
 
 /// Drives that might be encrypted or removed. Encryption itself can only be detected with
 /// administrator rights, so this goes by the kind of drive, as the service does by default.
-fn hidden_drives() -> Vec<char> {
+pub(crate) fn hidden_drives() -> Vec<char> {
     let system = admin::system_letter();
     let drives = volume::drives().into_iter().filter(|d| d.kind == volume::Kind::Ntfs && d.letter != system);
     drives.filter(|d| volume::check_internal(d).is_err()).map(|d| d.letter).collect()
@@ -466,6 +470,12 @@ fn describe(request: &Request, found: &Found, rows: &[Row], hidden: &[char]) -> 
     };
     let direction = if request.descending { ", descending" } else { "" };
     out += &format!(" By {order}{direction}. Folders end in \\.\nsize in bytes | modified (local time) | path\n");
+    out + &list_rows(rows)
+}
+
+/// A line for each: size in bytes, date modified, and path.
+pub(crate) fn list_rows(rows: &[Row]) -> String {
+    let mut out = String::new();
     for row in rows {
         let mut path = String::from_utf16_lossy(&full_path(&row.folder, &row.name));
         let size = if row.meta.is_dir {
@@ -492,8 +502,8 @@ pub struct Outcome {
 }
 
 /// Adds the installed issai to Claude Code and Claude Desktop, or removes it, wherever they are
-/// installed for this user.
-pub fn connect(on: bool) -> Outcome {
+/// installed for this user. With `guard`, Claude Code also asks issai before it searches.
+pub fn connect(on: bool, guard: bool) -> Outcome {
     let mut outcome = Outcome::default();
     let program = match service::program_dir() {
         Ok(dir) => dir.join("issai.exe"),
@@ -510,6 +520,9 @@ pub fn connect(on: bool) -> Outcome {
     // With administrator rights, nothing that the user alone can replace should be started.
     if !admin::is_elevated() {
         note("Claude Code", claude_code(on, &program));
+    }
+    if let Some(settings) = code_settings() {
+        note("Claude Code", claude_hook(on && guard, &program, &settings).map(|there| there && on));
     }
     for settings in desktop_settings() {
         note("Claude Desktop", claude_desktop(on, &program, &settings));
@@ -594,9 +607,108 @@ fn desktop_settings() -> Vec<PathBuf> {
 
 /// Whether issai is in Claude Desktop now, or was taken out. Only writes when something changes.
 fn claude_desktop(on: bool, program: &Path, settings: &Path) -> io::Result<bool> {
+    let changed = edit(settings, on, |all| {
+        let mut servers = all.get("mcpServers").cloned().unwrap_or(Value::Object(Vec::new()));
+        if !matches!(servers, Value::Object(_)) {
+            return Err(io::Error::other("its mcpServers is not a JSON object; it was left alone"));
+        }
+        if on {
+            let entry = object([
+                ("command", program.display().to_string().into()),
+                ("args", Value::Array(vec![COMMAND.into()])),
+            ]);
+            servers.set(NAME, entry);
+        } else if servers.remove(NAME).is_none() {
+            return Ok(());
+        }
+        all.set("mcpServers", servers);
+        Ok(())
+    })?;
+    // Taking out what was never there is no news.
+    Ok(on || changed)
+}
+
+/// Claude Code's settings for this user, if it was ever started.
+fn code_settings() -> Option<PathBuf> {
+    let own = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let dir = own.or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".claude")))?;
+    dir.is_dir().then(|| dir.join("settings.json"))
+}
+
+/// Has Claude Code ask issai before it searches, or no longer. Whether it does, or did until now.
+fn claude_hook(on: bool, program: &Path, settings: &Path) -> io::Result<bool> {
+    const EVENT: &str = "PreToolUse";
+    let odd = |what: &str| {
+        io::Error::other(format!("{what} in {} is not as expected; it was left alone", settings.display()))
+    };
+    let hook = object([
+        ("type", "command".into()),
+        ("command", program.display().to_string().into()),
+        ("args", Value::Array(vec![HOOK.into()])),
+        ("timeout", 10u64.into()),
+    ]);
+    let ours = object([("matcher", SEARCHING.into()), ("hooks", Value::Array(vec![hook]))]);
+    // Also one that was moved to another group, or is of a copy elsewhere.
+    let is_ours = |hook: &Value| {
+        let command = hook.get("command").and_then(Value::as_str).map(Path::new);
+        let args = hook.get("args").map(Value::compact);
+        command.and_then(Path::file_name) == program.file_name() && args == Some(format!("[\"{HOOK}\"]"))
+    };
+    // Whatever is wrong with a file that has nothing of issai's is not for issai to say.
+    if !on && !fs::read_to_string(settings).is_ok_and(|text| text.contains("issai.exe")) {
+        return Ok(false);
+    }
+    let changed = edit(settings, on, |all| {
+        let mut hooks = all.get("hooks").cloned().unwrap_or(Value::Object(Vec::new()));
+        if !matches!(hooks, Value::Object(_)) {
+            return Err(odd("hooks"));
+        }
+        let mut groups = match hooks.get(EVENT) {
+            None => Vec::new(),
+            Some(Value::Array(groups)) => groups.clone(),
+            Some(_) => return Err(odd(EVENT)),
+        };
+        if on && groups.contains(&ours) {
+            return Ok(());
+        }
+        let mut removed = false;
+        groups.retain_mut(|group| {
+            let Some(Value::Array(inner)) = group.get("hooks") else { return true };
+            let left: Vec<Value> = inner.iter().filter(|h| !is_ours(h)).cloned().collect();
+            if left.len() == inner.len() {
+                return true;
+            }
+            removed = true;
+            let keep = !left.is_empty();
+            group.set("hooks", Value::Array(left));
+            keep
+        });
+        if on {
+            groups.push(ours);
+        } else if !removed {
+            return Ok(());
+        }
+        if groups.is_empty() {
+            hooks.remove(EVENT);
+        } else {
+            hooks.set(EVENT, Value::Array(groups));
+        }
+        if hooks == Value::Object(Vec::new()) {
+            all.remove("hooks");
+        } else {
+            all.set("hooks", hooks);
+        }
+        Ok(())
+    })?;
+    Ok(on || changed)
+}
+
+/// Changes a JSON file, and whether that made a difference; only then is it written. A missing one
+/// is made with `create`.
+fn edit(settings: &Path, create: bool, change: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<bool> {
     let text = match fs::read_to_string(settings) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && on => "{}".into(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && create => "{}".into(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
@@ -606,26 +718,16 @@ fn claude_desktop(on: bool, program: &Path, settings: &Path) -> io::Result<bool>
     if !matches!(all, Value::Object(_)) {
         return Err(io::Error::other(format!("{} is not a JSON object; it was left alone", settings.display())));
     }
-    let mut servers = all.get("mcpServers").cloned().unwrap_or(Value::Object(Vec::new()));
-    if !matches!(servers, Value::Object(_)) {
-        return Err(io::Error::other("its mcpServers is not a JSON object; it was left alone"));
+    let before = all.clone();
+    change(&mut all)?;
+    if all == before {
+        return Ok(false);
     }
-    let before = servers.clone();
-    if on {
-        let entry =
-            object([("command", program.display().to_string().into()), ("args", Value::Array(vec![COMMAND.into()]))]);
-        servers.set(NAME, entry);
-    } else {
-        servers.remove(NAME);
-    }
-    if servers == before {
-        // Taking out what was never there is no news.
-        return Ok(on);
-    }
-    all.set("mcpServers", servers);
-    let temp = settings.with_extension("json.issai");
+    // It may be a link to where someone keeps all their settings.
+    let file = fs::canonicalize(settings).unwrap_or(settings.into());
+    let temp = file.with_extension("json.issai");
     fs::write(&temp, all.pretty() + "\n")?;
-    fs::rename(&temp, settings)?;
+    fs::rename(&temp, file)?;
     Ok(true)
 }
 
@@ -885,6 +987,42 @@ mod tests {
         assert_eq!(entry.get("args").unwrap().compact(), r#"["mcp"]"#);
         assert!(claude_code(false, program).unwrap());
         assert!(settings().get("mcpServers").unwrap().get(NAME).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edits_the_hooks_of_claude_code() {
+        let dir = std::env::temp_dir().join(format!("issai-test-{}-hooks", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let program = Path::new(r"C:\Program Files\issai\issai.exe");
+        let read = || Value::parse(&fs::read_to_string(&file).unwrap()).unwrap().compact();
+        assert!(!claude_hook(false, program, &file).unwrap() && !file.exists());
+        assert!(claude_hook(true, program, &file).unwrap());
+        let ours = r#"{"matcher":"Bash|PowerShell|Glob|Grep","hooks":[{"type":"command","command":"C:\\Program Files\\issai\\issai.exe","args":["hook"],"timeout":10}]}"#;
+        assert_eq!(read(), format!(r#"{{"hooks":{{"PreToolUse":[{ours}]}}}}"#));
+        assert!(claude_hook(false, program, &file).unwrap());
+        assert_eq!(read(), "{}");
+
+        // Among those of others, which stay as they are.
+        let other = r#"{"matcher":"Bash","hooks":[{"type":"command","command":"issai.exe"}]}"#;
+        let before = format!(r#"{{"model":"x","hooks":{{"Stop":[],"PreToolUse":[{other}]}},"n":1.50}}"#);
+        fs::write(&file, &before).unwrap();
+        assert!(claude_hook(true, program, &file).unwrap() && claude_hook(true, program, &file).unwrap());
+        assert_eq!(read(), before.replace(other, &format!("{other},{ours}")));
+        // One of an older copy is replaced.
+        fs::write(&file, read().replace("Program Files", "old")).unwrap();
+        assert!(claude_hook(true, program, &file).unwrap());
+        assert_eq!(read(), before.replace(other, &format!("{other},{ours}")));
+        assert!(claude_hook(false, program, &file).unwrap() && !claude_hook(false, program, &file).unwrap());
+        assert_eq!(read(), before);
+
+        for odd in [r#"{"hooks":[]}"#, r#"{"hooks":{"PreToolUse":{}}}"#, "{ not json"] {
+            fs::write(&file, odd).unwrap();
+            assert!(claude_hook(true, program, &file).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), odd);
+            assert!(!claude_hook(false, program, &file).unwrap());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

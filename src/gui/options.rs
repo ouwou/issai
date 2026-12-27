@@ -27,6 +27,7 @@ const ID_MENU: i32 = 22;
 const ID_CTRL_F: i32 = 23;
 const ID_SIZES: i32 = 24;
 const ID_SIDE: i32 = 25;
+const ID_GUARD: i32 = 26;
 
 #[derive(Clone, Copy)]
 pub struct Choices {
@@ -35,6 +36,7 @@ pub struct Choices {
     pub startup: bool,
     pub claude: bool,
     pub claude_everywhere: bool,
+    pub claude_guard: bool,
     pub win_s: bool,
     pub win_e: bool,
     pub ctrl_shift_esc: bool,
@@ -61,7 +63,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
             font,
             dpi,
             "Options - issai",
-            (772, 344),
+            (772, 368),
             |d| {
                 const LEFT: i32 = 16;
                 const RIGHT: i32 = 400;
@@ -148,15 +150,19 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                 let text = "&Including drives that may be encrypted or removed";
                 let everywhere = check(text, ID_EVERYWHERE, now.claude_everywhere, [RIGHT + 20, 274]);
                 EnableWindow(everywhere, now.claude as i32);
+                let text = "Stop Claude Code's slo&w searches, and answer instead";
+                let guard = check(text, ID_GUARD, now.claude_guard, [RIGHT + 20, 298]);
+                EnableWindow(guard, now.claude as i32);
 
-                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [588, 306, 80, 26]);
-                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [676, 306, 80, 26]);
+                d.add("BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, [588, 330, 80, 26]);
+                d.add("BUTTON", "Cancel", WS_TABSTOP, IDCANCEL, [676, 330, 80, 26]);
                 hotkey
             },
             move |d, id, _| {
                 if id == ID_CLAUDE {
                     let on = d.send(ID_CLAUDE, BM_GETCHECK, 0, 0) != 0;
                     EnableWindow(GetDlgItem(d.window, ID_EVERYWHERE), on as i32);
+                    EnableWindow(GetDlgItem(d.window, ID_GUARD), on as i32);
                 }
                 if id == IDOK {
                     chosen.set(Some(Choices {
@@ -165,6 +171,7 @@ pub unsafe fn ask(owner: HWND, font: HFONT, dpi: i32, now: Choices) -> Option<Ch
                         startup: d.send(ID_STARTUP, BM_GETCHECK, 0, 0) != 0,
                         claude: d.send(ID_CLAUDE, BM_GETCHECK, 0, 0) != 0,
                         claude_everywhere: d.send(ID_EVERYWHERE, BM_GETCHECK, 0, 0) != 0,
+                        claude_guard: d.send(ID_GUARD, BM_GETCHECK, 0, 0) != 0,
                         win_s: d.send(ID_WIN_S, BM_GETCHECK, 0, 0) != 0,
                         win_e: d.send(ID_WIN_E, BM_GETCHECK, 0, 0) != 0,
                         launcher: d.send(ID_LAUNCHER, BM_GETCHECK, 0, 0) != 0,

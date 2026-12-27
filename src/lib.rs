@@ -15,6 +15,7 @@ pub mod com;
 pub mod engine;
 pub mod fold;
 pub mod folders;
+pub mod guard;
 pub mod gui;
 pub mod history;
 pub mod index;
