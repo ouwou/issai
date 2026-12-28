@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - Claude Code can be kept from slow searches: with "Stop Claude Code's slow searches" in the options, it
   asks issai before it runs a command. One that would walk hundreds of thousands of files, or tens of
